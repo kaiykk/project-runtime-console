@@ -1,0 +1,17 @@
+{
+  "name": "prc-pi-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Project Runtime Console (PRC) v1 opt-in lifecycle capture extension for Pi 1.10+ (@earendil-works/pi-coding-agent). Emits sanitized prc.events.v1 JSONL with Fail-Open single-way protection.",
+  "license": "MIT",
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.10.0"
+  }
+}

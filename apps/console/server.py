@@ -15,6 +15,7 @@ CASE_DIR = ROOT / "PRC_STAGEWISE_CASE_PACK" / "PRC_VERTICAL_SLICE_HANDOFF_v1" / 
 WORK_MOCK = ROOT / "PRC_STAGEWISE_CASE_PACK" / "PRC_VERTICAL_SLICE_HANDOFF_v1" / "mock" / "work" / "PRC_AISAILING_WORK_B2.html"
 sys.path.insert(0, str(ROOT))
 
+from packages.importers.registry import PrcRegistry, RegistryCorruptError  # noqa: E402
 from packages.session_sources.codex_jsonl import list_sessions, read_session  # noqa: E402
 from packages.session_sources.ticket01_acceptance import run_ticket01_acceptance  # noqa: E402
 
@@ -47,12 +48,34 @@ class Handler(SimpleHTTPRequestHandler):
                 "legacy_diagnostics_enabled": diag,
                 "legacy_demo_enabled": legacy_demo_enabled(),
             })
+        if parsed.path == "/api/sources":
+            try:
+                sources = PrcRegistry().list_sources(include_local_paths=False)
+                return self._json({"sources": sources, "count": len(sources), "source": "registered_only"})
+            except RegistryCorruptError:
+                return self._json(
+                    {
+                        "error": "registry_corrupt",
+                        "message": "PRC registry is corrupt; original database preserved without overwrite.",
+                    },
+                    503,
+                )
+            except (TimeoutError, OSError, ValueError):
+                return self._json(
+                    {
+                        "error": "registry_unavailable",
+                        "message": "PRC registry is temporarily unavailable.",
+                    },
+                    503,
+                )
         if parsed.path == "/api/sessions":
             if not legacy_diagnostics_enabled():
+                # Frozen docs/PRC_V1_SPEC.md §4.2 contract: default /api/sessions returns empty list;
+                # explicitly registered v1 sources are served solely on /api/sources.
                 return self._json({
                     "sessions": [],
                     "count": 0,
-                    "source": "registered_only",
+                    "source": "disabled",
                     "legacy_scan_disabled": True,
                 })
             project = query.get("project", [None])[0]

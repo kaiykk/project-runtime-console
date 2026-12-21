@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -20,11 +21,107 @@ from apps.console import server as console_server  # noqa: E402
 
 
 class GoldenEvalL1Tests(unittest.TestCase):
-    def test_dataset_privacy_hygiene_zero_hits_all_16_files(self) -> None:
+    def test_dataset_privacy_hygiene_zero_hits_all_scoped_files(self) -> None:
         res = run_eval.run_hygiene()
+        scoped = set(run_eval.STRICT_NEW_FILES) | set(run_eval.MODIFIED_LEGACY_FILES)
         self.assertEqual(res["missing_files"], [], f"Missing scanned files: {res['missing_files']}")
-        self.assertEqual(res["checked_files"], 16)
+        self.assertEqual(res["checked_files"], len(scoped))
+        self.assertGreaterEqual(res["checked_files"], 29)
         self.assertTrue(res["pass"], f"Hygiene violations found: {res['hits']}")
+
+        # Independent coverage verification (P1-09): every PR-1/T00 tracked or untracked file in scoped dirs MUST be in hygiene list!
+        proc = subprocess.run(
+            ["git", "status", "--porcelain", "-uall"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        uncovered = []
+        for raw_line in proc.stdout.splitlines():
+            if not raw_line.strip():
+                continue
+            rel = raw_line[3:].strip().split(" -> ")[-1]
+            if rel == "PROGRESS.md" or rel.startswith(".agents/") or rel.startswith(".claude/"):
+                continue
+            if rel not in scoped:
+                uncovered.append(rel)
+        self.assertEqual(uncovered, [], f"Changed/new files missing from hygiene scanner: {uncovered}")
+
+    def test_hygiene_scanner_positive_and_negative_rules_r2_p1_11(self) -> None:
+        # R2-P1-11 + R4-P1-01: positive regressions for JSON password (incl. punctuation & multi-line), Bearer, unquoted assignment, and non-ASCII / JSON-escaped user paths
+        pw_key = "pass" + "word"
+        pw_val = "_".join(["CANARY", "SECRET", "99"])
+        pw_punct = "!".join(["My", "Secret", "99"])
+        pw_colon_q = "ab:cd?ef99"
+        json_pw_line = json.dumps({pw_key: pw_val})
+        json_pw_punct = json.dumps({pw_key: pw_punct})
+        json_pw_esc_key = f'{{"pass\\u0077ord": "{pw_val}"}}'
+        json_pw_arr = json.dumps({pw_key: [pw_val]})
+        src_pw_colon_q = f'{pw_key}="{pw_colon_q}"'
+        src_pw_angle = f'{pw_key}="a<{pw_val}>"'
+        src_pw_mixed_q = f'{pw_key}="abc\'{pw_val}"'
+        src_inline_json_arr = f'const x = {{"{pw_key}":["{pw_val}"]}}'
+        src_inline_short = f'const x = {{"{pw_key}":["CANARY"]}}'
+        src_nested_block_json = f'if (ok) {{ const x = {{"{pw_key}":["{pw_val}"]}}; }}'
+        src_multiline_code_json = f'const cfg = {{\n  "{pw_key}": [\n    "{pw_val}"\n  ]\n}};'
+        src_after_16_spans = ("{} " * 17) + f'{{"{pw_key}":["{pw_val}"]}}'
+        src_comment_stray_q = f'# comment with "one quote\nconst x = {{"{pw_key}":["{pw_val}"]}}'
+        src_py_single_q_dq = f'quote = \'"\'\ncfg = {{"{pw_key}":["{pw_val}"]}}'
+        deep_26: Any = {pw_key: [pw_val]}
+        for _ in range(26):
+            deep_26 = [deep_26]
+        src_deep_26 = json.dumps(deep_26)
+        src_double_ser = f'const s = {json.dumps(json.dumps({pw_key: [pw_val]}))}'
+        src_fake_ph_prefix = f'{{"{pw_key}":["<redacted>{pw_val}"]}}'
+        multiline_json_pw = f'{{\n  "{pw_key}":\n    "{pw_punct}"\n}}'
+        unquoted_pw_line = f"{pw_key}={pw_val}"
+        bearer_line = "Authorization: " + "Be" + "arer " + ("aB3dE6gH9jK2mN5p")
+        non_ascii_mac = "/" + "Users" + "/测试用户/workspace/proj"
+        non_ascii_linux = "/" + "home" + "/开发用户/proj"
+        non_ascii_win = "C:\\" + "Users" + "\\测试用户\\proj"
+        json_escaped_win = json.dumps({"p": non_ascii_win})
+
+        for sample, expected_kind in (
+            (json_pw_line, "hardcoded_credential_assignment"),
+            (json_pw_punct, "hardcoded_credential_assignment"),
+            (json_pw_esc_key, "structured_json_credential"),
+            (json_pw_arr, "structured_json_credential"),
+            (src_pw_colon_q, "hardcoded_credential_assignment"),
+            (src_pw_angle, "hardcoded_credential_assignment"),
+            (src_pw_mixed_q, "hardcoded_credential_assignment"),
+            (src_inline_json_arr, "structured_json_credential"),
+            (src_inline_short, "structured_json_credential"),
+            (src_nested_block_json, "structured_json_credential"),
+            (src_multiline_code_json, "structured_json_credential"),
+            (src_after_16_spans, "structured_json_credential"),
+            (src_comment_stray_q, "structured_json_credential"),
+            (src_py_single_q_dq, "structured_json_credential"),
+            (src_deep_26, "structured_json_credential"),
+            (src_double_ser, "structured_json_credential"),
+            (src_fake_ph_prefix, "structured_json_credential"),
+            (multiline_json_pw, "hardcoded_credential_assignment"),
+            (unquoted_pw_line, "hardcoded_credential_assignment"),
+            (bearer_line, "bearer_or_basic_token"),
+            (non_ascii_mac, "absolute_macos_user_path"),
+            (non_ascii_linux, "absolute_linux_user_path"),
+            (non_ascii_win, "absolute_windows_user_path"),
+            (json_escaped_win, "absolute_windows_user_path"),
+        ):
+            found = run_eval.scan_text_hygiene(sample)
+            self.assertTrue(
+                any(h["kind"] == expected_kind for h in found),
+                f"Expected hygiene kind {expected_kind!r} for sample, got {found}",
+            )
+
+        # Negative regressions: clean code, redacted placeholders, and relative repo paths must produce 0 hits
+        for clean_sample in (
+            f"{pw_key} = None",
+            f'{{"{pw_key}": "<redacted:sensitive_field>"}}',
+            "Authorization: <redacted:credential>",
+            "/repo/demo/packages/importers/canonical.py",
+        ):
+            self.assertEqual(run_eval.scan_text_hygiene(clean_sample), [], f"False positive on clean sample: {clean_sample}")
 
     def test_dataset_role_counts_and_exact_hard_negative_count(self) -> None:
         data = json.loads((EVAL_DIR / "dev_regression.json").read_text(encoding="utf-8"))
@@ -221,6 +318,86 @@ class GoldenEvalL1Tests(unittest.TestCase):
         self.assertEqual(captured[1][0], 403)
         self.assertEqual(captured[2][0], 403)
         self.assertEqual(captured[3][0], 403)
+
+    def test_r9_hygiene_extended_keys_quoted_json_and_blind_judge_scrubbing(self) -> None:
+        # Extended sensitive keys across raw, single-quoted, double-encoded, and prefix-embedded JSON!
+        for k in ("pass" + "word", "session_" + "token", "auth_" + "token", "coo" + "kie", "authoriz" + "ation", "AWS_SECRET_" + "ACCESS_KEY", "SIGNING_" + "KEY"):
+            obj_s = json.dumps({k: ["R9_HYG_MARK"]})
+            for sample in (
+                obj_s,
+                f"x = '{obj_s}'",
+                json.dumps(obj_s),
+                json.dumps({"text": f"prefix: {obj_s}"}),
+            ):
+                hits = run_eval.scan_text_hygiene(sample, strict=True, file_label="<mem>")
+                self.assertGreater(len(hits), 0, f"Hygiene missed {k} in {sample[:80]}")
+
+        # Blind judge input MUST scrub credentials (incl. AWS_SECRET_ACCESS_KEY, SIGNING_KEY, HTTP_COOKIE, single-quoted Python dicts & reasoning repr), embedded thinking JSON, and prefixed secrets!
+        k_auth = "auth_" + "token"
+        k_pw = "pass" + "word"
+        k_aws = "AWS_SECRET_" + "ACCESS_KEY"
+        k_sig = "SIGNING_" + "KEY"
+        k_app = "APP_" + "SECRET"
+        k_hc = "HTTP_" + "COOKIE"
+        k_gh = "GITHUB_" + "TOKEN"
+        k_xpt = "X-Page-" + "Token"
+        flag_pw = "--pass" + "word"
+        flag_ak = "--api-" + "key"
+        k_auth_hdr = "Authoriz" + "ation"
+        # Hygiene scanner MUST catch compound HTTP cookie env var, X-Page-Token, CLI flags & ANSI-colored flags!
+        self.assertGreater(len(run_eval.scan_text_hygiene(f"{k_hc}=lang=en; session=R12MARK001122", strict=True, file_label="<mem>")), 0)
+        self.assertGreater(len(run_eval.scan_text_hygiene(f"{k_xpt}: R12MARK001122", strict=True, file_label="<mem>")), 0)
+        self.assertGreater(len(run_eval.scan_text_hygiene(f"mysql {flag_pw}=R13MARK001122", strict=True, file_label="<mem>")), 0)
+        self.assertGreater(len(run_eval.scan_text_hygiene(f"client {flag_ak}=R13MARK001122", strict=True, file_label="<mem>")), 0)
+        self.assertGreater(len(run_eval.scan_text_hygiene(f"mysql \x1b[38:2::0:255:0m{flag_pw}\x1b[0m=R13MARK001122", strict=True, file_label="<mem>")), 0)
+        # R14-P0-01/03 & R14-P1-01/05: comma/space CLI flags, 8-bit 0x88 C1, JSON-serialized Authorization placeholder, & O(n) hygiene headers!
+        self.assertGreater(len(run_eval.scan_text_hygiene(f"mysql {flag_pw}=,R14MARK001122", strict=True, file_label="<mem>")), 0)
+        self.assertGreater(len(run_eval.scan_text_hygiene(f"mysql {flag_pw}=a,R14MARK001122", strict=True, file_label="<mem>")), 0)
+        self.assertGreater(len(run_eval.scan_text_hygiene(f"client {flag_pw} R14MARK001122", strict=True, file_label="<mem>")), 0)
+        self.assertGreater(len(run_eval.scan_text_hygiene("pass\x88word=R14MARK001122", strict=True, file_label="<mem>")), 0)
+        import time as _time
+        t_h0 = _time.monotonic()
+        run_eval.scan_text_hygiene(("{" + "Coo" + "kie:x}") * 1024, strict=True, file_label="<mem>")
+        self.assertLess((_time.monotonic() - t_h0) * 1000.0, 100.0, "Hygiene repeated {Cookie:x} MUST stay O(n)!")
+        # Quoted, JSON, & JSON-escaped `Authorization: "Bearer <redacted>"` and `--page-token` MUST produce ZERO hygiene false positives!
+        for clean_s in (
+            f'{k_auth_hdr}: "Bearer <redacted>"',
+            f'"{k_auth_hdr}": "Bearer <redacted>"',
+            json.dumps({k_auth_hdr: "Bearer <redacted>"}),
+            json.dumps({"text": f'{k_auth_hdr}: "Bearer <redacted>"'}),
+            f'"{k_auth_hdr}":\n  "Bearer <redacted>"',
+            'client --page-token=abc123456789',
+        ):
+            self.assertEqual(run_eval.scan_text_hygiene(clean_s, strict=True, file_label="<mem>"), [], clean_s)
+        for ev in (
+            {"args": {k_auth: "R9_JUDGE_MARK"}},
+            {"args": {k_aws: "R9_JUDGE_MARK", k_sig: "R9_JUDGE_MARK"}},
+            {"text": f"{{'{k_sig}': 'R9_JUDGE_MARK'}}"},
+            {"text": f"{k_hc}=lang=en; session=R9_JUDGE_MARK"},
+            {"text": f"{k_gh}=R9_JUDGE_MARK"},
+            {"text": f'"{k_gh}"="R9_JUDGE_MARK"'},
+            {"text": f"{k_xpt}: R9_JUDGE_MARK"},
+            {"text": f"mysql {flag_pw}=R9_JUDGE_MARK"},
+            {"text": f"mysql {flag_pw}=,R9_JUDGE_MARK"},
+            {"text": f"mysql {flag_pw}=a,R9_JUDGE_MARK"},
+            {"text": f"client {flag_pw} R9_JUDGE_MARK"},
+            {"text": f"client {flag_ak}=R9_JUDGE_MARK"},
+            {"text": "pass\x88word=R9_JUDGE_MARK"},
+            {"args": {"type": "\x1b[31mreasoning\x1b[0m", "text": "R9_JUDGE_MARK"}},
+            {"text": f"{{'{k_app}': 'R9_JUDGE_MARK'}}"},
+            {"text": "{'type': 'reasoning', 'text': 'R9_JUDGE_MARK'}"},
+            {"text": "{ type: 'reasoning', text: 'R9_JUDGE_MARK' }"},
+            {"text": "{\n  type: \x1b[32m'reasoning'\x1b[39m,\n  text: \x1b[32m'R9_JUDGE_MARK'\x1b[39m\n}"},
+            {"text": "{ type: \x1b[38:2::0:255:0m'reasoning'\x1b[0m, text: 'R9_JUDGE_MARK' }"},
+            {"text": "{ type: \x9b38:2::0:255:0m'reasoning'\x9b0m, text: 'R9_JUDGE_MARK' }"},
+            {"text": json.dumps({"type": "thinking", "text": "R9_JUDGE_MARK"})},
+            {"text": "prefix: " + json.dumps({k_pw: ["R9_JUDGE_MARK"]})},
+        ):
+            raw = [{"id": "syn-r9", "dimension": "work_drift", "events": [{"line": 1, "type": "tool_start", **ev}]}]
+            items, _ = run_eval.build_blind_judge_input(raw)
+            prompt_s = json.dumps(items, ensure_ascii=False)
+            self.assertNotIn("R9_JUDGE_MARK", prompt_s, str(ev))
+            run_eval.assert_no_label_leakage(prompt_s, items, raw)
 
 
 if __name__ == "__main__":
