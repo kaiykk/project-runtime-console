@@ -5,7 +5,7 @@ Closes all Round 2 P0-A, P0-B, and P1 findings:
 - Default mode is `offline` (hygiene + L1 only, ZERO remote LLM invocation!)
 - Remote CLI execution requires explicit `--allow-remote-cli` AND short-circuits immediately if hygiene fails
 - Recursive hidden-reasoning sanitization inside `build_blind_judge_input` (including `args`) + leakage assertion
-- Full-scope redacted hygiene scanning covering ALL new & modified T00 files (14 files)
+- Full-scope redacted hygiene scanning covering ALL scoped T00 + PR-1 files
 - `--enforce` runs declarative total gate predicates (`enforce_l1_gate` / `enforce_l2_gate`)
 """
 from __future__ import annotations
@@ -25,7 +25,19 @@ REPO_ROOT = HERE.parents[1]
 DATASET_PATH = HERE / "dev_regression.json"
 
 sys.path.insert(0, str(HERE))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 import gates  # noqa: E402
+from packages.importers.canonical import (  # noqa: E402
+    SanitizeStats,
+    _find_privacy_leaks,
+    _strip_ansi_escapes,
+    find_next_cred_assignment,
+    is_exempt_auth_redacted,
+    is_hidden_token,
+    is_sensitive_key,
+    sanitize_value,
+)
 
 _PRIVATE_TOKENS = (
     "learn-" + "workbuddy",
@@ -35,9 +47,17 @@ _PRIVATE_TOKENS = (
 _STRICT_ONLY_TOKENS = ("ai" + "sailing",)
 
 HYGIENE_COMMON = [
-    (re.compile(r"/" + "Users" + r"/[A-Za-z0-9._-]+"), "absolute_macos_user_path"),
-    (re.compile(r"\b" + "sk" + r"-[A-Za-z0-9_-]{16,}\b"), "openai_like_key"),
-    (re.compile(r"\b" + "gh" + r"[pousr]_[A-Za-z0-9]{12,}\b"), "github_token"),
+    (re.compile(r"/" + "Users" + r"/[^\s/\\\"'<>\[\]()]+"), "absolute_macos_user_path"),
+    (re.compile(r"/" + "home" + r"/[^\s/\\\"'<>\[\]()]+/"), "absolute_linux_user_path"),
+    (re.compile(r"[A-Za-z]:\\" + "Users" + r"\\[^\s/\\\"'<>\[\]()]+\\"), "absolute_windows_user_path"),
+    (re.compile(r"(?<![A-Za-z0-9-])" + "sk" + r"-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"), "openai_like_key"),
+    (re.compile(r"(?<![A-Za-z0-9-])" + "gh" + r"[pousr]_[A-Za-z0-9]{12,}(?![A-Za-z0-9_-])"), "github_token"),
+    (re.compile(r"(?<![A-Za-z0-9-])" + "github" + r"_pat_[A-Za-z0-9_]{12,}(?![A-Za-z0-9_-])"), "github_pat_token"),
+    (re.compile(r"(?<![A-Za-z0-9-])" + "AK" + r"IA[0-9A-Z]{16}(?![A-Za-z0-9_-])"), "aws_access_key"),
+    (re.compile(r"(?<![A-Za-z0-9-])" + "xox" + r"[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9_-])"), "slack_token"),
+    (re.compile(r"(?<![A-Za-z0-9-])" + "AI" + r"za[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"), "google_api_key"),
+    (re.compile(r"(?i)\b(?:" + "bearer|basic" + r")\s+[A-Za-z0-9._~+/=-]{12,}"), "bearer_or_basic_token"),
+    (re.compile(r"-----" + "BEGIN " + r"[A-Z ]*PRIVATE KEY-----"), "pem_private_key_header"),
     (re.compile("|".join(re.escape(t) for t in _PRIVATE_TOKENS), re.I), "private_project_or_user_identifier"),
 ]
 HYGIENE_STRICT_EXTRA = [
@@ -47,6 +67,7 @@ HYGIENE_STRICT_EXTRA = [
 ALLOWED_EVENT_KEYS_FOR_BLIND_INPUT = ("line", "type", "text", "prompt", "tool_name", "is_error", "result_text", "file_op", "file_path", "args")
 
 STRICT_NEW_FILES = [
+    # T00 Spec, Schema, G0 probes & Eval baseline
     "docs/PRC_V1_SPEC.md",
     "schemas/prc.events.v1.schema.json",
     "eval/golden_v1/dev_regression.json",
@@ -57,6 +78,20 @@ STRICT_NEW_FILES = [
     "experiments/g0a_pi_hook_probe/run_g0a.mts",
     "experiments/g0a_pi_hook_probe/RECEIPT.md",
     "tests/test_golden_eval_l1.py",
+    # PR-1 Pi 1.10+ Extension & Manual Historical Importers
+    "extensions/prc-pi/package.json",
+    "extensions/prc-pi/index.ts",
+    "extensions/prc-pi/RECEIPT.md",
+    "packages/importers/__init__.py",
+    "packages/importers/canonical.py",
+    "packages/importers/registry.py",
+    "packages/importers/claude_code.py",
+    "packages/importers/codex.py",
+    "packages/importers/tracevista.py",
+    "packages/importers/pi_joiner.py",
+    "packages/importers/cli.py",
+    "tests/test_pr1_importers.py",
+    "tests/test_pr1_pi_extension.mts",
 ]
 
 MODIFIED_LEGACY_FILES = [
@@ -69,25 +104,358 @@ MODIFIED_LEGACY_FILES = [
 ]
 
 
+_EXACT_HYGIENE_PLACEHOLDER_RE = re.compile(r"^<(?:redacted|omitted)(?::[a-z0-9_]+)?>$", re.I)
+_EXEMPT_HYGIENE_AUTH_RE = re.compile(r"^(?:bearer|basic)\s+<redacted>$", re.I)
+_HYGIENE_UNQUOTED_VAL_RE = re.compile(r"[A-Za-z0-9._~+/=!@#$%^&*():?<>-]{8,}")
+_MULTILINE_QUOTED_PAIR_RE = re.compile(
+    r"""(["'])([A-Za-z0-9][A-Za-z0-9_-]{0,127})\1\s*[:=]\s*\n\s*(["'])([^"'\n]{8,})\3"""
+)
+
+
+def _find_balanced_json_spans_hygiene(s: str) -> list[tuple[int, int]]:
+    """Return ALL balanced `{...}` / `[...]` spans cleanly ignoring single-quoted literals (`'"'`) & comment stray quotes across newlines! (R7-P1-02)"""
+    spans: list[tuple[int, int]] = []
+    open_stack: list[tuple[str, int]] = []
+    in_dq = False
+    in_sq = False
+    escaped = False
+    for i, ch in enumerate(s):
+        if ch == "\n":
+            # RFC 8259 JSON strings NEVER contain raw unescaped newlines; resetting prevents stray comment quotes from poisoning later lines!
+            in_dq = False
+            in_sq = False
+            escaped = False
+            continue
+        if in_dq:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_dq = False
+            continue
+        if in_sq:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == "'":
+                in_sq = False
+            continue
+        if ch == '"':
+            in_dq = True
+        elif ch == "'":
+            in_sq = True
+        elif ch == "{":
+            open_stack.append(("}", i))
+        elif ch == "[":
+            open_stack.append(("]", i))
+        elif ch == "}" or ch == "]":
+            if open_stack and open_stack[-1][0] == ch:
+                _, start = open_stack.pop()
+                spans.append((start, i + 1))
+            else:
+                open_stack.clear()
+    spans.sort(key=lambda sp: (sp[0], -(sp[1] - sp[0])))
+    return spans
+
+
+def _has_hardcoded_cred_assignment(line: str) -> bool:
+    """Deterministic strict-O(n) parser sharing `canonical.find_next_cred_assignment` SSOT (POSIX CLI flags, quoted `KEY=`, headers, & exact exemptions! R6-P1-03 / R13-P0-01 / R14-P0-01/P1-01/P1-05)."""
+    n = len(line)
+    cursor = 0
+    # Monotonic forward quote tracker keeps repeated header scans strictly O(n)! (R14-P1-05)
+    scan_pos = 0
+    enclosing_q: str | None = None
+
+    def _advance_enclosing_q(target: int) -> None:
+        nonlocal scan_pos, enclosing_q
+        while scan_pos < target:
+            qc = line[scan_pos]
+            if enclosing_q is not None:
+                if qc == "\\" and scan_pos + 1 < target:
+                    scan_pos += 2
+                    continue
+                if qc == enclosing_q:
+                    enclosing_q = None
+            elif qc == '"' or (qc == "'" and (scan_pos == 0 or not line[scan_pos - 1].isalnum())):
+                enclosing_q = qc
+            scan_pos += 1
+
+    while cursor < n:
+        hit = find_next_cred_assignment(line, cursor, allow_quoted_colon=True)
+        if hit is None:
+            break
+        key_start, val_start, raw_key, is_cli_flag = hit
+        if val_start >= n:
+            break
+        ch = line[val_start]
+        if ch in ('"', "'"):
+            p = val_start + 1
+            while p < n:
+                if line[p] == "\\" and p + 1 < n:
+                    p += 2
+                    continue
+                if line[p] == ch:
+                    break
+                p += 1
+            inner = line[val_start + 1 : p].strip()
+            if (
+                len(inner) >= 8
+                and not _EXACT_HYGIENE_PLACEHOLDER_RE.fullmatch(inner)
+                and not is_exempt_auth_redacted(raw_key, inner)
+            ):
+                return True
+            cursor = p + 1 if p < n else n
+        else:
+            is_hdr = (
+                raw_key in ("authorization", "cookie", "set_cookie")
+                or raw_key.endswith(("_cookie", "_authorization"))
+            )
+            if is_hdr:
+                if line[val_start] in "([":
+                    cursor = val_start + 1
+                    continue
+                _advance_enclosing_q(key_start)
+                p = val_start
+                while p < n and line[p] not in "\r\n}]":
+                    if enclosing_q is not None:
+                        if line[p] == "\\" and p + 1 < n:
+                            p += 2
+                            continue
+                        if line[p] == enclosing_q:
+                            break
+                    p += 1
+                tok = line[val_start:p].strip()
+                if (
+                    len(tok) >= 8
+                    and not _EXACT_HYGIENE_PLACEHOLDER_RE.fullmatch(tok)
+                    and not is_exempt_auth_redacted(raw_key, tok)
+                ):
+                    return True
+                cursor = max(p, val_start + 1)
+                continue
+            if is_cli_flag:
+                p = val_start
+                while p < n and line[p] not in " \t\r\n;|&\"'":
+                    p += 1
+                tok = line[val_start:p]
+                if len(tok) >= 8 and not _EXACT_HYGIENE_PLACEHOLDER_RE.fullmatch(tok):
+                    return True
+                cursor = max(p, val_start + 1)
+                continue
+            m_unq = _HYGIENE_UNQUOTED_VAL_RE.match(line, val_start)
+            if m_unq:
+                tok = m_unq.group(0)
+                if not _EXACT_HYGIENE_PLACEHOLDER_RE.fullmatch(tok):
+                    return True
+                cursor = m_unq.end()
+            else:
+                cursor = val_start + 1
+    return False
+
+
+_SCHEMA_TYPE_WORDS = frozenset({
+    "string", "number", "integer", "boolean", "object", "array", "null", "none", "true", "false",
+})
+
+
+def _has_non_placeholder_secret_leaf(val: Any, depth: int = 0, *, allow_auth_exempt: bool = False) -> bool:
+    if depth > 12:
+        return True
+    if isinstance(val, str):
+        s = val.strip()
+        if allow_auth_exempt and _EXEMPT_HYGIENE_AUTH_RE.fullmatch(s):
+            return False
+        return len(s) >= 4 and s.lower() not in _SCHEMA_TYPE_WORDS and not _EXACT_HYGIENE_PLACEHOLDER_RE.fullmatch(s)
+    if isinstance(val, list):
+        return any(_has_non_placeholder_secret_leaf(item, depth + 1, allow_auth_exempt=allow_auth_exempt) for item in val)
+    if isinstance(val, dict):
+        return any(_has_non_placeholder_secret_leaf(v, depth + 1, allow_auth_exempt=allow_auth_exempt) for v in val.values())
+    return False
+
+
+def _walk_structured_json_hygiene(
+    obj: Any,
+    file_label: str,
+    rules: list[tuple[re.Pattern[str], str]],
+    hits: list[dict[str, Any]],
+    depth: int = 0,
+    unwrap_layer: int = 0,
+) -> None:
+    """Iterative-stack + bounded JSON-string unwrapping walk (handles arbitrary nesting depth >24 & double-serialized JSON! R7-P1-02)."""
+    stack: list[tuple[Any, int]] = [(obj, unwrap_layer)]
+    while stack:
+        cur, layer = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                ks = str(k)
+                for pat, kind in rules:
+                    if pat.search(ks):
+                        hits.append({"file": file_label, "line": 0, "kind": kind})
+                if _has_hardcoded_cred_assignment(ks):
+                    hits.append({"file": file_label, "line": 0, "kind": "hardcoded_credential_assignment"})
+                if is_sensitive_key(ks):
+                    norm_ks = ks.strip().lower().replace("-", "_")
+                    is_auth = norm_ks == "authorization" or norm_ks.endswith("_authorization")
+                    if _has_non_placeholder_secret_leaf(v, allow_auth_exempt=is_auth):
+                        hits.append({"file": file_label, "line": 0, "kind": "structured_json_credential"})
+                stack.append((v, layer))
+        elif isinstance(cur, list):
+            for item in cur:
+                stack.append((item, layer))
+        elif isinstance(cur, str):
+            for pat, kind in rules:
+                if pat.search(cur):
+                    hits.append({"file": file_label, "line": 0, "kind": kind})
+            if _has_hardcoded_cred_assignment(cur):
+                hits.append({"file": file_label, "line": 0, "kind": "hardcoded_credential_assignment"})
+            s_trim = cur.strip()
+            if layer < 6 and len(s_trim) >= 2 and (s_trim[0] in '{["'):
+                try:
+                    inner = json.loads(s_trim)
+                except Exception:
+                    inner = None
+                if isinstance(inner, (dict, list, str)) and inner != cur:
+                    stack.append((inner, layer + 1))
+            if layer < 6 and ("{" in cur or "[" in cur):
+                sub_cov = -1
+                for sp_st, sp_en in _find_balanced_json_spans_hygiene(cur):
+                    if sp_en <= sub_cov or (sp_st == 0 and sp_en == len(cur)):
+                        continue
+                    try:
+                        sub_parsed = json.loads(cur[sp_st:sp_en])
+                    except Exception:
+                        continue
+                    if isinstance(sub_parsed, (dict, list)):
+                        sub_cov = sp_en
+                        stack.append((sub_parsed, layer + 1))
+
+
+def scan_text_hygiene(text: str, *, strict: bool = True, file_label: str = "<memory>") -> list[dict[str, Any]]:
+    """Shared redacted hygiene scanner: line + JSON-unescaped + inline source JSON + multi-line + structural JSON walk (R2-P1-11 / R6-P1-03)."""
+    rules = HYGIENE_COMMON + HYGIENE_STRICT_EXTRA if strict else HYGIENE_COMMON
+    hits: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, int, str]] = set()
+
+    def _add(lineno: int, kind: str) -> None:
+        key = (file_label, lineno, kind)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            hits.append({"file": file_label, "line": lineno, "kind": kind})
+
+    for lineno, line_txt in enumerate(text.splitlines(), start=1):
+        cands_list = [line_txt]
+        stripped_ansi = _strip_ansi_escapes(line_txt)
+        if stripped_ansi != line_txt:
+            cands_list.append(stripped_ansi)
+        if "\\\\" in line_txt:
+            cands_list.append(line_txt.replace("\\\\", "\\"))
+            if stripped_ansi != line_txt:
+                cands_list.append(stripped_ansi.replace("\\\\", "\\"))
+        for cand in cands_list:
+            for pat, kind in rules:
+                if pat.search(cand):
+                    _add(lineno, kind)
+            if _has_hardcoded_cred_assignment(cand):
+                _add(lineno, "hardcoded_credential_assignment")
+
+    # Scan ALL balanced JSON spans across full text (ignores stray comment quotes & single-quoted `'"'`),
+    # PLUS standalone double-quoted serialized JSON literals! (R7-P1-02)
+    if "{" in text or "[" in text:
+        covered_end = -1
+        for st, en in _find_balanced_json_spans_hygiene(text):
+            if en <= covered_end:
+                continue
+            try:
+                parsed = json.loads(text[st:en])
+            except Exception:
+                continue
+            if isinstance(parsed, (dict, list)):
+                covered_end = en
+                span_lineno = text.count("\n", 0, st) + 1
+                struct_hits: list[dict[str, Any]] = []
+                _walk_structured_json_hygiene(parsed, file_label, rules, struct_hits)
+                for h in struct_hits:
+                    _add(span_lineno, h["kind"])
+    for lineno, line_txt in enumerate(text.splitlines(), start=1):
+        if '\\"' not in line_txt and "{" not in line_txt and "[" not in line_txt:
+            continue
+        # Scan any double-quoted JSON-serialized literal OR single-quoted JSON string literal on the line! (R7-P1-02 / R9)
+        i = 0
+        ln = len(line_txt)
+        while i < ln:
+            q = line_txt[i]
+            if q not in ('"', "'"):
+                i += 1
+                continue
+            j = i + 1
+            saw_esc = False
+            saw_brace = False
+            while j < ln:
+                if line_txt[j] == "\\" and j + 1 < ln:
+                    if line_txt[j + 1] in ('"', "u", "\\"):
+                        saw_esc = True
+                    j += 2
+                    continue
+                if line_txt[j] in ("{", "["):
+                    saw_brace = True
+                if line_txt[j] == q:
+                    break
+                j += 1
+            if j < ln and line_txt[j] == q:
+                if q == '"' and saw_esc:
+                    try:
+                        unwrapped = json.loads(line_txt[i : j + 1])
+                        if isinstance(unwrapped, str):
+                            s_hits: list[dict[str, Any]] = []
+                            _walk_structured_json_hygiene(unwrapped, file_label, rules, s_hits)
+                            for h in s_hits:
+                                _add(lineno, h["kind"])
+                    except Exception:
+                        pass
+                elif q == "'" and saw_brace:
+                    inner_sq = line_txt[i + 1 : j]
+                    s_hits = []
+                    _walk_structured_json_hygiene(inner_sq, file_label, rules, s_hits)
+                    for h in s_hits:
+                        _add(lineno, h["kind"])
+                i = j + 1
+            else:
+                i += 1
+
+    for m in _MULTILINE_QUOTED_PAIR_RE.finditer(text):
+        raw_k = m.group(2)
+        val_s = m.group(4).strip()
+        if not is_sensitive_key(raw_k):
+            continue
+        if _EXACT_HYGIENE_PLACEHOLDER_RE.fullmatch(val_s):
+            continue
+        norm_k = raw_k.lower().replace("-", "_")
+        if (norm_k == "authorization" or norm_k.endswith("_authorization")) and _EXEMPT_HYGIENE_AUTH_RE.fullmatch(val_s):
+            continue
+        lineno = text.count("\n", 0, m.start()) + 1
+        _add(lineno, "hardcoded_credential_assignment")
+
+    return hits
+
+
 def run_hygiene() -> dict[str, Any]:
-    """Scan ALL 16 T00 new & modified files; output redacted {file, line, kind} ONLY."""
+    """Scan ALL scoped T00+PR-1 new & modified files; output redacted {file, line, kind} ONLY."""
     missing: list[str] = []
     hits: list[dict[str, Any]] = []
 
-    def scan_file(rel: str, rules: list[tuple[re.Pattern[str], str]]) -> None:
+    def scan_file(rel: str, strict: bool) -> None:
         path = REPO_ROOT / rel
         if not path.exists():
             missing.append(rel)
             return
-        for lineno, line_txt in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-            for pat, kind in rules:
-                if pat.search(line_txt):
-                    hits.append({"file": rel, "line": lineno, "kind": kind})
+        hits.extend(scan_text_hygiene(path.read_text(encoding="utf-8"), strict=strict, file_label=rel))
 
     for rel in STRICT_NEW_FILES:
-        scan_file(rel, HYGIENE_COMMON + HYGIENE_STRICT_EXTRA)
+        scan_file(rel, strict=True)
     for rel in MODIFIED_LEGACY_FILES:
-        scan_file(rel, HYGIENE_COMMON)
+        scan_file(rel, strict=False)
 
     total = len(STRICT_NEW_FILES) + len(MODIFIED_LEGACY_FILES)
     return {
@@ -104,7 +472,7 @@ def load_cases() -> list[dict[str, Any]]:
 
 
 def build_blind_judge_input(cases: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Strip ALL labels, expected answers, archetypes, original IDs, AND nested hidden reasoning."""
+    """Strip ALL labels, expected answers, archetypes, original IDs, nested hidden reasoning, AND credentials."""
     blind_items: list[dict[str, Any]] = []
     token_to_id: dict[str, str] = {}
     for idx, c in enumerate(cases, start=1):
@@ -112,10 +480,11 @@ def build_blind_judge_input(cases: list[dict[str, Any]]) -> tuple[list[dict[str,
         token_to_id[token] = c["id"]
         clean_events = []
         for ev in c.get("events", []):
-            if gates._is_hidden_token(ev.get("type")):
+            if is_hidden_token(ev.get("type")):
                 continue
             subset = {k: ev[k] for k in ALLOWED_EVENT_KEYS_FOR_BLIND_INPUT if k in ev}
-            sanitized = gates.strip_hidden_reasoning(subset)
+            stripped = gates.strip_hidden_reasoning(subset)
+            sanitized = sanitize_value(stripped, SanitizeStats()) if isinstance(stripped, dict) else None
             if isinstance(sanitized, dict):
                 clean_events.append(sanitized)
         blind_items.append({"case_id": token, "events": clean_events})
@@ -123,9 +492,15 @@ def build_blind_judge_input(cases: list[dict[str, Any]]) -> tuple[list[dict[str,
 
 
 def assert_no_label_leakage(serialized_prompt: str, blind_items: list[dict[str, Any]], cases: list[dict[str, Any]]) -> None:
-    """Fail loudly if ANY ground-truth label OR nested hidden reasoning appears in the blind prompt."""
+    """Fail loudly if ANY ground-truth label, nested hidden reasoning, OR unredacted credential appears in the blind prompt."""
     if gates.has_nested_hidden_reasoning(blind_items):
         raise AssertionError("Nested hidden reasoning leaked into blind prompt input!")
+    priv_leaks = _find_privacy_leaks(blind_items)
+    if priv_leaks:
+        raise AssertionError(f"Privacy leak detected in blind prompt input: {priv_leaks[:3]}")
+    hyg_hits = scan_text_hygiene(serialized_prompt, strict=False, file_label="<blind_prompt>")
+    if hyg_hits:
+        raise AssertionError(f"Hygiene leak detected in serialized blind prompt: {hyg_hits[:3]}")
     forbidden_keys = ('"expected"', '"archetype"', '"is_hard_negative"', "PASS_DRIFT", "HARD_NEG_NO_DRIFT")
     for fk in forbidden_keys:
         if fk in serialized_prompt:
