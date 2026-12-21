@@ -1,41 +1,38 @@
 # Project Runtime Console
 
-PRC 是本地只读的 Agent 工作可视化阅读器。当前是尚未通过产品验收的工作基线，不是完成产品。
+PRC 是本地优先、证据可核验的 Agent 工作复盘与自我进化控制台。**当前状态：`NOT_ACCEPTED`**（仓库已完成 v1 规格冻结、正式事件 Schema 与 G0 排雷验证，PR-1 ~ PR-4 产品实现尚未交付）。
 
-## North Star / Experience Star
+## v1 目标定位（详见 [PRC_V1_SPEC.md](docs/PRC_V1_SPEC.md)）
 
-让非底层调试使用者通过统一可视化理解项目如何推进、执行者如何行动、一次请求怎样变成结果，并能随时核对依据。
+- **`Work`（默认首屏）**：10 秒看懂任务目标、推进阶段、跑偏/返工拐点与未验证项（单 Agent 线性展示，绝不空白）。
+- **`Agents`**：多代理空间分工（区分派生意图、授权边界、实际动作与偏差；缺证据诚实归入 `UNCLASSIFIED`）+ 四段式取证侧栏。
+- **`Trace`**：从步骤/节点下钻到轮次、工具调用/结果与单字段逐字原文，无损返回原视口与选区。
+- **`Evolve`**：离线异步 Dreaming + 三层 Eval 门禁 + Format C 极简清单与滑出抽屉；仅经人工确认精确 Diff 后带快照写入白名单规则文件，支持安全撤销与后续复发审计。
 
-- Work：工作内容演变；B2 人工案例是明确标注的参考，不冒充自动重建。
-- Agents：执行结构和过程；没有子 Agent 仍应有请求、动作、结果的有用执行图。
-- Trace：所选工作的具体执行；原始记录列表不是最终体验。
-- 侧栏：任务、这一步带来的变化、实际结果；身份与原文是展开依据。
+## 当前基线可运行命令
 
-B2/C 是批准的体验基础，Langfuse/ThoughtDAG 仅在明确补充层级后使用。当前任务摘要与完整 Trace 仍未完成，不能将保留的预览实现当作目标已经达成。
-
-## Run
+> **提示**：旧预览服务 `apps/console/server.py` 默认已 Fail-Closed 隔离（不扫描 `~/.codex/sessions`，不自动加载 B2 案例）；仅显式设置 `PRC_LOCAL_DIAGNOSTICS=1` / `PRC_LEGACY_DEMO=1` 时启用遗留诊断视图。不要将旧界面当作 v1 已验收成果。
 
 ```bash
+# 1. 运行仓库全部单元测试（含 20 项旧基线 + Golden Eval L1/防泄漏/隐私卫生/服务隔离测试）
+python3 -m unittest discover -s tests -v
+node tests/test_c_data.cjs
+python3 -m compileall -q apps packages tests eval
+
+# 2. 运行 G0a Pi 1.10+ 扩展探针（需已安装 @earendil-works/pi-coding-agent >= 1.10.0）
+node experiments/g0a_pi_hook_probe/run_g0a.mts
+
+# 3. 运行默认离线 G0b 隐私卫生扫描与 Dev/Regression L1 门禁（零远端调用）
+python3 eval/golden_v1/run_eval.py --mode offline --enforce
+
+# 4. 遗留预览服务（默认零私密扫描）
 python3 apps/console/server.py 4173
 ```
 
-打开 http://127.0.0.1:4173 。读取本机 `~/.codex/sessions` 和 `~/.codex/archived_sessions`，源文件只读。可以在 URL 指定 `session_id`；没有对应本机记录就报告缺失，不使用 mock 数据回退。当前保留的默认样本在其他机器上可能不存在。
+## 边界
 
-前端：共享 `prc-core.js`、单 Session `prc-execution.js`、C 预览 `prc-agents.js`、父侧适配 `prc-c-data.js`。只初始化一次。Work 仍读 B2 caseData；当前 Trace/历史返回和可读摘要有已知缺口，详见 [当前状态](docs/current-state.md)。
-
-## Checks
-
-```bash
-python3 -m unittest discover -s tests -v
-node tests/test_c_data.cjs
-python3 -m compileall -q apps packages tests
-git diff --check
-```
-
-默认测试仅使用合成/公开结构。固定私人样本诊断须显式设置 `PRC_LOCAL_DIAGNOSTICS=1` 且有相应数据访问许可；文件存在不等于样本 hash 和规则通过。`/acceptance.html` 只做历史案例诊断，其 PASS 不是产品认可，也不代表当前代码获得 DSH/global review。
-
-## Boundaries
-
-不上传原始 Session、凭证、隐藏推理或私人截图。常见凭证替换不是完整隐私保证。所有派发/步骤/顺序关系与摘要必须有来源；通知、助手自述与已验证结果分开。隐藏推理不作为说明来源。
-
-不迁移 Rust，不构建自动干预平台，不宣称完整自动跨 Session 重建。新实施前需要方案和独立、有界的 global review。项目 Issue 入口：https://github.com/kaiykk/project-runtime-console/issues/2
+- 观测层严格只读且 Fail-Open；不干预正在运行的 Agent，不构建编排控制面。
+- 隐藏推理（`thinking / redacted_thinking / reasoning`）递归剥离，严禁进入可读层或作为依据。
+- 不提交原始私人 Session、凭证、隐藏推理或本机个人路径到 Git。
+- `Evolve` 是唯一人工批准后的受控写盘例外（仅限 repo-local 白名单指令文件，带 `sha256` 乐观锁、快照与安全撤销）。
+- 项目 Issue 入口：https://github.com/kaiykk/project-runtime-console/issues/2

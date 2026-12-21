@@ -1,0 +1,293 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://project-runtime-console.local/schemas/prc.events.v1.schema.json",
+  "title": "PRC Canonical Event Envelope (prc.events.v1)",
+  "description": "Machine-verifiable canonical event schema shared across Pi live capture, manual historical importers (Claude Code, Codex, TraceVista), projections, Eval gates, Trace viewer, and Dreaming.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "event_id",
+    "record_ordinal",
+    "source",
+    "identity",
+    "timing",
+    "type",
+    "epistemic",
+    "privacy",
+    "evidence",
+    "payload"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "prc.events.v1"
+    },
+    "event_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Deterministic monotonic stable event ID within source_id (unique across reload/resume and idempotent across re-imports)."
+    },
+    "record_ordinal": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "0-based monotonic sequence index within the source stream."
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_id", "provider", "ingest_mode", "integrity"],
+      "properties": {
+        "source_id": { "type": "string", "minLength": 1 },
+        "provider": { "enum": ["pi", "claude_code", "codex", "tracevista", "unknown"] },
+        "provider_version": { "type": ["string", "null"] },
+        "ingest_mode": { "enum": ["live_extension", "manual_import"] },
+        "source_sha256": { "type": ["string", "null"] },
+        "integrity": { "enum": ["COMPLETE", "TRUNCATED", "CORRUPT_TAIL_SKIPPED", "PARTIAL"] }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["project_id", "run_id", "session_id", "agent_id", "turn_occurrence_id"],
+      "properties": {
+        "project_id": { "type": ["string", "null"] },
+        "run_id": { "type": "string", "minLength": 1 },
+        "session_id": { "type": "string", "minLength": 1 },
+        "agent_id": { "type": ["string", "null"] },
+        "turn_id": { "type": ["string", "null"] },
+        "turn_occurrence_id": { "type": ["string", "null"], "description": "Unique per turn occurrence to prevent repeated turn_id collisions." }
+      }
+    },
+    "timing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ts_utc", "ts_ms", "raw_ts", "ts_status"],
+      "properties": {
+        "ts_utc": { "type": ["string", "null"] },
+        "ts_ms": { "type": ["integer", "null"] },
+        "raw_ts": { "type": ["string", "integer", "number", "null"] },
+        "ts_status": { "enum": ["EXACT", "SYNTHESIZED_ORDER_ONLY", "MISSING"] }
+      }
+    },
+    "type": {
+      "enum": [
+        "session_start",
+        "session_resume",
+        "session_fork",
+        "session_reload",
+        "session_compact",
+        "session_shutdown",
+        "user_input",
+        "interaction_start",
+        "turn_start",
+        "turn_end",
+        "assistant_message",
+        "tool_start",
+        "tool_end",
+        "file_change",
+        "subagent_dispatch",
+        "subagent_result",
+        "agent_settled",
+        "import_gap",
+        "unknown_event"
+      ]
+    },
+    "lineage": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["parent_run_id", "parent_agent_id", "child_agent_id", "dispatch_id", "link_basis", "link_strength"],
+      "properties": {
+        "parent_run_id": { "type": ["string", "null"] },
+        "parent_agent_id": { "type": ["string", "null"] },
+        "child_agent_id": { "type": ["string", "null"] },
+        "dispatch_id": { "type": ["string", "null"] },
+        "link_basis": { "enum": ["NATIVE_SPAWN_ENVELOPE", "EXPLICIT_TOOL_CALL_ID", "ENV_DIR_HINT", "UNRESOLVED", "NONE"] },
+        "link_strength": { "enum": ["CONFIRMED", "PROVISIONAL", "UNRESOLVED", "NONE"] }
+      }
+    },
+    "provenance": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["channel", "actor", "trust_level", "is_machine_relay"],
+      "properties": {
+        "channel": { "enum": ["interactive_tty", "rpc", "extension", "cli_print", "tool_output", "imported_log", "unknown"] },
+        "actor": { "enum": ["human", "assistant", "tool", "system", "unknown"] },
+        "trust_level": { "enum": ["VERIFIED_HUMAN", "OBSERVED_RUNTIME", "UNTRUSTED_EXTERNAL", "INFERRED", "UNKNOWN"] },
+        "is_machine_relay": { "type": "boolean" },
+        "relay_reason": { "type": ["string", "null"] }
+      }
+    },
+    "epistemic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["origin", "verification_status"],
+      "properties": {
+        "origin": { "enum": ["NATIVE_OBSERVED", "AGENT_SELF_REPORT", "DERIVED_IMPORT", "DERIVED_LOCAL"] },
+        "verification_status": { "enum": ["UNVERIFIED", "TOOL_REPORTED_OK", "INDEPENDENTLY_VERIFIED", "CONTRADICTED", "NOT_APPLICABLE"] }
+      }
+    },
+    "privacy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["redacted", "truncated", "omitted_hidden_reasoning", "encrypted_payload", "unavailable_reason"],
+      "properties": {
+        "redacted": { "type": "boolean" },
+        "truncated": { "type": "boolean" },
+        "omitted_hidden_reasoning": { "type": "integer", "minimum": 0 },
+        "encrypted_payload": { "type": "boolean" },
+        "unavailable_reason": { "type": ["string", "null"] }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_id", "line", "byte_offset", "sanitized_payload_sha256", "verbatim_fields"],
+      "properties": {
+        "source_id": { "type": "string", "minLength": 1 },
+        "line": { "type": ["integer", "null"], "minimum": 1 },
+        "byte_offset": { "type": ["integer", "null"], "minimum": 0 },
+        "sanitized_payload_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Full 64-hex SHA-256 of the sanitized payload object (distinct from raw source file hash)."
+        },
+        "verbatim_fields": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Allowlisted single string payload keys eligible for verbatim quote anchoring."
+        }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "description": "Sanitized event-specific data. Must NEVER contain hidden reasoning keys or blocks at any depth.",
+      "properties": {
+        "text": { "type": ["string", "null"] },
+        "prompt": { "type": ["string", "null"] },
+        "tool_call_id": { "type": ["string", "null"] },
+        "parent_tool_call_id": { "type": ["string", "null"] },
+        "tool_name": { "type": ["string", "null"] },
+        "args": {},
+        "result_text": { "type": ["string", "null"] },
+        "is_error": { "type": ["boolean", "null"] },
+        "exit_code": { "type": ["integer", "null"] },
+        "duration_ms": { "type": ["integer", "number", "null"] },
+        "file_path": { "type": ["string", "null"] },
+        "file_op": { "enum": ["write", "edit", "delete", "rename", null] },
+        "file_evidence_level": { "enum": ["REQUESTED", "TOOL_REPORTED_OK", "FS_OBSERVED", "VERIFIED", null] },
+        "dispatch_prompt": { "type": ["string", "null"] },
+        "dispatch_status": { "enum": ["PLAINTEXT", "PROVIDER_ENCRYPTED", "UNAVAILABLE", null] },
+        "aborted": { "type": ["boolean", "null"] },
+        "stop_reason": { "type": ["string", "null"] }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "type": { "const": "agent_settled" } }, "required": ["type"] },
+      "then": {
+        "properties": {
+          "payload": {
+            "required": ["aborted"],
+            "properties": { "aborted": { "type": "boolean" } }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "type": { "const": "file_change" } }, "required": ["type"] },
+      "then": {
+        "properties": {
+          "payload": {
+            "required": ["file_path", "file_op", "file_evidence_level"],
+            "properties": {
+              "file_path": { "type": "string", "minLength": 1 },
+              "file_op": { "enum": ["write", "edit", "delete", "rename"] },
+              "file_evidence_level": { "enum": ["REQUESTED", "TOOL_REPORTED_OK", "FS_OBSERVED", "VERIFIED"] }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "provenance": {
+            "type": "object",
+            "properties": { "channel": { "const": "cli_print" } },
+            "required": ["channel"]
+          }
+        },
+        "required": ["provenance"]
+      },
+      "then": {
+        "properties": {
+          "provenance": {
+            "properties": { "trust_level": { "not": { "const": "VERIFIED_HUMAN" } } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "source": {
+            "properties": { "provider": { "const": "tracevista" } },
+            "required": ["provider"]
+          }
+        },
+        "required": ["source"]
+      },
+      "then": {
+        "properties": {
+          "epistemic": {
+            "properties": { "origin": { "const": "DERIVED_IMPORT" } }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "provenance": {
+            "type": "object",
+            "properties": { "trust_level": { "const": "VERIFIED_HUMAN" } },
+            "required": ["trust_level"]
+          }
+        },
+        "required": ["provenance"]
+      },
+      "then": {
+        "properties": {
+          "provenance": {
+            "required": ["actor", "channel", "trust_level", "is_machine_relay"],
+            "properties": {
+              "actor": { "const": "human" },
+              "channel": { "const": "interactive_tty" },
+              "is_machine_relay": { "const": false }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "lineage": {
+            "type": "object",
+            "properties": { "link_basis": { "const": "ENV_DIR_HINT" } },
+            "required": ["link_basis"]
+          }
+        },
+        "required": ["lineage"]
+      },
+      "then": {
+        "properties": {
+          "lineage": {
+            "properties": { "link_strength": { "enum": ["PROVISIONAL", "UNRESOLVED"] } }
+          }
+        }
+      }
+    }
+  ]
+}
