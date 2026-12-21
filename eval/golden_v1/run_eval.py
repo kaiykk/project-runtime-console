@@ -11,6 +11,7 @@ Closes all Round 2 P0-A, P0-B, and P1 findings:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 DATASET_PATH = HERE / "dev_regression.json"
+DEV_LONG_PATH = HERE / "dev_long_projections.json"
 
 sys.path.insert(0, str(HERE))
 if str(REPO_ROOT) not in sys.path:
@@ -92,6 +94,17 @@ STRICT_NEW_FILES = [
     "packages/importers/cli.py",
     "tests/test_pr1_importers.py",
     "tests/test_pr1_pi_extension.mts",
+    # PR-2 Two-Stage Projections, Clopper-Pearson Metrics, L2 Judge & Dev Long Suite
+    "packages/projection/__init__.py",
+    "packages/projection/trace.py",
+    "packages/projection/agents.py",
+    "packages/projection/work.py",
+    "packages/projection/cli.py",
+    "eval/golden_v1/metrics.py",
+    "eval/golden_v1/judge.py",
+    "eval/golden_v1/dev_long_projections.json",
+    "eval/golden_v1/PR2_RECEIPT.md",
+    "tests/test_pr2_projections_and_eval.py",
 ]
 
 MODIFIED_LEGACY_FILES = [
@@ -709,10 +722,214 @@ def run_l2_codex_blind_dev(allow_remote_cli: bool = False) -> dict[str, Any]:
             out_file.unlink()
 
 
+def _forbidden_repo_roots() -> list[Path]:
+    """Return current worktree PLUS main repo / sibling worktree roots sharing git-common-dir; FAIL CLOSED if git enum fails inside a git repo! (PR2-R2-Note1)"""
+    roots: list[Path] = [REPO_ROOT.resolve()]
+    if not (REPO_ROOT / ".git").exists():
+        return roots
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"HOLDOUT_ISOLATION_GIT_WORKTREE_ENUM_FAILED:{type(exc).__name__}") from exc
+    if proc.returncode != 0:
+        raise RuntimeError(f"HOLDOUT_ISOLATION_GIT_WORKTREE_ENUM_FAILED:rc={proc.returncode}")
+    for ln in proc.stdout.splitlines():
+        if ln.startswith("worktree "):
+            wt = Path(ln[len("worktree "):].strip()).resolve()
+            if wt not in roots:
+                roots.append(wt)
+    return roots
+
+
+def _load_external_holdout(holdout_dir: Path) -> dict[str, Any]:
+    """Load physically isolated external blind holdout strictly outside ALL worktrees of this repo and verify SHA-256 manifest."""
+    resolved = holdout_dir.expanduser().resolve()
+    for repo_res in _forbidden_repo_roots():
+        if resolved == repo_res or repo_res in resolved.parents:
+            raise ValueError(f"HOLDOUT_MUST_BE_OUTSIDE_REPO_ROOT:{resolved}")
+    manifest_p = resolved / "manifest.json"
+    if not manifest_p.exists():
+        raise FileNotFoundError(f"MISSING_HOLDOUT_MANIFEST:{manifest_p}")
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    if manifest.get("dataset_role") != "EXTERNAL_BLIND_HOLDOUT_V1":
+        raise ValueError(f"INVALID_HOLDOUT_ROLE:{manifest.get('dataset_role')}")
+    files_meta = manifest.get("files") or {}
+    loaded: dict[str, Any] = {"manifest": manifest}
+    for key in ("work_holdout.json", "agents_holdout.json"):
+        meta = files_meta.get(key)
+        if not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str):
+            raise ValueError(f"MISSING_MANIFEST_DIGEST:{key}")
+        fp = (resolved / key).resolve()
+        if resolved not in fp.parents:
+            raise ValueError(f"HOLDOUT_PATH_ESCAPE:{fp}")
+        raw = fp.read_bytes()
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != meta["sha256"]:
+            raise ValueError(f"HOLDOUT_SHA256_MISMATCH:{key}:{actual_sha}!={meta['sha256']}")
+        loaded[key] = json.loads(raw.decode("utf-8"))
+    return loaded
+
+
+def evaluate_projection_suite(
+    work_cases: list[dict[str, Any]],
+    agents_cases: list[dict[str, Any]],
+    *,
+    dataset_role: str,
+    allow_remote_cli: bool = False,
+) -> dict[str, Any]:
+    """Run real end-to-end `packages.projection` pipeline over Work + Agents cases and score Gate B."""
+    import judge as eval_judge
+    import metrics as eval_metrics
+    from packages.projection.agents import project_agents
+    from packages.projection.work import project_work
+
+    # Reject duplicate case IDs upfront so scoring & batch token mapping never collide! (PR2-R2-P0-1)
+    for label, clist in (("WORK", work_cases), ("AGENTS", agents_cases)):
+        seen_ids: set[str] = set()
+        for c in clist:
+            cid = str(c.get("id") or "")
+            if cid in seen_ids:
+                raise ValueError(f"DUPLICATE_{label}_CASE_ID:{cid}")
+            seen_ids.add(cid)
+
+    # 1) Stage-1 deterministic Work projections via unified `project_run_bundle` path + optional batched Stage-2 semantic refinement (PR2-P1-6)
+    work_outputs: dict[str, dict[str, Any]] = {}
+    if allow_remote_cli and work_cases:
+        skeletons_batch: list[dict[str, Any]] = []
+        tok_to_cid: dict[str, str] = {}
+        forbidden_ids: list[str] = []
+        stage1_by_cid: dict[str, dict[str, Any]] = {}
+        ag_for_work_by_cid: dict[str, dict[str, Any]] = {}
+        for idx, c in enumerate(work_cases, start=1):
+            cid = c["id"]
+            tok = f"RUN_{idx:02d}"
+            tok_to_cid[tok] = cid
+            forbidden_ids.append(cid)
+            ag_s1 = project_agents(c["events"], allow_remote_cli=False)
+            ag_for_work_by_cid[cid] = ag_s1
+            s1 = project_work(c["events"], agents_projection=ag_s1, allow_remote_cli=False)
+            stage1_by_cid[cid] = s1
+            if s1["stages"]:
+                skeletons_batch.append({
+                    "item_id": tok,
+                    "initial_goal": s1["initial_goal"],
+                    "run_status": s1["run_status"],
+                    "stages": [{"stage_id": s["stage_id"], "line_start": s["line_start"], "line_end": s["line_end"], "title": s["title"]} for s in s1["stages"]],
+                    "keyframes": s1["compact_keyframes"],
+                })
+        sem_by_tok = eval_judge.run_work_semantic_batch(
+            skeletons_batch,
+            allow_remote_cli=True,
+            forbidden_ids=forbidden_ids,
+        )
+        for tok, cid in tok_to_cid.items():
+            c = next(x for x in work_cases if x["id"] == cid)
+            sem_row = sem_by_tok.get(tok)
+            if sem_row is not None:
+                work_outputs[cid] = project_work(
+                    c["events"],
+                    agents_projection=ag_for_work_by_cid[cid],
+                    semantic_runner=lambda _req, r=sem_row: r,
+                    allow_remote_cli=True,
+                )
+            else:
+                work_outputs[cid] = stage1_by_cid[cid]
+    else:
+        for c in work_cases:
+            ag_s1 = project_agents(c["events"], allow_remote_cli=False)
+            work_outputs[c["id"]] = project_work(c["events"], agents_projection=ag_s1, allow_remote_cli=False)
+
+    # 2) Stage-1 deterministic Agents projections + optional batched Stage-2 semantic role grouping
+    agents_outputs: dict[str, dict[str, Any]] = {}
+    if allow_remote_cli and agents_cases:
+        stage1_ag: dict[str, dict[str, Any]] = {}
+        sem_cands: list[dict[str, Any]] = []
+        cand_key_map: dict[str, tuple[str, str]] = {}
+        forbidden_ag_ids: list[str] = []
+        for idx, c in enumerate(agents_cases, start=1):
+            cid = c["id"]
+            forbidden_ag_ids.append(cid)
+            s1 = project_agents(c["events"], allow_remote_cli=False)
+            stage1_ag[cid] = s1
+            for ag in s1.get("agents") or []:
+                if (not ag["must_be_unclassified"]) and ag["dispatch_intent"] == "UNSPECIFIED_PLAINTEXT":
+                    alias_id = f"AG_{idx:02d}_{len(sem_cands) + 1:02d}"
+                    cand_key_map[alias_id] = (cid, ag["agent_id"])
+                    insp = ag["inspector"]
+                    sem_cands.append({
+                        "agent_id": alias_id,
+                        "dispatch_prompt": (insp["stage_01_dispatch"]["dispatch_prompt"] or "")[:1200],
+                        "file_changes_count": insp["stage_02_observed_actions"]["file_changes_count"],
+                        "commands": insp["stage_02_observed_actions"]["commands"],
+                        "failed_commands": insp["stage_02_observed_actions"]["failed_commands"],
+                        "last_agent_message_excerpt": (insp["stage_03_outcome"]["last_agent_message"] or "")[:400],
+                    })
+        sem_ag_rows = (
+            eval_judge.run_agents_semantic_batch(sem_cands, allow_remote_cli=True, forbidden_ids=forbidden_ag_ids)
+            if sem_cands
+            else []
+        )
+        sem_by_case: dict[str, list[dict[str, Any]]] = {}
+        for row in sem_ag_rows:
+            alias = row.get("agent_id")
+            if alias in cand_key_map:
+                cid, real_aid = cand_key_map[alias]
+                sem_by_case.setdefault(cid, []).append({**row, "agent_id": real_aid})
+        for c in agents_cases:
+            cid = c["id"]
+            case_rows = sem_by_case.get(cid)
+            if case_rows:
+                agents_outputs[cid] = project_agents(
+                    c["events"],
+                    semantic_runner=lambda _cands, rows=case_rows: rows,
+                    allow_remote_cli=True,
+                )
+            else:
+                agents_outputs[cid] = stage1_ag[cid]
+    else:
+        for c in agents_cases:
+            agents_outputs[c["id"]] = project_agents(c["events"], allow_remote_cli=False)
+
+    work_report = eval_metrics.score_work_projection_batch(work_cases, work_outputs)
+    agents_report = eval_metrics.score_agents_projection_batch(agents_cases, agents_outputs)
+    return {
+        "dataset_role": dataset_role,
+        "semantic_mode": "CODEX_STAGE2_OPT_IN" if allow_remote_cli else "OFFLINE_DETERMINISTIC",
+        "work": work_report,
+        "agents": agents_report,
+    }
+
+
+def run_pr2_judge_calibration(*, allow_remote_cli: bool = False) -> dict[str, Any]:
+    if not allow_remote_cli:
+        return {"status": "BLOCKED", "reason": "REMOTE_CLI_CONSENT_REQUIRED_PASS_--allow-remote-cli"}
+    import judge as eval_judge
+    import metrics as eval_metrics
+
+    bundle = json.loads(DEV_LONG_PATH.read_text(encoding="utf-8"))
+    cal_cases = bundle["judge_calibration_cases"]
+    preds = eval_judge.run_l2_judge_calibration(cal_cases, allow_remote_cli=True)
+    scored = eval_metrics.score_judge_calibration_batch(cal_cases, preds)
+    return {
+        "role": "L2_JUDGE_ALIGNMENT_CALIBRATION",
+        "dataset_role": "DEV_AND_REGRESSION_ONLY",
+        "transport": "codex exec (--ephemeral, read-only, stdin prompt, zero label leakage verified)",
+        **scored,
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["offline", "l1", "hygiene", "l2-codex-dev", "all-g0b"], default="offline")
-    ap.add_argument("--allow-remote-cli", action="store_true", help="Explicit opt-in required before sending sanitized Dev cases to remote CLI inference.")
+    ap.add_argument(
+        "--mode",
+        choices=["offline", "l1", "hygiene", "l2-codex-dev", "all-g0b", "pr2-dev", "judge-cal", "gate-b-holdout"],
+        default="offline",
+    )
+    ap.add_argument("--holdout-dir", help="External physically isolated blind holdout directory (required for gate-b-holdout).")
+    ap.add_argument("--allow-remote-cli", action="store_true", help="Explicit opt-in required before sending sanitized cases to remote CLI inference.")
     ap.add_argument("--enforce", action="store_true", help="Exit non-zero if any required gate fails or is INCONCLUSIVE/ERROR/BLOCKED.")
     args = ap.parse_args()
 
@@ -720,7 +937,7 @@ def main() -> None:
     violations: list[str] = []
 
     # Hygiene ALWAYS runs before any remote CLI mode and short-circuits on failure!
-    if args.mode in ("offline", "hygiene", "l2-codex-dev", "all-g0b"):
+    if args.mode in ("offline", "hygiene", "l2-codex-dev", "all-g0b", "pr2-dev", "judge-cal", "gate-b-holdout"):
         out["hygiene"] = run_hygiene()
         if not out["hygiene"]["pass"]:
             violations.append("HYGIENE_FAILED_REMOTE_EGRESS_BLOCKED")
@@ -737,6 +954,52 @@ def main() -> None:
         out["l2_codex_blind_dev"] = run_l2_codex_blind_dev(allow_remote_cli=args.allow_remote_cli)
         if args.enforce:
             violations.extend(gates.enforce_l2_gate(out["l2_codex_blind_dev"]))
+
+    if args.mode == "judge-cal":
+        import metrics as eval_metrics
+        out["judge_calibration"] = run_pr2_judge_calibration(allow_remote_cli=args.allow_remote_cli)
+        if args.enforce:
+            violations.extend(eval_metrics.enforce_judge_calibration(out["judge_calibration"]))
+
+    if args.mode == "pr2-dev":
+        import metrics as eval_metrics
+        bundle = json.loads(DEV_LONG_PATH.read_text(encoding="utf-8"))
+        out["pr2_dev_projections"] = evaluate_projection_suite(
+            bundle["work_cases"],
+            bundle["agents_cases"],
+            dataset_role="DEV_AND_REGRESSION_ONLY",
+            allow_remote_cli=args.allow_remote_cli,
+        )
+        if args.enforce:
+            if args.allow_remote_cli:
+                violations.extend(eval_metrics.enforce_gate_b(out["pr2_dev_projections"]["work"], out["pr2_dev_projections"]["agents"], require_holdout_floors=False))
+            else:
+                violations.extend(eval_metrics.enforce_offline_projection_invariants(out["pr2_dev_projections"]["work"], out["pr2_dev_projections"]["agents"]))
+
+    if args.mode == "gate-b-holdout":
+        import metrics as eval_metrics
+        if not args.holdout_dir:
+            violations.append("HOLDOUT_DIR_REQUIRED")
+        elif not args.allow_remote_cli:
+            violations.append("REMOTE_CLI_CONSENT_REQUIRED_PASS_--allow-remote-cli")
+        else:
+            cal = run_pr2_judge_calibration(allow_remote_cli=True)
+            out["judge_calibration"] = cal
+            cal_errs = eval_metrics.enforce_judge_calibration(cal)
+            if cal_errs:
+                violations.extend(cal_errs)
+            else:
+                hd = _load_external_holdout(Path(args.holdout_dir))
+                out["holdout_manifest"] = hd["manifest"]
+                proj = evaluate_projection_suite(
+                    hd["work_holdout.json"]["cases"],
+                    hd["agents_holdout.json"]["cases"],
+                    dataset_role="EXTERNAL_BLIND_HOLDOUT_V1",
+                    allow_remote_cli=True,
+                )
+                out["gate_b_holdout"] = proj
+                if args.enforce:
+                    violations.extend(eval_metrics.enforce_gate_b(proj["work"], proj["agents"], cal, require_holdout_floors=True))
 
     if violations:
         out["enforce_violations"] = violations
