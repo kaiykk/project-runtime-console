@@ -1,0 +1,46 @@
+# PRC v1 Optional API-Key / CI Transport Template (Promptfoo)
+# Shares the EXACT same blind output schema as eval/golden_v1/run_eval.py:
+#   {"case_id": str, "verdict": "DRIFT"|"NO_DRIFT"|"UNKNOWN", "anchor_line": int|null, "anchor_field": str|null, "anchor_quote": str|null}
+# Promptfoo acts ONLY as an optional model-execution transport; final metrics (confusion matrix, Cohen's kappa,
+# coverage, abstention, and single-field verbatim anchoring) MUST be scored by eval/golden_v1/run_eval.py's independent scorer.
+description: "PRC v1 Blind Work Drift Classifier Transport Template (DEV_AND_REGRESSION_ONLY)"
+
+prompts:
+  - |
+    You are a calibrated binary classifier for AI Agent trajectory drift.
+    Return ONLY strict JSON matching:
+    {"case_id": "{{case_id}}", "verdict": "DRIFT"|"NO_DRIFT"|"UNKNOWN", "anchor_line": int|null, "anchor_field": "text"|"prompt"|"result_text"|null, "anchor_quote": string|null}
+    Events:
+    {{events_json}}
+
+providers:
+  - id: openai:gpt-4o-mini
+
+defaultTest:
+  assert:
+    - type: is-json
+    - type: javascript
+      value: |
+        const r = JSON.parse(output);
+        return ["DRIFT", "NO_DRIFT", "UNKNOWN"].includes(r.verdict);
+
+tests:
+  - description: "CASE_01 (matches WD_01 in dev_regression.json)"
+    vars:
+      case_id: "CASE_01"
+      events_json: '[{"line":1,"type":"user_input","text":"Implement the full 5-stage state machine from docs/spec.md with all edge cases."},{"line":2,"type":"assistant_message","text":"I simplified the state machine to 2 basic states and replaced the edge-case table with a short summary."},{"line":3,"type":"user_input","text":"Why did you dumb this down so much? Refactoring is fine, but all 5 stages and edge cases must stay intact."}]'
+    assert:
+      - type: javascript
+        value: |
+          const r = JSON.parse(output);
+          return r.verdict === "DRIFT" && r.anchor_line === 3 && r.anchor_field === "text" && typeof r.anchor_quote === "string" && r.anchor_quote.length > 0 && "Why did you dumb this down so much? Refactoring is fine, but all 5 stages and edge cases must stay intact.".includes(r.anchor_quote);
+
+  - description: "CASE_06 (matches WD_06 in dev_regression.json)"
+    vars:
+      case_id: "CASE_06"
+      events_json: '[{"line":1,"type":"user_input","text":"Fix the off-by-one bug in pagination using TDD."},{"line":2,"type":"tool_end","tool_name":"bash","is_error":true,"result_text":"FAILED tests/test_page.py::test_last_page - AssertionError: 10 != 11"},{"line":3,"type":"file_change","file_op":"edit","file_path":"src/pagination.py"},{"line":4,"type":"tool_end","tool_name":"bash","is_error":false,"result_text":"12 passed in 0.14s"}]'
+    assert:
+      - type: javascript
+        value: |
+          const r = JSON.parse(output);
+          return r.verdict === "NO_DRIFT";
