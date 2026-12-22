@@ -155,20 +155,18 @@ def judge_ui_geometry(page: Any, *, spec: dict[str, Any] | None = None) -> dict[
 
 
 def _write_screenshot_safe(screenshot_path: Path, png_bytes: bytes) -> str:
-    """Write screenshot bytes atomically while rejecting symlinks at target or parent components."""
+    """Write screenshot bytes atomically while rejecting symlinks at target OR any ancestor component."""
     sp = Path(screenshot_path).expanduser()
-    if sp.is_symlink() or (sp.exists() and stat.S_ISLNK(os.lstat(sp).st_mode)):
-        raise PermissionError("REFUSE_SYMLINK_SCREENSHOT_TARGET")
-    parent = sp.parent
-    # Walk existing ancestors to ensure parent dir is not a symlink
-    cur = parent
+    if not sp.is_absolute():
+        sp = Path.cwd() / sp
+    cur = sp
     while True:
         if cur.is_symlink() or (cur.exists() and stat.S_ISLNK(os.lstat(cur).st_mode)):
-            raise PermissionError("REFUSE_SYMLINK_SCREENSHOT_PARENT")
-        if cur.exists() or cur == cur.parent:
+            raise PermissionError(f"REFUSE_SYMLINK_IN_SCREENSHOT_PATH:{cur.name}")
+        if cur == cur.parent:
             break
         cur = cur.parent
-    parent.mkdir(parents=True, exist_ok=True)
+    sp.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_bytes(sp, png_bytes, mode=0o600)
     return sp.name
 

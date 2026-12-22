@@ -214,15 +214,23 @@ class TestDirection1MainlineGates(unittest.TestCase):
 
         self.assertLess(time.monotonic() - t0, 10.0)
 
-        # Round-1 P0 regression: screenshot writer MUST reject symlink target!
+        # Round-1/2 P0 regression: screenshot writer MUST reject symlink target OR symlink ancestor!
         with tempfile.TemporaryDirectory() as td:
-            victim = Path(td) / "victim.txt"
+            td_real = Path(td).resolve()
+            victim = td_real / "victim.txt"
             victim.write_text("KEEP", encoding="utf-8")
-            sym = Path(td) / "shot.png"
+            sym = td_real / "shot.png"
             os.symlink(victim, sym)
             with self.assertRaises(PermissionError):
                 _write_screenshot_safe(sym, b"\x89PNG\r\n")
             self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP")
+
+            real_dir = td_real / "real_dir"
+            real_dir.mkdir()
+            sym_dir = td_real / "sym_ancestor"
+            os.symlink(real_dir, sym_dir)
+            with self.assertRaises(PermissionError):
+                _write_screenshot_safe(sym_dir / "nested" / "shot.png", b"\x89PNG\r\n")
 
     def test_gate_m2_unbounded_review_spiral_and_openhands_stuck_alternation(self) -> None:
         pin = {"pin_id": "m2_pin", "project_key": "proj_demo", "cycle_cap": {"max_review_rounds": 2, "max_same_file_cycles": 3, "ping_pong_threshold": 6}}
@@ -262,13 +270,20 @@ class TestDirection1MainlineGates(unittest.TestCase):
         ]
         self.assertEqual(run_guard_check(pin, events=events_fake_reset)["exit_code"], 3)
 
-        # Round-1 P1-3 regression: native Claude Code `subagent_dispatch` review dispatches (deduped by dispatch_id)
+        # Round-1/2 P1-3 regression: native Claude Code `subagent_dispatch` review dispatches caught, while `preview` is NOT misclassified as `review`!
         claude_dispatches = [
             _ev("subagent_dispatch", line=1, payload={"tool_call_id": "d1", "dispatch_prompt": "Independent review round 1"}),
             _ev("subagent_dispatch", line=2, payload={"tool_call_id": "d2", "dispatch_prompt": "Independent review round 2"}),
             _ev("subagent_dispatch", line=3, payload={"tool_call_id": "d3", "dispatch_prompt": "Independent review round 3"}),
         ]
         self.assertEqual(run_guard_check(pin, events=claude_dispatches)["exit_code"], 3)
+
+        preview_dispatches = [
+            _ev("subagent_dispatch", line=1, payload={"tool_call_id": "p1", "dispatch_prompt": "Create preview images for docs"}),
+            _ev("subagent_dispatch", line=2, payload={"tool_call_id": "p2", "dispatch_prompt": "Create preview images for docs"}),
+            _ev("subagent_dispatch", line=3, payload={"tool_call_id": "p3", "dispatch_prompt": "Create preview images for docs"}),
+        ]
+        self.assertEqual(run_guard_check(pin, events=preview_dispatches)["exit_code"], 0)
 
         # OpenHands A-B ping-pong alternation (6 alternating steps -> caught!)
         alt_events: list[dict[str, Any]] = []
@@ -439,6 +454,19 @@ class TestDirection1MainlineGates(unittest.TestCase):
             )
             loaded = load_canonical_events(live_stream)
             self.assertEqual(len(loaded), 1)
+
+            # Mid-stream corrupt JSONL line MUST fail closed!
+            mid_corrupt = base / "mid_corrupt.jsonl"
+            mid_corrupt.write_text(
+                json.dumps(real_ev) + "\n{CORRUPT_MIDDLE\n" + json.dumps(real_ev) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_canonical_events(mid_corrupt)
+
+            # Passing .git common dir as --worktree MUST fail closed (NOT return OK)!
+            with self.assertRaises(ValueError):
+                check_git_fence(repo / ".git", pin_main)
 
             fake_home = "/" + "Users" + "/alice/secret_dir"
             cmd_res = run_command_slice_check(f"python3 -c 'print(\"{fake_home}\")'", cwd=wt)

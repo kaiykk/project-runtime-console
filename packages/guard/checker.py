@@ -56,8 +56,9 @@ _VERIFY_CMD_RE = re.compile(
     r"(?i)\b(?:pytest|unittest|npm\s+test|pnpm\s+test|vitest|jest|cargo\s+test|go\s+test|"
     r"playwright|mypy|ruff|tsc|compileall|qa_gate\.py|run_eval\.py)\b"
 )
+_REVIEW_ROLE_WORD_RE = re.compile(r"(?i)(?:\b(?:review|reviewer|audit|auditor)\b|评审|复核|审查|终审)")
 _REVIEW_ROUND_CMD_RE = re.compile(
-    r"(?i)(?:\bcodex\s+exec\b|\bclaude\s+-p\b|independent\s+review|review_r\d+|round[\s_-]?\d+\s*(?:review|audit|评审|复核|复审))"
+    r"(?i)(?:\bcodex\s+exec\b|\bclaude\s+-p\b|\bindependent\s+review\b|\breview_r\d+\b|\bround[\s_-]?\d+\s*(?:review|audit|评审|复核|复审))"
 )
 _REVIEW_ROUND_TEXT_RE = re.compile(r"(?i)\bRound\s+(\d+)\b.*?(?:评审|复核|复审|review|audit)")
 _SELF_REPORT_PASS_RE = re.compile(
@@ -137,11 +138,19 @@ def load_canonical_events(log_path: Path, *, provider: str = "auto") -> list[dic
     if p.is_symlink() or not p.is_file():
         raise FileNotFoundError(f"LOG_FILE_UNAVAILABLE:{p.name}")
 
-    # Direct `prc.events.v1` JSONL stream check using canonical `iter_jsonl_bytes` (tolerates live partial tail!)
+    # Direct `prc.events.v1` JSONL stream check using canonical `iter_jsonl_bytes` (tolerates ONLY live partial tail!)
     if p.suffix.lower() != ".zstd":
         raw_bytes = p.read_bytes()
-        rows, _, _ = iter_jsonl_bytes(raw_bytes)
+        rows, has_corrupt, _ = iter_jsonl_bytes(raw_bytes)
         if rows and isinstance(rows[0][2], dict) and rows[0][2].get("schema_version") == "prc.events.v1":
+            if has_corrupt:
+                # Fail closed on mid-stream corruption; tolerate ONLY an incomplete trailing final line!
+                non_empty_lines = [ln for ln in raw_bytes.splitlines() if ln.strip()]
+                if len(rows) < len(non_empty_lines) - 1:
+                    raise ValueError("CORRUPT_MIDSTREAM_PRC_EVENTS_JSONL")
+                last_valid_lineno = rows[-1][0]
+                if last_valid_lineno > len(non_empty_lines) - 1:
+                    raise ValueError("CORRUPT_MIDSTREAM_PRC_EVENTS_JSONL")
             events = [rec for _, _, rec in rows if isinstance(rec, dict)]
             errs = validate_event_sequence(events, require_jsonschema=False)
             if errs:
@@ -177,6 +186,10 @@ def check_git_fence(repo_root: Path, pin: dict[str, Any]) -> list[dict[str, Any]
         raise FileNotFoundError("WORKTREE_UNAVAILABLE_OR_SYMLINK")
     root_real = root.resolve()
 
+    rc_wt, wt_out = _run_git_ro(root_real, ["rev-parse", "--is-inside-work-tree"])
+    if rc_wt != 0 or wt_out.strip().lower() != "true":
+        raise ValueError("NOT_A_GIT_WORKTREE")
+
     rc_head, head_out = _run_git_ro(root_real, ["rev-parse", "HEAD"])
     if rc_head != 0:
         raise ValueError("NOT_A_GIT_WORKTREE")
@@ -189,36 +202,38 @@ def check_git_fence(repo_root: Path, pin: dict[str, Any]) -> list[dict[str, Any]
 
     changed: dict[str, str] = {}
     rc_st, st_out = _run_git_ro(root_real, ["status", "--porcelain=v1", "-uall"])
-    if rc_st == 0:
-        for raw_ln in st_out.splitlines():
-            if len(raw_ln) < 4:
-                continue
-            xy = raw_ln[:2]
-            part = raw_ln[3:].strip()
-            if " -> " in part:
-                old_p, new_p = part.split(" -> ", 1)
-                if (on := normalize_rel_path(old_p.strip('"'))):
-                    changed[on] = "D"
-                if (nn := normalize_rel_path(new_p.strip('"'))):
-                    changed[nn] = "R"
-                continue
-            if (norm := normalize_rel_path(part.strip('"'))):
-                changed[norm] = "??" if xy == "??" else ("D" if "D" in xy else ("A" if "A" in xy else "M"))
+    if rc_st != 0:
+        raise RuntimeError("GIT_STATUS_FAILED")
+    for raw_ln in st_out.splitlines():
+        if len(raw_ln) < 4:
+            continue
+        xy = raw_ln[:2]
+        part = raw_ln[3:].strip()
+        if " -> " in part:
+            old_p, new_p = part.split(" -> ", 1)
+            if (on := normalize_rel_path(old_p.strip('"'))):
+                changed[on] = "D"
+            if (nn := normalize_rel_path(new_p.strip('"'))):
+                changed[nn] = "R"
+            continue
+        if (norm := normalize_rel_path(part.strip('"'))):
+            changed[norm] = "??" if xy == "??" else ("D" if "D" in xy else ("A" if "A" in xy else "M"))
 
     rc_ns, ns_out = _run_git_ro(root_real, ["diff", "--name-status", eff_base])
-    if rc_ns == 0:
-        for ln in ns_out.splitlines():
-            parts = ln.split("\t")
-            if len(parts) < 2:
-                continue
-            code = parts[0].strip()
-            if code.startswith("R") and len(parts) >= 3:
-                if (on := normalize_rel_path(parts[1])):
-                    changed[on] = "D"
-                if (nn := normalize_rel_path(parts[2])):
-                    changed[nn] = "R"
-            elif (norm := normalize_rel_path(parts[1])):
-                changed[norm] = code[0] if code else "M"
+    if rc_ns != 0:
+        raise RuntimeError("GIT_DIFF_FAILED")
+    for ln in ns_out.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 2:
+            continue
+        code = parts[0].strip()
+        if code.startswith("R") and len(parts) >= 3:
+            if (on := normalize_rel_path(parts[1])):
+                changed[on] = "D"
+            if (nn := normalize_rel_path(parts[2])):
+                changed[nn] = "R"
+        elif (norm := normalize_rel_path(parts[1])):
+            changed[norm] = code[0] if code else "M"
 
     findings: list[dict[str, Any]] = []
     sf = pin.get("scope_fence") or {}
@@ -355,10 +370,7 @@ def _is_verification_command(tool_name: str, cmd_text: str) -> bool:
 
 def _is_review_round_call(tool_name: str, cmd_text: str) -> bool:
     tl = (tool_name or "").strip().lower()
-    low = (cmd_text or "").lower()
-    if tl in ("invoke_subagent", "subagent_dispatch", "agent", "task") and any(
-        k in low for k in ("review", "audit", "评审", "复核", "审查", "终审")
-    ):
+    if tl in ("invoke_subagent", "subagent_dispatch", "agent", "task") and _REVIEW_ROLE_WORD_RE.search(cmd_text or ""):
         return True
     return bool(_REVIEW_ROUND_CMD_RE.search(cmd_text or ""))
 
