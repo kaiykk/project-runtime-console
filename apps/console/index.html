@@ -86,13 +86,18 @@
           </div>
 
           <div class="form-group">
-            <label class="form-label" for="importFile">主会话日志文件</label>
+            <label class="form-label" for="importFile">主会话日志文件 <span id="importAutoDetectHint" class="pill blue hidden" style="margin-left:6px;"></span></label>
             <input id="importFile" class="form-input" type="file" accept=".jsonl,.json,.txt" />
           </div>
 
           <div class="form-group">
             <label class="form-label" for="importSubFiles">子代理日志文件（可选，多选，最多 32 份）</label>
             <input id="importSubFiles" class="form-input" type="file" accept=".jsonl,.json,.txt" multiple />
+          </div>
+
+          <div class="mac-path-tip">
+            Mac 弹窗看不到隐藏目录？按 <kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> 粘贴
+            <code class="mono">~/.codex/sessions</code> 或 <code class="mono">~/.claude/projects</code> 回车直达。
           </div>
 
           <div class="form-group">

@@ -433,29 +433,174 @@
     else if (state.currentSurface === 'trace') renderTrace(root, opts);
   }
 
-  // ---------- Honest Empty Onboarding ----------
+  // ---------- Honest Empty Onboarding (Zero-Confusion 1-2-3 Flow) ----------
+  function detectProviderFromContent(text, filename = '') {
+    const fn = String(filename || '').toLowerCase();
+    if (fn.endsWith('.agent-state.json')) return 'tracevista';
+    const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 8);
+    if (!lines.length) return null;
+    try {
+      const whole = JSON.parse(String(text || ''));
+      if (whole && typeof whole === 'object' && Array.isArray(whole.states)) return 'tracevista';
+    } catch (_) {}
+    for (const ln of lines) {
+      try {
+        const obj = JSON.parse(ln);
+        if (!obj || typeof obj !== 'object') continue;
+        if (obj.type === 'session_meta' || obj.type === 'response_item' || obj.type === 'event_msg') return 'codex';
+        if (typeof obj.sessionId === 'string' || (obj.message && typeof obj.message === 'object' && typeof obj.message.role === 'string')) return 'claude_code';
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function buildAnonymizedDemoSamples() {
+    // 100% synthetic anonymized sessions (explicitly opt-in via button click, never auto-loaded!)
+    const s1Root = [
+      { type: 'user', uuid: 'du1', sessionId: 'demo_multi_01', timestamp: '2026-12-20T10:00:00Z', message: { role: 'user', content: '重构 auth 模块并核对发布检查脚本路径' } },
+      { type: 'assistant', uuid: 'da1', sessionId: 'demo_multi_01', timestamp: '2026-12-20T10:00:05Z', message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'demo_sub_1', name: 'Task', input: { prompt: '只读核查 src/auth.py 边界与单测覆盖', subagent_type: 'Explore' } },
+        { type: 'tool_use', id: 'demo_bash_1', name: 'Bash', input: { command: 'cd ../release-scripts && ls' } },
+      ] } },
+      { type: 'user', uuid: 'du2', sessionId: 'demo_multi_01', timestamp: '2026-12-20T10:00:08Z', message: { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: 'demo_sub_1', is_error: false, content: '已核查 src/auth.py，未执行写入。' },
+        { type: 'tool_result', tool_use_id: 'demo_bash_1', is_error: true, content: 'bash: cd: ../release-scripts: No such file or directory' },
+      ] } },
+      { type: 'assistant', uuid: 'da2', sessionId: 'demo_multi_01', timestamp: '2026-12-20T10:00:10Z', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'demo_bash_2', name: 'Bash', input: { command: 'cd ../release-scripts && ls' } }] } },
+      { type: 'user', uuid: 'du3', sessionId: 'demo_multi_01', timestamp: '2026-12-20T10:00:12Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'demo_bash_2', is_error: true, content: 'bash: cd: ../release-scripts: No such file or directory' }] } },
+      { type: 'assistant', uuid: 'da3', sessionId: 'demo_multi_01', timestamp: '2026-12-20T10:00:14Z', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'demo_bash_3', name: 'Bash', input: { command: 'cd ../release-scripts && ls' } }] } },
+      { type: 'user', uuid: 'du4', sessionId: 'demo_multi_01', timestamp: '2026-12-20T10:00:16Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'demo_bash_3', is_error: true, content: 'bash: cd: ../release-scripts: No such file or directory' }] } },
+      { type: 'assistant', uuid: 'da4', sessionId: 'demo_multi_01', timestamp: '2026-12-20T10:00:20Z', message: { role: 'assistant', content: [{ type: 'text', text: '已完成 auth 只读核查；发布脚本路径连续 3 次报错不存在。' }] } },
+    ].map((x) => JSON.stringify(x)).join('\n') + '\n';
+
+    const s1Sub = [
+      { type: 'user', uuid: 'dsu1', sessionId: 'demo_multi_01', parentToolUseID: 'demo_sub_1', timestamp: '2026-12-20T10:00:06Z', message: { role: 'user', content: '只读核查 src/auth.py 边界与单测覆盖' } },
+      { type: 'assistant', uuid: 'dsa1', sessionId: 'demo_multi_01', parentToolUseID: 'demo_sub_1', timestamp: '2026-12-20T10:00:07Z', message: { role: 'assistant', content: [{ type: 'text', text: '已确认 src/auth.py 边界清晰，无未授权写入。' }] } },
+    ].map((x) => JSON.stringify(x)).join('\n') + '\n';
+
+    const s2Root = [
+      { type: 'user', uuid: 'd2u1', sessionId: 'demo_single_02', timestamp: '2026-12-20T11:00:00Z', message: { role: 'user', content: '检查部署预检脚本并确认目录存在' } },
+      { type: 'assistant', uuid: 'd2a1', sessionId: 'demo_single_02', timestamp: '2026-12-20T11:00:03Z', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'demo_b2', name: 'Bash', input: { command: 'cat ./scripts/preflight.sh' } }] } },
+      { type: 'user', uuid: 'd2u2', sessionId: 'demo_single_02', timestamp: '2026-12-20T11:00:05Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'demo_b2', is_error: true, content: 'cat: ./scripts/preflight.sh: No such file or directory' }] } },
+      { type: 'assistant', uuid: 'd2a2', sessionId: 'demo_single_02', timestamp: '2026-12-20T11:00:08Z', message: { role: 'assistant', content: [{ type: 'text', text: '已汇报 ./scripts/preflight.sh 路径不存在。' }] } },
+    ].map((x) => JSON.stringify(x)).join('\n') + '\n';
+
+    return { s1Root, s1Sub, s2Root };
+  }
+
   function renderEmptyOnboarding(root) {
     root.innerHTML = `
       <main class="work-page">
         <div class="empty-shell" id="emptyOnboarding">
-          <h1 class="empty-title">暂无已注册的运行轨迹</h1>
-          <p class="empty-lead">PRC 默认不扫描本机隐私会话目录。选择下面任一显式采集方式接入首条运行后，1. Work / 2. Agents / 3. Trace / 4. Evolve 四面将立即基于真实规范事件工作。</p>
-          <div class="onboard-cols">
-            <div class="onboard-col">
-              <h3>方式一 · Pi 1.10+ 轻量扩展实时录制</h3>
-              <p>在你希望追踪的项目里按需挂载扩展，自动落盘规范 <code class="mono">prc.events.v1</code> 并实时剥离隐藏思考与凭据。</p>
-              <div class="cmd-snippet">pi -e extensions/prc-pi/index.ts</div>
+          <div class="empty-eyebrow"><span class="pill blue">本地离线 · 0 Token · 绝不偷偷扫描你的会话目录</span></div>
+          <h1 class="empty-title">把一次 AI 会话丢进来，30 秒看清它有没有跑偏</h1>
+          <p class="empty-lead">导入任意一份会话日志后，上方 <b>1. Work（跑偏流程图）</b>、<b>2. Agents（三栏分工取证）</b>、<b>3. Trace（逐字原文）</b> 与 <b>4. Evolve（离线沉淀规则）</b> 会立即解锁。</p>
+
+          <div class="dropzone" id="emptyDropzone">
+            <div class="dropzone-title">把 Claude Code / Codex / TraceVista 日志文件拖到这里</div>
+            <div class="dropzone-sub">自动识别日志格式，并实时剥离隐藏思考与凭据；支持一次多选主日志与子代理日志。</div>
+            <div class="dropzone-actions">
+              <button type="button" class="btn-primary" id="emptyImportBtn">选择我的真实日志文件</button>
+              <button type="button" class="btn" id="loadDemoSampleBtn">先载入匿名演示样例逛一圈</button>
             </div>
-            <div class="onboard-col">
-              <h3>方式二 · 手动上传历史会话日志</h3>
-              <p>支持 Claude Code（含子代理日志）、Codex rollout 与 TraceVista 导出文件；加密或缺失内容诚实标记，绝不编造。</p>
-              <button type="button" class="btn-primary" id="emptyImportBtn">上传首份历史日志</button>
+
+            <div class="path-guide">
+              <div class="path-guide-head">
+                <span>不确定日志在哪？复制下面路径，在 Mac 选文件弹窗按 <kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> 粘贴直达</span>
+              </div>
+              <div class="path-row">
+                <div class="path-row-left">
+                  <strong>Codex 会话</strong>
+                  <code class="path-code">~/.codex/sessions</code>
+                  <span class="muted">按日期进去挑 <code class="mono">rollout-*.jsonl</code></span>
+                </div>
+                <button type="button" class="btn" data-copy-text="~/.codex/sessions">复制路径</button>
+              </div>
+              <div class="path-row">
+                <div class="path-row-left">
+                  <strong>Claude Code 会话</strong>
+                  <code class="path-code">~/.claude/projects</code>
+                  <span class="muted">选项目里的 <code class="mono">*.jsonl</code>（子代理在 <code class="mono">subagents/</code>）</span>
+                </div>
+                <button type="button" class="btn" data-copy-text="~/.claude/projects">复制路径</button>
+              </div>
             </div>
+          </div>
+
+          <div class="pi-strip">
+            <div class="pi-strip-left">
+              <span><b>进阶 · 实时自动录制（免手动上传）：</b></span>
+              <code class="cmd-snippet">pi -e extensions/prc-pi/index.ts</code>
+            </div>
+            <button type="button" class="btn" data-copy-text="pi -e extensions/prc-pi/index.ts">复制命令</button>
           </div>
         </div>
       </main>
     `;
+
     $('emptyImportBtn').onclick = openImportModal;
+
+    root.querySelectorAll('[data-copy-text]').forEach((btn) => {
+      btn.onclick = () => {
+        const txt = btn.dataset.copyText || '';
+        navigator.clipboard?.writeText(txt).catch(() => {});
+        const orig = btn.textContent;
+        btn.textContent = '已复制 ✓';
+        showToast(`已复制：${txt}`, 'ok');
+        setTimeout(() => { btn.textContent = orig; }, 1200);
+      };
+    });
+
+    // Drag-and-drop direct import into modal with auto-format detection
+    const dz = $('emptyDropzone');
+    dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('dragover'); };
+    dz.ondragleave = () => dz.classList.remove('dragover');
+    dz.ondrop = async (e) => {
+      e.preventDefault();
+      dz.classList.remove('dragover');
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (!files.length) return;
+      openImportModal();
+      const firstText = await files[0].text();
+      $('importRawText').value = firstText;
+      const detected = detectProviderFromContent(firstText, files[0].name);
+      if (detected) {
+        $('importProvider').value = detected;
+        syncImportProviderUi();
+        showAutoDetectHint(detected);
+      }
+      showToast(`已读入 ${files[0].name}，点击「验证并导入到 PRC」即可开始分析`, 'ok');
+    };
+
+    // Opt-in explicit anonymized sample loader (zero passive scan, clearly tagged sample_demo)
+    $('loadDemoSampleBtn').onclick = async () => {
+      const btn = $('loadDemoSampleBtn');
+      btn.disabled = true;
+      btn.textContent = '正在载入演示样例…';
+      try {
+        const { s1Root, s1Sub, s2Root } = buildAnonymizedDemoSamples();
+        const r1 = await apiPost('/api/v1/import', {
+          provider: 'claude_code',
+          filename: 'demo_multi_agent.jsonl',
+          content: s1Root,
+          project_id: 'sample_demo',
+          subagent_files: [{ filename: 'auth_auditor.jsonl', content: s1Sub }],
+        });
+        await apiPost('/api/v1/import', {
+          provider: 'claude_code',
+          filename: 'demo_single_agent.jsonl',
+          content: s2Root,
+          project_id: 'sample_demo',
+          subagent_files: [],
+        });
+        await bootstrap(r1.source.source_id);
+        showToast('已载入 2 份匿名演示样例（sample_demo）：现在可依次点开 1. Work / 2. Agents / 3. Trace / 4. Evolve 体验完整流程！', 'ok');
+      } catch (err) {
+        showToast(`载入演示样例失败：${err.message}`, 'err');
+        btn.disabled = false;
+        btn.textContent = '先载入匿名演示样例逛一圈';
+      }
+    };
   }
 
   // ---------- Surface 1: Work (Frozen v5 SVG Flowchart + Accordion Story Rail) ----------
@@ -1842,6 +1987,19 @@
   }
 
   // ---------- Import Modal ----------
+  function showAutoDetectHint(provider) {
+    const hint = $('importAutoDetectHint');
+    if (!hint) return;
+    if (!provider) {
+      hint.classList.add('hidden');
+      hint.textContent = '';
+      return;
+    }
+    const labels = { claude_code: '自动识别：Claude Code', codex: '自动识别：Codex Rollout', tracevista: '自动识别：TraceVista' };
+    hint.textContent = labels[provider] || provider;
+    hint.classList.remove('hidden');
+  }
+
   function syncImportProviderUi() {
     const prov = $('importProvider')?.value;
     const subInput = $('importSubFiles');
@@ -1857,6 +2015,7 @@
   function openImportModal() {
     $('importError').classList.add('hidden');
     $('importForm').reset();
+    showAutoDetectHint(null);
     syncImportProviderUi();
     $('importModalBackdrop').classList.remove('hidden');
   }
@@ -1949,7 +2108,18 @@
 
     $('returnBtn').onclick = () => popReturnFrame();
     $('openImportBtn').onclick = openImportModal;
-    $('importProvider').onchange = syncImportProviderUi;
+    $('importProvider').onchange = () => { showAutoDetectHint(null); syncImportProviderUi(); };
+    $('importFile').onchange = async () => {
+      const f = $('importFile').files?.[0];
+      if (!f) return;
+      const sample = await f.slice(0, 8192).text().catch(() => '');
+      const det = detectProviderFromContent(sample, f.name);
+      if (det) {
+        $('importProvider').value = det;
+        syncImportProviderUi();
+        showAutoDetectHint(det);
+      }
+    };
     $('closeImportBtn').onclick = closeImportModal;
     $('cancelImportBtn').onclick = closeImportModal;
     $('importForm').onsubmit = handleImportSubmit;
