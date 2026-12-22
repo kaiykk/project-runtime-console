@@ -1,6 +1,7 @@
 """PRC v1 PR-3 Async Offline Dreaming, Controlled Apply/Safe Undo & Recurrence Audit Engine."""
 from __future__ import annotations
 
+from .bindings import ProjectBindingsStore
 from .engine import (
     BUFFER_TTL_DAYS,
     extract_friction_signals_from_run,
@@ -36,6 +37,7 @@ __all__ = [
     "IGNORE_REASONS_ALL",
     "IGNORE_REASONS_DRIFT_NEGATIVE",
     "OptimisticLockConflictError",
+    "ProjectBindingsStore",
     "UndoConflictError",
     "audit_rule_recurrence",
     "compute_proposal_hash",

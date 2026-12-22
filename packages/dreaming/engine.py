@@ -75,6 +75,12 @@ _HUMAN_CORRECTION_HINTS = (
     ("respect_edit_scope", "AGENTS.md", "unregistered:semantic_respect_scope",
      ("+ 严格遵守用户声明的文件修改范围，禁止擅自改动范围外的业务源码。",),
      ("不要动后端", "不要动代码", "立刻回滚", "只改文档", "out of scope", "only touch", "revert")),
+    ("prevent_goal_drift", "AGENTS.md", "unregistered:semantic_goal_drift",
+     ("+ 任务或评审出现目标漂移、范围扩大或连续返工超过 2 轮时，必须先停手向用户对齐主线目标与验收边界，禁止继续发散修补。",),
+     ("跑偏", "目标漂移", "目标就漂移", "越跑越偏", "round 15", "膨胀到", "goal drift", "off track", "drifted")),
+    ("align_ui_and_mature_patterns", "AGENTS.md", "unregistered:semantic_align_before_build",
+     ("+ 复杂界面或关键方案动手前必须先检索成熟范式并用大白话向用户对齐流程图与核心呈现，禁止直接堆砌内部视角细节。",),
+     ("流程图长什么样", "搜索成熟的解决方案", "太极简", "看不懂", "成熟方案", "先对齐", "search mature", "align before building")),
 )
 
 _STOPWORDS_EN = frozenset({
@@ -96,6 +102,8 @@ _BILINGUAL_BRIDGE: dict[str, set[str]] = {
     "read_only": {"只读", "越权", "写入", "修改"},
     "exit": {"失败", "报错", "退出", "测试", "自述"},
     "error": {"error", "fail", "failed", "failing", "exception", "timeout", "refused", "deadlock", "报错", "失败", "异常"},
+    "drift": {"跑偏", "漂移", "目标", "主线", "返工", "膨胀", "发散", "round"},
+    "align": {"流程图", "大白话", "成熟", "方案", "对齐", "极简", "看不懂"},
 }
 
 

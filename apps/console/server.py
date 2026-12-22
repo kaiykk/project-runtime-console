@@ -44,6 +44,7 @@ class Handler(SimpleHTTPRequestHandler):
             status, payload = self.v1_api.handle_get(
                 parsed.path,
                 host_header=self.headers.get("Host") if hasattr(self, "headers") and self.headers else None,
+                query_string=parsed.query,
             )
             return self._json(payload, status)
         if parsed.path == "/api/health":
