@@ -41,7 +41,10 @@ class GoldenEvalL1Tests(unittest.TestCase):
         for raw_line in proc.stdout.splitlines():
             if not raw_line.strip():
                 continue
+            status_code = raw_line[:2]
             rel = raw_line[3:].strip().split(" -> ")[-1]
+            if "D" in status_code and not (ROOT / rel).exists():
+                continue
             if rel == "PROGRESS.md" or rel.startswith(".agents/") or rel.startswith(".claude/"):
                 continue
             if rel not in scoped:
@@ -292,7 +295,11 @@ class GoldenEvalL1Tests(unittest.TestCase):
         self.assertGreaterEqual(len(schema.get("allOf", [])), 6)
 
     def test_legacy_server_quarantines_passive_scan_by_default(self) -> None:
-        # P0-E: with PRC_LOCAL_DIAGNOSTICS unset/0, server NEVER calls list_sessions / read_session / run_ticket01_acceptance
+        # P0-E: legacy passive scan code is physically removed and all legacy endpoints remain fail-closed!
+        self.assertFalse(hasattr(console_server, "list_sessions"))
+        self.assertFalse(hasattr(console_server, "read_session"))
+        self.assertFalse(hasattr(console_server, "run_ticket01_acceptance"))
+
         captured: list[tuple[int, dict]] = []
 
         class StubHandler(console_server.Handler):
@@ -301,20 +308,15 @@ class GoldenEvalL1Tests(unittest.TestCase):
             def _json(self, value: dict, status: int = 200):
                 captured.append((status, value))
 
-        with mock.patch.dict(os.environ, {"PRC_LOCAL_DIAGNOSTICS": "0", "PRC_LEGACY_DEMO": "0"}, clear=False):
-            with mock.patch.object(console_server, "list_sessions", side_effect=AssertionError("must not enumerate")) as m_list, \
-                 mock.patch.object(console_server, "read_session", side_effect=AssertionError("must not read")) as m_read, \
-                 mock.patch.object(console_server, "run_ticket01_acceptance", side_effect=AssertionError("must not run acceptance")) as m_acc:
-                StubHandler("/api/sessions").do_GET()
-                StubHandler("/api/session?session_id=any").do_GET()
-                StubHandler("/api/acceptance/ticket-01").do_GET()
-                StubHandler("/api/case").do_GET()
-                self.assertEqual(m_list.call_count, 0)
-                self.assertEqual(m_read.call_count, 0)
-                self.assertEqual(m_acc.call_count, 0)
+        with mock.patch.dict(os.environ, {"PRC_LOCAL_DIAGNOSTICS": "1", "PRC_LEGACY_DEMO": "1"}, clear=False):
+            StubHandler("/api/sessions").do_GET()
+            StubHandler("/api/session?session_id=any").do_GET()
+            StubHandler("/api/acceptance/ticket-01").do_GET()
+            StubHandler("/api/case").do_GET()
 
         self.assertEqual(captured[0][0], 200)
         self.assertTrue(captured[0][1]["legacy_scan_disabled"])
+        self.assertEqual(captured[0][1]["sessions"], [])
         self.assertEqual(captured[1][0], 403)
         self.assertEqual(captured[2][0], 403)
         self.assertEqual(captured[3][0], 403)

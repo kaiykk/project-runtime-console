@@ -1,1 +1,0 @@
-"""Independent shadow judgment boundary."""
