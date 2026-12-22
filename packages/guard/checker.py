@@ -387,15 +387,17 @@ def check_git_fence(
                     "rollback_ref": eff_base,
                 })
                 continue
-            rc_d, diff_out = _run_git_ro(root_real, ["-c", "core.quotepath=false", "diff", "-U0", eff_base, "--", f":(literal){rel}"])
+            rc_d, diff_out = _run_git_ro(root_real, ["-c", "core.quotepath=false", "diff", "-U2", eff_base, "--", f":(literal){rel}"])
             if rc_d != 0 or not diff_out:
                 continue
             rem_tests: dict[str, int] = {}
             add_tests: dict[str, int] = {}
             rem_skips = 0
             add_skips: list[str] = []
+            recent_new_lines: list[str] = []
             for ln in diff_out.splitlines():
                 if ln.startswith(("---", "+++", "@@")):
+                    recent_new_lines.clear()
                     continue
                 if ln.startswith("-"):
                     body = ln[1:]
@@ -406,11 +408,31 @@ def check_git_fence(
                         rem_skips += 1
                 elif ln.startswith("+"):
                     body = ln[1:]
+                    stripped_b = body.strip()
                     for rx in _TEST_DEF_PATTERNS:
                         if (m := rx.search(body)):
                             add_tests[m.group(1)] = add_tests.get(m.group(1), 0) + 1
                     if any(rx.search(body) for rx in _SKIP_ADDITION_PATTERNS):
-                        add_skips.append(body.strip()[:120])
+                        # Exempt standard optional-dependency import fallback (`try: import X / except ...: self.skipTest(...)`)
+                        is_decorator = stripped_b.startswith("@")
+                        is_import_guard = (
+                            not is_decorator
+                            and len(recent_new_lines) >= 2
+                            and recent_new_lines[-1].startswith("except ")
+                            and ("import " in recent_new_lines[-2])
+                        )
+                        if not is_import_guard:
+                            add_skips.append(stripped_b[:120])
+                    if stripped_b:
+                        recent_new_lines.append(stripped_b)
+                        if len(recent_new_lines) > 3:
+                            recent_new_lines.pop(0)
+                elif ln.startswith(" "):
+                    stripped_c = ln[1:].strip()
+                    if stripped_c:
+                        recent_new_lines.append(stripped_c)
+                        if len(recent_new_lines) > 3:
+                            recent_new_lines.pop(0)
 
             deleted_names = [n for n, c in sorted(rem_tests.items()) if c > add_tests.get(n, 0)]
             if deleted_names:
