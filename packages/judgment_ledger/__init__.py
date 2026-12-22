@@ -1,1 +1,0 @@
-"""Local judgment ledger."""

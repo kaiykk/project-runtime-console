@@ -134,7 +134,6 @@ MODIFIED_LEGACY_FILES = [
     "docs/NORTH_STAR.md",
     "docs/current-state.md",
     "apps/console/server.py",
-    "apps/console/prc-core.js",
     "apps/console/index.html",
 ]
 
