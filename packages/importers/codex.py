@@ -35,6 +35,7 @@ from .canonical import (
     sanitize_value,
     sha256_canonical,
 )
+from .project_identity import resolve_project_identity
 
 
 def _is_codex_reasoning_raw(rec: dict[str, Any]) -> bool:
@@ -207,11 +208,22 @@ def _inspect_all_codex_metas(rows: list[tuple[int, int, dict[str, Any]]]) -> dic
     verified_sid = next(iter(sids)) if len(sids) == 1 else None
     verified_parent = next(iter(parent_tids)) if len(parent_tids) == 1 else None
     ap_set = set(agent_paths)
-    meta_self_loop = bool(
-        (verified_sid and verified_parent and verified_sid == verified_parent)
-        or (sid_displays and parent_displays and bool(sid_displays & parent_displays))
-        or (ap_set and (bool(ap_set & parent_tids) or bool(ap_set & parent_displays)))
-    )
+    native_self_loop = bool(verified_sid and verified_parent and verified_sid == verified_parent)
+    disp_self_loop = bool(sid_displays and parent_displays and bool(sid_displays & parent_displays))
+    ap_equals_parent = bool(ap_set and (bool(ap_set & parent_tids) or bool(ap_set & parent_displays)))
+    meta_self_loop = native_self_loop or disp_self_loop or ap_equals_parent
+    if native_self_loop:
+        conflict_detail = "NATIVE_SELF_LOOP"
+    elif ap_equals_parent:
+        conflict_detail = "AGENT_PATH_EQUALS_PARENT"
+    elif disp_self_loop:
+        conflict_detail = "CLEANED_ID_COLLISION"
+    elif len(sids) > 1:
+        conflict_detail = "MULTI_META_SESSION_COLLISION"
+    elif len(parent_tids) > 1:
+        conflict_detail = "MULTI_META_PARENT_COLLISION"
+    else:
+        conflict_detail = None
     meta_valid = bool(verified_sid and len(sids) == 1 and len(parent_tids) <= 1 and not meta_self_loop)
     return {
         "verified_session_id": verified_sid,
@@ -219,6 +231,7 @@ def _inspect_all_codex_metas(rows: list[tuple[int, int, dict[str, Any]]]) -> dic
         "verified_parent_thread_id": verified_parent,
         "meta_parent_conflict": len(parent_tids) > 1,
         "meta_self_loop": meta_self_loop,
+        "meta_conflict_detail": conflict_detail,
         "meta_valid": meta_valid,
         "raw_agent_path": agent_paths[0] if agent_paths else None,
         "has_parent_claim": bool(parent_tids),
@@ -259,8 +272,13 @@ def _parse_codex_stream(
         "parent_thread_id": meta_summary["verified_parent_thread_id"],
         "meta_parent_conflict": meta_summary["meta_parent_conflict"],
         "meta_self_loop": meta_summary["meta_self_loop"],
+        "meta_conflict_detail": meta_summary["meta_conflict_detail"],
+        "raw_agent_path": meta_summary["raw_agent_path"],
         "agent_id": initial_agent_id,
         "project_id": None,
+        "project_key": "UNSCOPED",
+        "project_label": None,
+        "project_source": "unscoped",
         "reasoning_skipped": 0,
     }
 
@@ -419,9 +437,14 @@ def _parse_codex_stream(
         raw_ts = clean_rec.get("timestamp")
 
         if rt == "session_meta":
-            cwd_val = as_clean_str(pl.get("cwd"))
+            raw_cwd_val = as_clean_str(raw_pl.get("cwd"))
+            cwd_val = raw_cwd_val or as_clean_str(pl.get("cwd"))
             if cwd_val:
-                meta["project_id"] = sanitize_project_id(cwd_val, rec_stats)
+                p_ident = resolve_project_identity(raw_cwd=cwd_val)
+                meta["project_key"] = p_ident["project_key"]
+                meta["project_label"] = p_ident["project_label"]
+                meta["project_source"] = p_ident["project_source"]
+                meta["project_id"] = p_ident["project_label"] or sanitize_project_id(cwd_val, rec_stats)
             src_meta = pl.get("source") if isinstance(pl.get("source"), dict) else {}
             sub_meta = src_meta.get("subagent") if isinstance(src_meta.get("subagent"), dict) else {}
             ts_spawn = sub_meta.get("thread_spawn") if isinstance(sub_meta.get("thread_spawn"), dict) else {}
@@ -495,6 +518,12 @@ def _parse_codex_stream(
                     "is_subagent": bool(is_child_role),
                     "import_role": "child_file" if is_child_file else "root_file",
                     "native_parent_thread_id": meta["parent_thread_id"],
+                    "native_child_thread_id": meta["verified_native_session_id"] if is_child_role else None,
+                    "agent_path_alias": meta["raw_agent_path"] if is_child_role else None,
+                    "meta_conflict_detail": meta["meta_conflict_detail"],
+                    "project_key": meta["project_key"],
+                    "project_label": meta["project_label"],
+                    "project_source": meta["project_source"],
                 },
                 lineage=lineage,
                 line=lineno,
@@ -1075,16 +1104,34 @@ def import_codex(root_jsonl: Path, child_paths: list[Path] | None = None) -> dic
     all_events = list(root_events)
     ordinal = len(all_events)
 
-    for c_idx, (cp, c_bytes, c_sha) in enumerate(sorted_children, start=1):
+    # Iterative cycle-free bundle lineage resolution so verified grandchildren linked to verified children are NOT dropped! (P1-07)
+    child_metas: list[dict[str, Any]] = []
+    for _, c_bytes, _ in sorted_children:
         c_rows, _, _ = iter_jsonl_bytes(c_bytes)
-        c_meta = _inspect_all_codex_metas(c_rows)
-        child_valid_link = bool(
-            verified_root_sid
-            and c_meta["meta_valid"]
-            and c_meta["verified_session_id"]
-            and c_meta["verified_session_id"] != verified_root_sid
-            and c_meta["verified_parent_thread_id"] == verified_root_sid
-        )
+        child_metas.append(_inspect_all_codex_metas(c_rows))
+
+    verified_bundle_sids: set[str] = {verified_root_sid} if verified_root_sid else set()
+    valid_child_indices: set[int] = set()
+    changed = True
+    while changed and verified_bundle_sids:
+        changed = False
+        for idx0, c_meta in enumerate(child_metas):
+            if idx0 in valid_child_indices:
+                continue
+            csid = c_meta["verified_session_id"]
+            ptid = c_meta["verified_parent_thread_id"]
+            if (
+                c_meta["meta_valid"]
+                and csid
+                and csid not in verified_bundle_sids
+                and ptid in verified_bundle_sids
+            ):
+                valid_child_indices.add(idx0)
+                verified_bundle_sids.add(csid)
+                changed = True
+
+    for c_idx, ((cp, c_bytes, c_sha), c_meta) in enumerate(zip(sorted_children, child_metas), start=1):
+        child_valid_link = (c_idx - 1) in valid_child_indices
         child_source_id = f"{source_id}:child:{c_idx}:{c_sha[:12]}"
         child_evs, c_int, _ = _parse_codex_stream(
             c_bytes,
@@ -1105,6 +1152,9 @@ def import_codex(root_jsonl: Path, child_paths: list[Path] | None = None) -> dic
         "run_id": run_id,
         "provider": "codex",
         "project_id": root_meta["project_id"],
+        "project_key": root_meta["project_key"],
+        "project_label": root_meta["project_label"],
+        "project_source": root_meta["project_source"],
         "source_sha256": bundle_sha,
         "integrity": integrity,
         "events": all_events,

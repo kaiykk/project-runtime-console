@@ -126,6 +126,15 @@ STRICT_NEW_FILES = [
     "eval/golden_v1/PR4_RECEIPT.md",
     "tests/test_pr4_ui_and_api.py",
     "tests/test_qa_roundtrip_and_corpus.py",
+    # Direction 2 Phase 1 & Phase 2: Evidence Foundation, Project Identity & Cross-Project Audit Engine
+    "packages/importers/project_identity.py",
+    "packages/audit/__init__.py",
+    "packages/audit/scanner.py",
+    "packages/audit/cache.py",
+    "packages/audit/triage.py",
+    "apps/console/weekly_audit.py",
+    "tests/test_d2_phase1_foundation.py",
+    "tests/test_d2_phase2_audit_engine.py",
 ]
 
 MODIFIED_LEGACY_FILES = [

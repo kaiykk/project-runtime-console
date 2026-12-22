@@ -31,6 +31,7 @@ from .canonical import (
     sanitize_raw_record,
     sha256_canonical,
 )
+from .project_identity import resolve_project_identity
 
 # Unforgeable per-FILE graph node key: (is_true_root, file_index).
 # True root is (True, 0); every external child file has its own unique (False, s_idx) so TWO different files
@@ -185,6 +186,12 @@ def _inspect_claude_stream(
     ordinal = 0
     turn_occ = 0
     project_id: str | None = None
+    project_ident: dict[str, Any] = {
+        "project_key": "UNSCOPED",
+        "project_label": None,
+        "project_source": "unscoped",
+        "is_unscoped": True,
+    }
     session_id = f"cc_{source_sha[:16]}"
     tool_name_by_id: dict[str, str] = {}
     dispatches: list[_DispatchRecord] = []
@@ -201,6 +208,11 @@ def _inspect_claude_stream(
                     clean_aid = machine_identity_key(raw_av, pre_id_stats)
                     if clean_aid:
                         declared_agent_ids.add(clean_aid)
+
+        raw_cwd_pre = as_clean_str(raw_rec.get("cwd")) if isinstance(raw_rec, dict) else None
+        if raw_cwd_pre and project_ident["is_unscoped"]:
+            project_ident = resolve_project_identity(raw_cwd=raw_cwd_pre)
+            project_id = project_ident["project_label"] or sanitize_project_id(raw_cwd_pre, pre_id_stats)
 
         clean_rec, rec_stats = sanitize_raw_record(raw_rec)
         if clean_rec is None:
@@ -538,6 +550,9 @@ def _inspect_claude_stream(
         "source_sha": source_sha,
         "integrity": integrity,
         "project_id": project_id,
+        "project_key": project_ident["project_key"],
+        "project_label": project_ident["project_label"],
+        "project_source": project_ident["project_source"],
         "session_id": session_id,
         "declared_agent_ids": declared_agent_ids,
         "substantive_count": substantive_count,
@@ -828,6 +843,9 @@ def import_claude_code(root_jsonl: Path, subagent_paths: list[Path] | None = Non
         "run_id": root_run_id,
         "provider": "claude_code",
         "project_id": root_parsed["project_id"],
+        "project_key": root_parsed["project_key"],
+        "project_label": root_parsed["project_label"],
+        "project_source": root_parsed["project_source"],
         "source_sha256": bundle_sha,
         "integrity": bundle_integrity,
         "events": all_events,

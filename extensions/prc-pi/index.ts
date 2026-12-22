@@ -26,6 +26,7 @@ export const SCHEMA_VERSION = "prc.events.v1";
 const HIDDEN_REASONING_TOKENS = new Set([
   "thinking",
   "think",
+  "thoughts",
   "redacted_thinking",
   "reasoning",
   "reasoning_content",

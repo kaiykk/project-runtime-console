@@ -40,6 +40,20 @@ def project_run_bundle(
     first_ev = events[0] if events else {}
     src = first_ev.get("source") if isinstance(first_ev.get("source"), dict) else {}
     ident = first_ev.get("identity") if isinstance(first_ev.get("identity"), dict) else {}
+    # Resolve unified project_key / project_label / project_source from session_start payload when present (R04)
+    project_key = "UNSCOPED"
+    project_label = ident.get("project_id")
+    project_source = "unscoped"
+    for ev in events:
+        if isinstance(ev, dict) and ev.get("type") == "session_start":
+            pl = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+            if isinstance(pl.get("project_key"), str) and pl["project_key"].strip():
+                project_key = pl["project_key"].strip()
+            if isinstance(pl.get("project_label"), str) and pl["project_label"].strip():
+                project_label = pl["project_label"].strip()
+            if isinstance(pl.get("project_source"), str) and pl["project_source"].strip():
+                project_source = pl["project_source"].strip()
+            break
     nav = build_navigation_frame(
         source_id=src.get("source_id"),
         run_id=ident.get("run_id"),
@@ -52,7 +66,10 @@ def project_run_bundle(
         "schema_version": "prc.projection.v1",
         "source_id": src.get("source_id"),
         "run_id": ident.get("run_id"),
-        "project_id": ident.get("project_id"),
+        "project_id": project_label or ident.get("project_id"),
+        "project_key": project_key,
+        "project_label": project_label,
+        "project_source": project_source,
         "navigation": nav,
         "work": work_proj,
         "agents": agents_proj,

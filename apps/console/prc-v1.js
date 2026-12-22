@@ -1051,29 +1051,86 @@
     const rootRecs = allRecs.filter((r) => r.agent_id === 'root');
     const rootFails = rootRecs.filter((r) => r.type === 'tool_end' && r.is_error === true).length;
 
+    function explainUnclassifiedAgent(a) {
+      const st1 = a.inspector.stage_01_dispatch || {};
+      const isEnc = st1.dispatch_status === 'PROVIDER_ENCRYPTED';
+      const hasConf = Boolean(a.has_native_conflict || st1.has_native_conflict);
+      const dispPresent = Boolean(a.dispatch_present || st1.dispatch_present);
+      if (isEnc && dispPresent && hasConf) {
+        return '保存的派发指令已加密，且父子会话的关联记录存在冲突；目前可查看它实际留下的执行记录。';
+      }
+      if (isEnc && dispPresent) {
+        return '保存的派发指令已被工具加密，暂时无法确认主 Agent 当初分配了什么任务；目前可查看它实际留下的执行记录。';
+      }
+      if (!dispPresent && hasConf) {
+        return '未找到能与该子代理可靠对应的派发正文，且父子关联记录存在冲突；目前可查看它实际留下的执行记录。';
+      }
+      if (!dispPresent) {
+        return '未找到能与该子代理对应的明文派发指令，因此系统不猜测岗位；目前可查看它实际留下的执行记录。';
+      }
+      return '缺少明文派发记录，暂时无法确认它被分配了什么任务；目前可查看它实际留下的执行记录。';
+    }
+
+    function plainZoneTitle(z) {
+      if (z.is_unclassified) return '暂时无法自动归岗的子代理';
+      if (z.role === 'RESEARCH_EVIDENCE') return '研究与证据收集';
+      if (z.role === 'IMPLEMENTATION') return '实现与代码写入';
+      if (z.role === 'REVIEW_ACCEPTANCE') return '独立审阅与验收';
+      if (z.role === 'UNSPECIFIED_PLAINTEXT') return '已读到派发指令（待细化归类）';
+      return z.label || '工作区';
+    }
+
+    function plainAuthLabel(auth) {
+      if (auth === 'read_only') return '只读';
+      if (auth === 'write_scoped') return '允许修改';
+      return '无法确认';
+    }
+
+    function plainDeviationBadge(a) {
+      if (a.deviation && a.deviation !== 'NONE') {
+        const label = a.deviation === 'UNAUTHORIZED_WRITE' ? '疑似越权写入' : '自述与报错矛盾';
+        return `<span class="pill fail">${esc(label)}</span>`;
+      }
+      if (a.deviation_status === 'INSUFFICIENT_EVIDENCE' || a.must_be_unclassified) {
+        return '<span class="pill amber">缺少偏离判断依据</span>';
+      }
+      return '<span class="pill">未观测到确定性偏离</span>';
+    }
+
     const zonesHtml = zones.map((z) => {
       const zAgents = (z.agent_ids || []).map((aid) => byId.get(aid)).filter(Boolean);
       const cardsHtml = zAgents.map((a) => {
         const st1 = a.inspector.stage_01_dispatch;
         const st2 = a.inspector.stage_02_observed_actions;
         const st3 = a.inspector.stage_03_outcome;
-        const prev = st1.dispatch_prompt || st2.observed_messages?.[0]?.text || st3.last_agent_message || '缺少明文派发正文';
+        const obsCount = safeInt(st2.tool_results_count ?? st2.commands, '0');
+        const obsWrites = safeInt(st2.observed_writes_count ?? st2.file_changes_count, '0');
+        const actLine = st2.observed_messages?.[0]?.text || st3.last_agent_message || '';
+        const prev = st1.dispatch_prompt
+          ? st1.dispatch_prompt
+          : (actLine ? `观察到的活动：${actLine}` : explainUnclassifiedAgent(a));
         const isSel = selId === a.agent_id;
         const hasDev = a.deviation && a.deviation !== 'NONE';
+        const statusPill = a.must_be_unclassified
+          ? '<span class="pill amber" style="margin-left:auto">待确认任务</span>'
+          : '<span class="pill purple" style="margin-left:auto">已归岗</span>';
+        const subMeta = a.must_be_unclassified
+          ? (a.has_native_conflict ? '派发指令不可读 · 关联记录存在冲突' : '缺少明文派发指令 · 仅展示实际执行记录')
+          : `权限：${plainAuthLabel(a.authorization_boundary)}`;
         return `
           <button type="button" class="node ${isSel ? 'sel' : ''} ${hasDev ? 'deviant' : ''}" data-select-agent="${esc(a.agent_id)}">
             <span class="topline">
               <strong class="mono">${esc(a.agent_id)}</strong>
-              <span class="pill ${a.must_be_unclassified ? 'amber' : 'purple'}" style="margin-left:auto">${a.must_be_unclassified ? 'UNCLASSIFIED' : 'DERIVED'}</span>
+              ${statusPill}
             </span>
-            <span class="path-tag">${esc(a.link_basis)} (${esc(a.link_strength)}) · auth=${esc(a.authorization_boundary)}</span>
-            <span class="desc">${esc(excerpt(prev, 92))}</span>
+            <span class="path-tag">${esc(subMeta)}</span>
+            <span class="desc">${esc(excerpt(prev, 96))}</span>
             <span class="node-bottom">
-              <span class="pill blue">${safeInt(st2.commands, '0')} 命令</span>
+              <span class="pill blue">${obsCount} 条工具结果</span>
               ${st2.failed_commands > 0 ? `<span class="pill fail">${safeInt(st2.failed_commands, '0')} 次报错</span>` : ''}
-              <span class="pill">改动 ${safeInt(st2.file_changes_count, '0')}</span>
+              <span class="pill">${Number(obsWrites) > 0 ? `${obsWrites} 项改动记录` : '无确认改动记录'}</span>
               ${hasDev ? '<span class="pill fail">偏离</span>' : ''}
-              <span class="spacer"></span><small>取证 →</small>
+              <span class="spacer"></span><small>查看记录 →</small>
             </span>
           </button>`;
       }).join('');
@@ -1081,23 +1138,23 @@
         <section class="zone ${z.is_unclassified ? 'unclassified' : ''}" style="width:${zoneW}px">
           <div class="zh">
             <i class="gdot ${zoneDotClass(z)}"></i>
-            <h3>${esc(z.label)}</h3>
-            <span class="count">${zAgents.length} agents</span>
+            <h3>${esc(plainZoneTitle(z))}</h3>
+            <span class="count">${zAgents.length} 个子代理</span>
           </div>
-          <p class="zsub">${z.is_unclassified ? '缺少明文派发依据或正文由 Provider 加密，严格锁定未归类，绝不编造任务。' : '基于派发明文与结构化权限特征推导的工作区域（DERIVED ≠ NATIVE）。'}</p>
+          <p class="zsub">${z.is_unclassified ? '未读到主 Agent 下发的明文任务说明，因此系统不猜测岗位；下面展示它们实际留下的工具与对话记录。' : '基于派发明文与结构化权限特征推导的工作区域（DERIVED ≠ NATIVE）。'}</p>
           <div>${cardsHtml}</div>
-          <div class="zfoot">${z.is_unclassified ? '诚实门禁：UNAVAILABLE / PROVIDER_ENCRYPTED → UNCLASSIFIED' : '分组依据：Structured Dispatch + Observed Actions → Derived'}</div>
+          <div class="zfoot">${z.is_unclassified ? '点击任意卡片可在右侧查看实际活动与技术细节' : '分组依据：派发明文 + 实测动作'}</div>
         </section>`;
     }).join('');
 
     const inspectHeadHtml = selAgent ? `
       <div class="inspect-top">
-        <span class="pill ${selAgent.must_be_unclassified ? 'amber' : 'blue'}">${esc(selAgent.inspector.stage_01_dispatch.dispatch_status)}</span>
-        <span class="mono muted" style="font-size:11px;">auth=${esc(selAgent.authorization_boundary)}</span>
-        ${selAgent.deviation && selAgent.deviation !== 'NONE' ? `<span class="pill fail">${esc(selAgent.deviation)}</span>` : '<span class="pill">未观测到确定性偏离</span>'}
+        <span class="pill ${selAgent.must_be_unclassified ? 'amber' : 'blue'}">${selAgent.must_be_unclassified ? '暂时无法确认任务' : '已读取派发明文'}</span>
+        <span class="muted" style="font-size:11px;">权限：${esc(plainAuthLabel(selAgent.authorization_boundary))}</span>
+        ${plainDeviationBadge(selAgent)}
       </div>
       <h2 class="mono">${esc(selAgent.agent_id)}</h2>
-      <div class="inspect-sub">${esc(selAgent.dispatch_intent)} · link: ${esc(selAgent.link_basis)} (${esc(selAgent.link_strength)}) · 非验证通过判定</div>
+      <div class="inspect-sub">${selAgent.must_be_unclassified ? '未猜测岗位 · 以下优先展示实际观察到的执行活动' : `${esc(selAgent.dispatch_intent)} · 非验证通过判定`}</div>
     ` : `
       <div class="inspect-top">
         <span class="pill blue">ROOT · NATIVE</span>
@@ -1129,7 +1186,7 @@
               ${zones.map((z) => `
                 <button type="button" class="navitem" data-jump-zone="${esc(z.zone_id)}">
                   <i class="gdot ${zoneDotClass(z)}"></i>
-                  <strong style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(z.label)}</strong>
+                  <strong style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(plainZoneTitle(z))}</strong>
                   <small>${(z.agent_ids || []).length}</small>
                 </button>`).join('')}
               <div class="seclabel"><span>子代理清单</span><span class="pill blue">${filteredAgents.length}</span></div>
@@ -1139,7 +1196,7 @@
               ${filteredAgents.map((a) => `
                 <button type="button" class="miniitem ${selId === a.agent_id ? 'active' : ''}" data-select-agent="${esc(a.agent_id)}">
                   <span class="mono">${esc(a.agent_id)}</span>
-                  <span class="mini-sub">${esc(a.dispatch_intent)}</span>
+                  <span class="mini-sub">${a.must_be_unclassified ? '待确认任务' : esc(a.dispatch_intent)}</span>
                 </button>`).join('')}
             </div>
             <div class="rail-foot">
@@ -1154,7 +1211,7 @@
                 <p>${scene === 'lineage' ? '严格来自规范事件 lineage 链路字段，不编造未证实父子关系。' : `${esc(b.work?.initial_goal || '')} · 点击任一 Agent 在右侧展开 4 段式取证。`}</p>
               </div>
               <div class="toolbar">
-                <span class="pill blue">${agents.length + 1} native agents · ${safeInt(ag.unclassified_count, '0')} 未归类</span>
+                <span class="pill blue">${agents.length + 1} 个 Agent · ${safeInt(ag.unclassified_count, '0')} 待确认任务</span>
                 <button type="button" class="btn" id="fitBtn">适配画布</button>
                 <button type="button" class="btn ${scene === 'lineage' ? 'active' : ''}" id="lineageBtn">原生血缘</button>
               </div>
@@ -1355,16 +1412,42 @@
     const st4 = a.inspector.stage_04_trace_evidence;
     const myFails = allRecs.filter((r) => r.agent_id === a.agent_id && r.type === 'tool_end' && r.is_error === true);
 
+    const isEnc = st1.dispatch_status === 'PROVIDER_ENCRYPTED';
+    const hasConf = Boolean(a.has_native_conflict || st1.has_native_conflict);
+    const dispPresent = Boolean(a.dispatch_present || st1.dispatch_present);
+    let unclassReason = '缺少明文派发记录，暂时无法确认它被分配了什么任务；以下为它实际留下的执行记录。';
+    if (isEnc && dispPresent && hasConf) {
+      unclassReason = '保存的派发指令已加密，且父子会话的关联记录存在冲突；以下为它实际留下的执行记录。';
+    } else if (isEnc && dispPresent) {
+      unclassReason = '保存的派发指令已加密，暂时无法确认主 Agent 当初给它分配了什么任务；以下为它实际留下的执行记录。';
+    } else if (!dispPresent && hasConf) {
+      unclassReason = '未找到能与该代理对应的派发正文，且父子会话关联记录存在冲突；以下为它实际留下的执行记录。';
+    } else if (!dispPresent) {
+      unclassReason = '未找到能与该代理对应的派发正文，因此系统不猜测岗位；以下为它实际留下的执行记录。';
+    }
+
     const s01Body = st1.dispatch_prompt
       ? `<div class="quote">${esc(st1.dispatch_prompt)}</div>`
-      : `<div class="quote warm">派发正文加密或缺失（${esc(st1.dispatch_status)}）</div>
-         <div class="note">认知边界：缺少父侧明文派发正文，引擎诚实锁定为 <code class="mono">UNCLASSIFIED</code>，绝不编造任务。</div>`;
+      : `<div class="quote warm">暂时无法确认它被分配了什么任务</div>
+         <div class="note">${esc(unclassReason)}</div>`;
+
+    const obsToolCount = safeInt(st2.tool_results_count ?? st2.commands, '0');
+    const obsWriteCount = safeInt(st2.observed_writes_count ?? st2.file_changes_count, '0');
+    const writeSummaryText = Number(obsWriteCount) > 0
+      ? `观察到 ${obsWriteCount} 项文件改动记录`
+      : '未发现可确认的文件改动记录';
+    const authText = a.authorization_boundary === 'read_only'
+      ? '只读'
+      : (a.authorization_boundary === 'write_scoped' ? '允许修改' : '无法确认');
+    const devText = (a.deviation && a.deviation !== 'NONE')
+      ? (a.deviation === 'UNAUTHORIZED_WRITE' ? '疑似越权写入' : '自述与命令报错矛盾')
+      : ((a.deviation_status === 'INSUFFICIENT_EVIDENCE' || a.must_be_unclassified) ? '缺少判断依据' : '未观测到确定性偏离');
 
     const failBtns = myFails.slice(0, 4).map((fc) => `
       <button type="button" class="step-btn fail" data-open-ev="${esc(fc.event_id)}">
         <span class="step-num">×</span>
         <span class="step-txt">
-          <strong>命令失败 ${Number.isInteger(fc.exit_code) ? `(exit ${safeInt(fc.exit_code)})` : ''} · L${safeInt(fc.evidence?.line)}</strong>
+          <strong>工具调用报错 ${Number.isInteger(fc.exit_code) ? `(exit ${safeInt(fc.exit_code)})` : ''} · L${safeInt(fc.evidence?.line)}</strong>
           <small>${esc(excerpt(fc.snippet, 110))}</small>
         </span>
       </button>`).join('');
@@ -1380,29 +1463,35 @@
 
     return `
       <div class="iblock">
-        <h3><span>01 · 为什么被派来？</span><span class="pill ${a.must_be_unclassified ? 'amber' : 'blue'}">${esc(st1.dispatch_status)}</span></h3>
+        <h3><span>01 · 为什么被派来？</span><span class="pill ${a.must_be_unclassified ? 'amber' : 'blue'}">${a.must_be_unclassified ? '暂无法确认' : '已读明文'}</span></h3>
         ${s01Body}
       </div>
       <div class="iblock">
-        <h3><span>02 · 实际观察到了什么？</span><span class="pill blue">NATIVE ACTIVITY</span></h3>
+        <h3><span>02 · 观察到的活动</span><span class="pill blue">实测记录</span></h3>
         ${st2.file_changes?.length ? `<div class="note mono" style="margin-top:0;margin-bottom:8px;">${st2.file_changes.map((f) => `${esc(f.file_op)} ${esc(f.file_path)} [${esc(f.file_evidence_level)}]`).join('<br/>')}</div>` : ''}
         <div class="step-list">${failBtns}${actBtns || (!failBtns ? '<div class="note" style="margin-top:0;">未观测到中间执行消息。</div>' : '')}</div>
         <div class="stat-bar">
-          <span>命令 ${safeInt(st2.commands, '0')}（失败 ${safeInt(st2.failed_commands, '0')}）</span>
-          <span>文件改动 ${safeInt(st2.file_changes_count, '0')}</span>
+          <span>${obsToolCount} 条工具结果${st2.failed_commands > 0 ? `（报错 ${safeInt(st2.failed_commands, '0')}）` : ''}</span>
+          <span>${esc(writeSummaryText)}</span>
         </div>
-        <button type="button" class="u-btn" id="agentToTraceBtn">打开此 Agent 的 Trace 原文列表（${safeInt(st4.event_count, '0')} 条）→</button>
+        <button type="button" class="u-btn" id="agentToTraceBtn">查看执行记录（${safeInt(st4.event_count, '0')} 条）→</button>
       </div>
       <div class="iblock">
-        <h3><span>03 · 它最后写了什么？</span><span class="pill amber">${esc(st3.epistemic_notice)}</span></h3>
+        <h3><span>03 · 它最后写了什么？</span><span class="pill amber">自述 ≠ 已验证</span></h3>
         <div class="quote">${esc(st3.last_agent_message || '无最终文本回复')}</div>
-        <div class="note">认知边界：最后一条原生回复 ≠ 已验证完成。</div>
+        <div class="note">认知边界：最后一条回复仅代表 Agent 自述，不代表结果已被独立验证通过。</div>
       </div>
       <div class="iblock">
-        <h3><span>04 · 取证元信息与分组依据</span><span class="pill purple">DERIVED AUDIT</span></h3>
-        <div class="kv-row"><span>任务意图分组</span><b>${esc(a.dispatch_intent)}</b></div>
-        <div class="kv-row"><span>授权边界 (L1)</span><b class="mono">${esc(a.authorization_boundary)}</b></div>
-        <div class="kv-row"><span>血缘链路</span><span class="mono">${esc(a.link_basis)} (${esc(a.link_strength)})</span></div>
+        <h3><span>04 · 权限与偏离核查</span></h3>
+        <div class="kv-row"><span>权限范围</span><b>${esc(authText)}</b></div>
+        <div class="kv-row"><span>是否偏离任务</span><b>${esc(devText)}</b></div>
+        <details class="tech-details">
+          <summary>展开技术详情</summary>
+          <div class="kv-row"><span>机检分类</span><b class="mono">${esc(a.dispatch_intent)}</b></div>
+          <div class="kv-row"><span>派发状态</span><span class="mono">${esc(st1.dispatch_status)}${a.dispatch_unavailable_reason ? ` (${esc(a.dispatch_unavailable_reason)})` : ''}</span></div>
+          <div class="kv-row"><span>授权枚举</span><span class="mono">${esc(a.authorization_boundary)}</span></div>
+          <div class="kv-row"><span>血缘链路</span><span class="mono">${esc(a.link_basis)} (${esc(a.link_strength)})${a.native_conflict_reason ? ` · ${esc(a.native_conflict_reason)}` : ''}</span></div>
+        </details>
         <div class="kv-row"><span>行号区间</span><span class="mono">L${safeInt(st4.line_start)}–L${safeInt(st4.line_end)} (${safeInt(st4.event_count, '0')} 条)</span></div>
       </div>
     `;

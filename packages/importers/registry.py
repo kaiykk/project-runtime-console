@@ -322,8 +322,12 @@ class PrcRegistry:
         integrity: str,
         events: list[dict[str, Any]],
         retention_days: int | None = None,
+        project_key: str | None = None,
+        project_label: str | None = None,
+        project_source: str | None = None,
     ) -> dict[str, Any]:
         """Validate full event sequence, write immutable versioned JSONL, and commit pointer via SQLite BEGIN IMMEDIATE."""
+        del project_key, project_label, project_source  # persisted inside canonical session_start payload; schema-compatible
         if not events:
             raise ValueError("Refusing to store 0 events for an imported source.")
 
