@@ -51,6 +51,7 @@ from packages.dreaming.ledger import (
     verify_mutation_request,
 )
 from packages.dreaming.recurrence import audit_rule_recurrence
+from packages.guard import GuardMonitorService, MissingBaselineError
 from packages.importers.canonical import (
     ALLOWLISTED_VERBATIM_FIELDS,
     SanitizeStats,
@@ -92,6 +93,12 @@ _POST_ONLY_PATHS = frozenset({
     "/api/v1/evolve/apply",
     "/api/v1/evolve/undo",
     "/api/v1/evolve/ignore",
+    "/api/v1/guard/worktrees",
+    "/api/v1/guard/discover-logs",
+    "/api/v1/guard/pins",
+    "/api/v1/guard/check",
+    "/api/v1/guard/watch",
+    "/api/v1/guard/evidence",
 })
 
 
@@ -194,6 +201,23 @@ class PrcV1Api:
         self._audit_running = False
         self._audit_progress: dict[str, Any] | None = None
         self._discovered_candidates: dict[str, dict[str, Any]] = {}
+        self._guard_svc: GuardMonitorService | None = None
+        self._guard_lock = threading.RLock()
+
+    def _guard_service(self) -> GuardMonitorService:
+        with self._guard_lock:
+            if self._guard_svc is None:
+                self._guard_svc = GuardMonitorService(
+                    prc_home=self._prc_home(),
+                    repo_root=self._repo_root(),
+                    codex_dir=self._codex_dir_override,
+                    claude_dir=self._claude_dir_override,
+                    antigravity_dir=self._antigravity_dir_override,
+                    dsh_dir=self._dsh_dir_override,
+                    gemini_dir=self._gemini_dir_override,
+                    pi_dir=self._pi_dir_override,
+                )
+            return self._guard_svc
 
     def _prc_home(self) -> Path | None:
         if self._prc_home_override is not None:
@@ -633,6 +657,12 @@ class PrcV1Api:
             except Exception:
                 return _public_error(500, "evolve_state_unavailable", "Failed to load PRC Evolve state.")
 
+        if path == "/api/v1/guard/status":
+            try:
+                return 200, self._guard_service().get_status()
+            except Exception:
+                return _public_error(500, "guard_status_unavailable", "Failed to load live guard status.")
+
         # /api/v1/runs/<source_id>/projection
         if path.startswith("/api/v1/runs/") and path.endswith("/projection"):
             raw_sid = unquote(path[len("/api/v1/runs/") : -len("/projection")])
@@ -764,7 +794,97 @@ class PrcV1Api:
             return self._handle_undo(payload)
         if path == "/api/v1/evolve/ignore":
             return self._handle_ignore(payload)
+        if path == "/api/v1/guard/worktrees":
+            return self._handle_guard_worktrees()
+        if path == "/api/v1/guard/discover-logs":
+            return self._handle_guard_discover_logs(payload)
+        if path == "/api/v1/guard/pins":
+            return self._handle_guard_create_pin(payload)
+        if path == "/api/v1/guard/check":
+            return self._handle_guard_check(payload)
+        if path == "/api/v1/guard/watch":
+            return self._handle_guard_watch(payload)
+        if path == "/api/v1/guard/evidence":
+            return self._handle_guard_evidence(payload)
         return _public_error(404, "not_found", "Endpoint not found.")
+
+    def _handle_guard_worktrees(self) -> tuple[int, dict[str, Any]]:
+        try:
+            wts = self._guard_service().list_worktrees()
+            return 200, {"ok": True, "worktrees": wts}
+        except ValueError:
+            return _public_error(400, "repo_root_not_configured", "Configure PRC_REPO_ROOT before listing worktrees.")
+        except Exception:
+            return _public_error(500, "guard_worktrees_failed", "Failed to list repository worktrees.")
+
+    def _handle_guard_discover_logs(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_days = payload.get("days", 7)
+        try:
+            days = max(1, min(7, int(raw_days)))
+        except (TypeError, ValueError):
+            days = 7
+        try:
+            logs = self._guard_service().discover_logs(days=days)
+            return 200, {"ok": True, "days": days, "logs": logs}
+        except Exception:
+            return _public_error(500, "guard_discover_logs_failed", "Failed to discover explicit log candidates.")
+
+    def _handle_guard_create_pin(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            res = self._guard_service().create_pin(payload)
+            return 200, res
+        except MissingBaselineError:
+            return _public_error(400, "missing_pinned_baseline", "Declared baseline or immutable file does not exist in the target worktree.")
+        except FileExistsError:
+            return _public_error(409, "pin_already_exists", "A task pin with this pin_id already exists for this project.")
+        except KeyError:
+            return _public_error(404, "worktree_not_found", "Selected worktree_id was not found; refresh worktrees and retry.")
+        except ValueError:
+            return _public_error(400, "invalid_pin_payload", "Task pin parameters failed validation.")
+        except Exception:
+            return _public_error(500, "guard_pin_create_failed", "Failed to save task pin.")
+
+    def _handle_guard_check(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            snap = self._guard_service().run_check(payload)
+            return 200, {"ok": True, "snapshot": snap}
+        except KeyError:
+            return _public_error(404, "guard_target_not_found", "Requested pin_id, worktree_id, or log_ref_id was not found.")
+        except PermissionError:
+            return _public_error(403, "worktree_project_mismatch", "Selected worktree does not match the task pin repository.")
+        except ValueError:
+            return _public_error(400, "invalid_guard_check", "Valid pin_id is required to run guard check.")
+        except Exception:
+            return _public_error(500, "guard_check_failed", "Live guard check failed.")
+
+    def _handle_guard_watch(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        action = str(payload.get("action") or "").strip().lower()
+        if action not in ("start", "stop"):
+            return _public_error(400, "invalid_watch_action", "action must be 'start' or 'stop'.")
+        try:
+            if action == "stop":
+                snap = self._guard_service().stop_watch(silent=False)
+                return 200, {"ok": True, "observer_state": "STOPPED", "snapshot": snap}
+            snap = self._guard_service().start_watch(payload)
+            return 200, {"ok": True, "observer_state": "WATCHING", "snapshot": snap}
+        except KeyError:
+            return _public_error(404, "guard_target_not_found", "Requested pin_id, worktree_id, or log_ref_id was not found.")
+        except PermissionError:
+            return _public_error(403, "worktree_project_mismatch", "Selected worktree does not match the task pin repository.")
+        except ValueError:
+            return _public_error(400, "invalid_watch_request", "Valid pin_id and parameters are required to start watch.")
+        except Exception:
+            return _public_error(500, "guard_watch_failed", "Failed to toggle live guard watch.")
+
+    def _handle_guard_evidence(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            return 200, self._guard_service().get_evidence(payload)
+        except KeyError:
+            return _public_error(404, "guard_evidence_not_found", "Requested guard finding or binding was not found.")
+        except ValueError:
+            return _public_error(400, "invalid_evidence_request", "binding_id and finding_instance_id are required.")
+        except Exception:
+            return _public_error(500, "guard_evidence_failed", "Failed to load guard evidence.")
 
     def _handle_import(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         requested_provider = str(payload.get("provider") or "auto").strip().lower()

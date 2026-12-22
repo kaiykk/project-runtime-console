@@ -148,6 +148,10 @@ STRICT_NEW_FILES = [
     "tests/test_d2_phase3_health_ui.py",
     # Main Seam Hardening: Clean-Room Cross-Model Blind Audit P0/P1 Regressions
     "tests/test_main_seam_hardening.py",
+    # T08: Web Live Guard Monitor (v3.1 Frozen Contract, Engine & Playwright E2E)
+    "docs/D1_WEB_GUARD_UI_CONTRACT.md",
+    "packages/guard/monitor.py",
+    "tests/test_d1_web_guard_ui.py",
 ]
 
 MODIFIED_LEGACY_FILES = [

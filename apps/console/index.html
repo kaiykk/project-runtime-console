@@ -26,10 +26,14 @@
       <button type="button" class="stab" data-surface="evolve" id="navEvolve" role="tab" aria-selected="false">
         4. Evolve <span class="badge" id="evolvePendingBadge">0</span>
       </button>
+      <span class="stab-sep" aria-hidden="true"></span>
+      <button type="button" class="stab" data-surface="guard" id="navGuard" role="tab" aria-selected="false">
+        实时监控 <span class="dot guard-dot-muted" id="guardLiveDot"></span>
+      </button>
     </nav>
 
     <div class="top-right">
-      <span class="status-note"><span class="dot ok"></span><span id="modeBadge">离线就绪 · 0 Token</span></span>
+      <span class="status-note"><span class="dot ok"></span><span id="modeBadge">离线就绪</span></span>
       <button type="button" class="btn" id="openDiscoverBtn">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.5" />
@@ -196,6 +200,10 @@
       <div class="modalfoot" id="eventModalSub"></div>
     </div>
   </div>
+
+  <!-- Live Guard Monitor Modals (Safe DOM rendered by prc-v1.js) -->
+  <div id="guardNewPinModal" class="guard-modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="pinModalTitle"></div>
+  <div id="guardLogPickerModal" class="guard-modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="logPickerTitle"></div>
 
   <script src="/prc-v1.js"></script>
 </body>

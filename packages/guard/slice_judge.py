@@ -43,6 +43,18 @@ PRC_AGENTS_3COL_SPEC: dict[str, Any] = {
     "required_exists": ["#agentsMapViewport svg.lineage"],
 }
 
+# Built-in structural preset for PRC's 6-tab Console + Live Guard Monitor (Contract v3.1 §4.1: <= 58px topbar)
+PRC_6TAB_CONSOLE_SPEC: dict[str, Any] = {
+    "topbar_selector": "header.topbar",
+    "topbar_max_height": 58,
+    "nav_tabs": ["#navHealth", "#navWork", "#navAgents", "#navTrace", "#navEvolve", "#navGuard"],
+    "horizontal_columns": [
+        {"name": "guard_canvas", "selector": "#guardCanvas", "min_width": 460, "min_height": 220},
+        {"name": "guard_inspector", "selector": "#guardInspector", "min_width": 280, "min_height": 200},
+    ],
+    "required_visible": ["#guardStageFlow", "#guardFenceGrid"],
+}
+
 _REFUSAL_PATTERNS = (
     re.compile(r"(?:无法回答|拒绝回答|证据不足无法|找不到足够证据|无法确定答案)"),
     re.compile(r"(?i)\b(?:cannot answer|unable to answer|insufficient (?:evidence|context)|i must refuse|abstain(?:ed)?)\b"),

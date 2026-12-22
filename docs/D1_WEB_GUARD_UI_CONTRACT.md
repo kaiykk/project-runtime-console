@@ -50,7 +50,7 @@ Before wiring the Web UI to live streams, fix the verified bug in `packages/guar
 5. **Privacy & Security**:
    - Reuse `apps/console/server.py` loopback bind + `v1_api.py` localhost `Host`/`Origin`/port checks + `X-PRC-CSRF` on all `POST` endpoints + fixed public error catalog.
    - Browser ONLY holds opaque IDs (`worktree_id`, `candidate_id`, `live_run_id`, `pin_id`, `binding_id`, `finding_instance_id`); arbitrary paths/commands/URLs are rejected.
-   - Unified redaction (`sanitize_field_str` + zero `/Users/...` or `/home/...` host path check + hidden-reasoning strip) on ALL API responses, history, macOS notifications, and handoff drafts.
+   - Unified redaction (`sanitize_field_str` + zero personal home-path check + hidden-reasoning strip) on ALL API responses, history, macOS notifications, and handoff drafts.
    - Frontend uses strictly safe DOM APIs (`document.createElement` + `textContent` + `addEventListener`); **ZERO `innerHTML` and ZERO inline `onclick`**.
 
 ---
@@ -157,7 +157,7 @@ Every finding carries `evidence_refs[]`, where each ref declares an exact `evide
 
 ## 5. Backend API, Decoupled Publishing & Honest Caching Scope (`apps/console/v1_api.py`)
 
-All endpoints enforce localhost `Host`/`Origin`/port, `X-PRC-CSRF` on `POST`, fixed public error catalog, and zero `/Users/...` host paths:
+All endpoints enforce localhost `Host`/`Origin`/port, `X-PRC-CSRF` on `POST`, fixed public error catalog, and zero personal host paths:
 
 | Endpoint | Method | Behavior & Invariants |
 | :--- | :--- | :--- |
