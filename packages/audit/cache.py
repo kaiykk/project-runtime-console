@@ -35,7 +35,7 @@ from packages.importers.canonical import (
 from packages.importers.project_identity import default_prc_home_dir
 
 AUDIT_SCHEMA_VERSION = "prc.audit_session.v1"
-AUDIT_DETECTOR_VERSION = "d2.v1"
+AUDIT_DETECTOR_VERSION = "d2.v1.1"
 
 VALID_CONFIRMATION_VERDICTS = frozenset({
     "CONFIRMED_HUMAN_CORRECTION",
@@ -209,6 +209,7 @@ class AuditCacheStore:
         provider: str,
         logical_root_session_key: str,
         bundle_sha256: str,
+        allow_drifted: bool = False,
     ) -> dict[str, Any] | None:
         """Look up private file paths for verified drill-down and check SHA-256 snapshot drift (P1-03)."""
         conn = self._connect()
@@ -237,6 +238,17 @@ class AuditCacheStore:
                 return {"status": "CHILD_SOURCE_MISSING", "expected_sha256": bundle_sha256}
         cur_sha, _ = compute_bundle_snapshot_sha(root_p, child_ps)
         if cur_sha != bundle_sha256:
+            if allow_drifted:
+                return {
+                    "status": "DRIFTED_ALLOWED",
+                    "provider": provider,
+                    "root_path": root_p,
+                    "child_paths": child_ps,
+                    "allowed_root": allowed_r,
+                    "expected_sha256": bundle_sha256,
+                    "current_sha256": cur_sha,
+                    "bundle_sha256": cur_sha,
+                }
             return {
                 "status": "SOURCE_DRIFTED_SINCE_AUDIT",
                 "expected_sha256": bundle_sha256,

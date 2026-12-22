@@ -20,7 +20,7 @@ from .cache import (
     AuditCacheStore,
 )
 from .scanner import AuditBudget, DiscoveredBundle, scan_all_providers
-from .triage import run_project_audit
+from .triage import reapply_confirmations_to_snapshot, run_project_audit
 
 __all__ = [
     "AUDIT_DETECTOR_VERSION",
@@ -29,6 +29,7 @@ __all__ = [
     "AuditCacheStore",
     "DiscoveredBundle",
     "VALID_CONFIRMATION_VERDICTS",
+    "reapply_confirmations_to_snapshot",
     "run_project_audit",
     "scan_all_providers",
 ]

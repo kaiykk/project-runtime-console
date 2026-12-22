@@ -662,10 +662,18 @@ def scan_all_providers(
             ))
 
     bundles.sort(key=lambda x: x.latest_mtime, reverse=True)
+    global_truncated = bool(budget_hit_reason or any(c["remaining_unprocessed"] > 0 for c in coverage.values()))
+    oversized_by_prov = {
+        p: int(c["skipped_over_budget"])
+        for p, c in coverage.items()
+        if int(c.get("skipped_over_budget") or 0) > 0
+    }
     scan_meta = {
         "window_start_utc": window_start.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
         "window_end_utc": window_end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "truncated": bool(budget_hit_reason or any(c["remaining_unprocessed"] > 0 or c["skipped_over_budget"] > 0 for c in coverage.values())),
+        "truncated": bool(global_truncated or oversized_by_prov),
+        "global_truncated": global_truncated,
+        "oversized_skipped_providers": oversized_by_prov,
         "budget_hit_reason": budget_hit_reason,
         "total_scanned_bytes": total_candidate_bytes,
         "elapsed_ms": round((time.monotonic() - started_mono) * 1000.0, 1),

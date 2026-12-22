@@ -17,11 +17,15 @@ Core epistemic guarantees:
 """
 from __future__ import annotations
 
+import copy
 import hashlib
+import os
 import re
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from packages.dreaming.engine import (
     _HUMAN_CORRECTION_HINTS,
@@ -101,6 +105,54 @@ def _parse_iso_utc(ts: str | None) -> datetime | None:
 
 def _quote_sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+_XML_WRAPPER_LINE_RE = re.compile(
+    r"^(?:</?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY|SYSTEM_MESSAGE|turn_aborted|environment_context|permissions instructions)[^>]*>|The current local time is:.*|---+)$",
+    re.I,
+)
+_XML_INLINE_TAG_RE = re.compile(
+    r"</?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY)[^>]*>",
+    re.I,
+)
+
+
+def _extract_meaningful_verbatim_quote(
+    txt: str,
+    *,
+    matched_hints: tuple[str, ...] = (),
+    max_len: int = 160,
+) -> str:
+    """Return an exact verbatim substring of `txt` skipping XML wrapper lines like `<USER_REQUEST>`."""
+    substantive_lines: list[str] = []
+    for raw_ln in txt.splitlines():
+        s = raw_ln.strip()
+        if not s or _XML_WRAPPER_LINE_RE.fullmatch(s):
+            continue
+        cleaned = _XML_INLINE_TAG_RE.sub("", s).strip()
+        if not cleaned:
+            continue
+        # Only use `cleaned` if it remains a verbatim substring of `txt`, else keep `s`
+        cand = cleaned if cleaned in txt else s
+        substantive_lines.append(cand)
+
+    if matched_hints:
+        for ln in substantive_lines:
+            low_ln = ln.lower()
+            if any(h in low_ln or h in ln for h in matched_hints):
+                return ln[:max_len]
+    if substantive_lines:
+        return substantive_lines[0][:max_len]
+    return txt.strip().splitlines()[0][:max_len]
+
+
+def _clean_title_preview(txt: str, max_len: int = 96) -> str:
+    """Strip Antigravity/XML wrapper tags and metadata blocks for concise session titles."""
+    body = re.sub(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>", " ", txt, flags=re.I)
+    body = re.sub(r"<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>", " ", body, flags=re.I)
+    body = _XML_INLINE_TAG_RE.sub(" ", body)
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not _XML_WRAPPER_LINE_RE.fullmatch(ln.strip())]
+    return " ".join(" ".join(lines).split())[:max_len]
 
 
 def _import_bundle_in_memory(bundle: DiscoveredBundle) -> dict[str, Any]:
@@ -332,21 +384,24 @@ def _extract_session_analysis(
 
             low = txt.lower()
             matched_hint: str | None = None
+            matched_terms: tuple[str, ...] = ()
             for ckey, _, _, _, hints in _HUMAN_CORRECTION_HINTS:
                 if any(h in low or h in txt for h in hints):
                     matched_hint = ckey
+                    matched_terms = tuple(hints)
                     break
             if matched_hint is None:
                 for ckey, hints in _EXTRA_SUSPECTED_CORRECTION_HINTS:
                     if any(h in low or h in txt for h in hints):
                         matched_hint = ckey
+                        matched_terms = tuple(hints)
                         break
             if matched_hint is None:
                 continue
 
             line = get_event_line(ev)
             ev_id = str(ev.get("event_id") or "")
-            q = txt.strip().splitlines()[0][:140]
+            q = _extract_meaningful_verbatim_quote(txt, matched_hints=matched_terms, max_len=160)
             if not line or not resolve_verbatim_anchor(events, line=line, field="text", quote=q)["valid"]:
                 continue
             dedup = (ev_id, matched_hint)
@@ -436,8 +491,9 @@ def _extract_session_analysis(
             if str(ident.get("agent_id") or "root") == "root" and prov.get("is_machine_relay") is not True:
                 t = (ev.get("payload") or {}).get("text")
                 if isinstance(t, str) and t.strip():
-                    first_user_preview = " ".join(t.strip().split())[:96]
-                    break
+                    first_user_preview = _clean_title_preview(t, max_len=96)
+                    if first_user_preview:
+                        break
 
     return {
         "schema_version": AUDIT_SCHEMA_VERSION,
@@ -491,6 +547,10 @@ def _apply_confirmations_to_signals(
         if ets is not None and not (window_start <= ets < window_end):
             continue
         item = dict(sig)
+        orig_cat = str(item.get("original_category") or item.get("category") or "")
+        orig_tier = str(item.get("original_tier") or item.get("tier") or "")
+        item["original_category"] = orig_cat
+        item["original_tier"] = orig_tier
         ck = (
             bsha,
             str(item.get("event_id") or ""),
@@ -501,18 +561,191 @@ def _apply_confirmations_to_signals(
         if conf is not None:
             v = conf.get("verdict")
             item["user_confirmation"] = v
-            if v == "CONFIRMED_HUMAN_CORRECTION" and item["category"] == "SUSPECTED_HUMAN_CORRECTION":
+            if v == "CONFIRMED_HUMAN_CORRECTION" and orig_cat == "SUSPECTED_HUMAN_CORRECTION":
                 item["category"] = "VERIFIED_HUMAN_CORRECTION"
                 item["category_label_zh"] = _CATEGORY_LABELS_ZH["VERIFIED_HUMAN_CORRECTION"]
                 item["tier"] = "CONFIRMED_SIGNAL"
                 item["needs_human_confirmation"] = False
+                item["dismissed_false_positive"] = False
+                item["marked_resolved"] = False
             elif v == "NORMAL_EXPLORATION_FALSE_POSITIVE":
+                item["category"] = orig_cat
+                item["category_label_zh"] = _CATEGORY_LABELS_ZH.get(orig_cat, orig_cat)
+                item["tier"] = orig_tier
                 item["dismissed_false_positive"] = True
                 item["needs_human_confirmation"] = False
+                item["marked_resolved"] = False
             elif v == "RESOLVED_LATER":
+                item["category"] = orig_cat
+                item["category_label_zh"] = _CATEGORY_LABELS_ZH.get(orig_cat, orig_cat)
+                item["tier"] = orig_tier
+                item["dismissed_false_positive"] = False
                 item["marked_resolved"] = True
         out.append(item)
     return out
+
+
+def reapply_confirmations_to_snapshot(
+    snapshot: dict[str, Any],
+    confirmations: dict[tuple[str, str, str, str], dict[str, Any]],
+) -> dict[str, Any]:
+    """Re-apply latest two-tier confirmations onto an existing saved snapshot without rescanning disks."""
+    updated = copy.deepcopy(snapshot)
+
+    def _refresh_card(card: dict[str, Any]) -> dict[str, Any]:
+        confirmed_count = 0
+        suspected_count = 0
+        cat_counts: dict[str, dict[str, Any]] = {}
+        new_flagged: list[dict[str, Any]] = []
+
+        for fs in card.get("flagged_sessions") or []:
+            if not isinstance(fs, dict):
+                continue
+            bsha = str(fs.get("bundle_sha256") or "")
+            lkey = str(fs.get("logical_root_session_key") or "")
+            s_conf = 0
+            s_susp = 0
+            new_sigs: list[dict[str, Any]] = []
+            for raw_sig in fs.get("signals") or []:
+                if not isinstance(raw_sig, dict):
+                    continue
+                item = dict(raw_sig)
+                orig_cat = str(item.get("original_category") or item.get("category") or "")
+                orig_tier = str(item.get("original_tier") or item.get("tier") or "")
+                if orig_cat == "VERIFIED_HUMAN_CORRECTION" and "original_category" not in raw_sig:
+                    orig_cat = "SUSPECTED_HUMAN_CORRECTION"
+                    orig_tier = "SUSPECTED_SIGNAL"
+                item["original_category"] = orig_cat
+                item["original_tier"] = orig_tier
+                ck = (
+                    bsha,
+                    str(item.get("event_id") or ""),
+                    str(item.get("field") or ""),
+                    str(item.get("quote_sha256") or ""),
+                )
+                conf = confirmations.get(ck) if all(ck) else None
+                if conf is not None:
+                    v = conf.get("verdict")
+                    item["user_confirmation"] = v
+                    if v == "CONFIRMED_HUMAN_CORRECTION" and orig_cat == "SUSPECTED_HUMAN_CORRECTION":
+                        item["category"] = "VERIFIED_HUMAN_CORRECTION"
+                        item["category_label_zh"] = _CATEGORY_LABELS_ZH["VERIFIED_HUMAN_CORRECTION"]
+                        item["tier"] = "CONFIRMED_SIGNAL"
+                        item["needs_human_confirmation"] = False
+                        item["dismissed_false_positive"] = False
+                        item["marked_resolved"] = False
+                    elif v == "NORMAL_EXPLORATION_FALSE_POSITIVE":
+                        item["category"] = orig_cat
+                        item["category_label_zh"] = _CATEGORY_LABELS_ZH.get(orig_cat, orig_cat)
+                        item["tier"] = orig_tier
+                        item["dismissed_false_positive"] = True
+                        item["needs_human_confirmation"] = False
+                        item["marked_resolved"] = False
+                    elif v == "RESOLVED_LATER":
+                        item["category"] = orig_cat
+                        item["category_label_zh"] = _CATEGORY_LABELS_ZH.get(orig_cat, orig_cat)
+                        item["tier"] = orig_tier
+                        item["dismissed_false_positive"] = False
+                        item["marked_resolved"] = True
+                new_sigs.append(item)
+                if item.get("dismissed_false_positive"):
+                    continue
+                if item.get("tier") == "CONFIRMED_SIGNAL":
+                    s_conf += 1
+                    confirmed_count += 1
+                elif item.get("tier") == "SUSPECTED_SIGNAL":
+                    s_susp += 1
+                    suspected_count += 1
+                cat = str(item.get("category") or "")
+                ce = cat_counts.setdefault(cat, {
+                    "category": cat,
+                    "label_zh": item.get("category_label_zh", cat),
+                    "tier": item.get("tier"),
+                    "signal_count": 0,
+                    "distinct_root_sessions": set(),
+                })
+                ce["signal_count"] += 1
+                ce["distinct_root_sessions"].add(lkey)
+            fs_copy = dict(fs)
+            fs_copy["signals"] = new_sigs
+            fs_copy["confirmed_count"] = s_conf
+            fs_copy["suspected_count"] = s_susp
+            new_flagged.append(fs_copy)
+
+        analyzed = int(card.get("root_sessions_analyzed") or 0)
+        complete = int(card.get("root_sessions_complete") or 0)
+        if analyzed == 0:
+            issue_status = "UNKNOWN"
+        elif confirmed_count >= 1:
+            issue_status = "NEED_ATTENTION"
+        elif suspected_count >= 1:
+            issue_status = "WATCH"
+        elif complete == 0:
+            issue_status = "UNKNOWN"
+        else:
+            issue_status = "NO_ISSUE_OBSERVED"
+
+        card["issue_status"] = issue_status
+        card["confirmed_signal_count"] = confirmed_count
+        card["suspected_signal_count"] = suspected_count
+        card["flagged_sessions"] = new_flagged
+        card["categories"] = sorted(
+            (
+                {
+                    "category": v["category"],
+                    "label_zh": v["label_zh"],
+                    "tier": v["tier"],
+                    "signal_count": v["signal_count"],
+                    "distinct_root_sessions": len(v["distinct_root_sessions"]),
+                }
+                for v in cat_counts.values()
+            ),
+            key=lambda x: (0 if x["tier"] == "CONFIRMED_SIGNAL" else 1, -x["distinct_root_sessions"], -x["signal_count"]),
+        )
+        return card
+
+    projs = [_refresh_card(c) for c in (updated.get("projects") or []) if isinstance(c, dict)]
+    projs.sort(
+        key=lambda c: (
+            _ISSUE_STATUS_RANK.get(c["issue_status"], 9),
+            -c["confirmed_signal_count"],
+            -c["suspected_signal_count"],
+            -c["root_sessions_analyzed"],
+            c["project_label"],
+        )
+    )
+    updated["projects"] = projs
+    if isinstance(updated.get("unscoped"), dict):
+        updated["unscoped"] = _refresh_card(updated["unscoped"])
+    if isinstance(updated.get("summary"), dict):
+        updated["summary"]["need_attention_count"] = sum(1 for c in projs if c["issue_status"] == "NEED_ATTENTION")
+        updated["summary"]["watch_count"] = sum(1 for c in projs if c["issue_status"] == "WATCH")
+        updated["summary"]["no_issue_observed_count"] = sum(1 for c in projs if c["issue_status"] == "NO_ISSUE_OBSERVED")
+        updated["summary"]["unknown_count"] = sum(1 for c in projs if c["issue_status"] == "UNKNOWN")
+
+    leaks = _find_privacy_leaks(updated)
+    if leaks:
+        raise AssertionError(f"AUDIT_SNAPSHOT_PRIVACY_LEAK:{leaks[:3]}")
+    return updated
+
+
+def _analyze_cold_bundle_worker(
+    bundle: DiscoveredBundle,
+    bundle_sha: str,
+    src_manifest: list[dict[str, Any]],
+) -> tuple[str, dict[str, Any] | None, str | None]:
+    """Top-level picklable worker for parallel cold-cache bundle analysis."""
+    try:
+        imported = _import_bundle_in_memory(bundle)
+        analysis = _extract_session_analysis(
+            bundle=bundle,
+            imported=imported,
+            bundle_sha256=bundle_sha,
+            source_manifest=src_manifest,
+        )
+        return bundle.logical_root_session_key, analysis, None
+    except Exception as exc:
+        return bundle.logical_root_session_key, None, type(exc).__name__
 
 
 def run_project_audit(
@@ -525,8 +758,10 @@ def run_project_audit(
     project_filter: list[str] | None = None,
     now: datetime | None = None,
     dry_run: bool = False,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one full bounded cross-project Agent execution health checkup (Phase 2 SSOT)."""
+    run_mono = time.monotonic()
     days_clamped = max(1, min(30, int(days)))
     end_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     start_dt = end_dt - timedelta(days=days_clamped)
@@ -541,22 +776,49 @@ def run_project_audit(
         prc_home=prc_home,
     )
 
-    analyzed_sessions: list[dict[str, Any]] = []
-    missing_ts_sessions: list[dict[str, Any]] = []
-    parse_errors_summary: list[dict[str, Any]] = []
+    # Deduplicate bundles by logical_root_session_key first
+    unique_bundles: list[DiscoveredBundle] = []
     seen_logical_keys: set[str] = set()
-
     for bundle in bundles:
-        cov = coverage[bundle.provider]
-        # Root-session deduplication: never double-count the same logical root session! (P0-03 / R09)
         if bundle.logical_root_session_key in seen_logical_keys:
             continue
         seen_logical_keys.add(bundle.logical_root_session_key)
+        unique_bundles.append(bundle)
 
+    total_bundles = len(unique_bundles)
+    processed_count = 0
+    total_cache_hits = 0
+
+    def _emit_progress(stage: str = "analyzing") -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb({
+                    "stage": stage,
+                    "processed": processed_count,
+                    "total": total_bundles,
+                    "cache_hits": total_cache_hits,
+                    "elapsed_s": round(time.monotonic() - run_mono, 1),
+                })
+            except Exception:
+                pass
+
+    _emit_progress("scanning")
+
+    analyzed_sessions: list[dict[str, Any]] = []
+    missing_ts_sessions: list[dict[str, Any]] = []
+    parse_errors_summary: list[dict[str, Any]] = []
+
+    # Step 1: Resolve cache hits immediately; queue cold misses for parallel analysis
+    cold_queue: list[tuple[DiscoveredBundle, str, list[dict[str, Any]]]] = []
+    resolved_analyses: list[tuple[DiscoveredBundle, dict[str, Any]]] = []
+
+    for bundle in unique_bundles:
+        cov = coverage[bundle.provider]
         try:
             bundle_sha, src_manifest = compute_bundle_snapshot_sha(bundle.root_path, bundle.child_paths)
         except OSError:
             cov["parse_failed"] += 1
+            processed_count += 1
             continue
 
         cached = store.get_cached_analysis(
@@ -566,35 +828,89 @@ def run_project_audit(
         )
         if cached is not None:
             cov["cache_hits"] += 1
-            analysis = cached
+            total_cache_hits += 1
+            processed_count += 1
+            resolved_analyses.append((bundle, cached))
         else:
-            try:
-                imported = _import_bundle_in_memory(bundle)
-                analysis = _extract_session_analysis(
-                    bundle=bundle,
-                    imported=imported,
-                    bundle_sha256=bundle_sha,
-                    source_manifest=src_manifest,
-                )
-                if not dry_run:
-                    store.put_cached_analysis(
-                        provider=bundle.provider,
-                        logical_root_session_key=bundle.logical_root_session_key,
-                        bundle_sha256=bundle_sha,
-                        analysis=analysis,
-                        root_path=bundle.root_path,
-                        child_paths=bundle.child_paths,
-                        allowed_root=bundle.allowed_root,
-                    )
-            except Exception as exc:
-                cov["parse_failed"] += 1
-                parse_errors_summary.append({
-                    "provider": bundle.provider,
-                    "logical_root_session_key": bundle.logical_root_session_key,
-                    "error": type(exc).__name__,
-                })
-                continue
+            cold_queue.append((bundle, bundle_sha, src_manifest))
 
+    _emit_progress("analyzing")
+
+    # Step 2: Analyze cold misses (parallel across CPU cores when >= 4 cold bundles!)
+    if len(cold_queue) >= 4:
+        workers = min(4, max(2, (os.cpu_count() or 2) - 1), len(cold_queue))
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                fut_map = {
+                    pool.submit(_analyze_cold_bundle_worker, b, bsha, smf): (b, bsha)
+                    for b, bsha, smf in cold_queue
+                }
+                for fut in as_completed(fut_map):
+                    b, bsha = fut_map[fut]
+                    cov = coverage[b.provider]
+                    try:
+                        _, analysis, err_name = fut.result()
+                    except Exception as exc:
+                        analysis, err_name = None, type(exc).__name__
+                    processed_count += 1
+                    if err_name or analysis is None:
+                        cov["parse_failed"] += 1
+                        parse_errors_summary.append({
+                            "provider": b.provider,
+                            "logical_root_session_key": b.logical_root_session_key,
+                            "error": err_name or "WorkerFailed",
+                        })
+                    else:
+                        if not dry_run:
+                            store.put_cached_analysis(
+                                provider=b.provider,
+                                logical_root_session_key=b.logical_root_session_key,
+                                bundle_sha256=bsha,
+                                analysis=analysis,
+                                root_path=b.root_path,
+                                child_paths=b.child_paths,
+                                allowed_root=b.allowed_root,
+                            )
+                        resolved_analyses.append((b, analysis))
+                    _emit_progress("analyzing")
+            cold_queue = []
+        except Exception:
+            # Clean fallback to sequential if process pool cannot spawn in restricted sandbox
+            pass
+
+    for bundle, bundle_sha, src_manifest in cold_queue:
+        cov = coverage[bundle.provider]
+        try:
+            imported = _import_bundle_in_memory(bundle)
+            analysis = _extract_session_analysis(
+                bundle=bundle,
+                imported=imported,
+                bundle_sha256=bundle_sha,
+                source_manifest=src_manifest,
+            )
+            if not dry_run:
+                store.put_cached_analysis(
+                    provider=bundle.provider,
+                    logical_root_session_key=bundle.logical_root_session_key,
+                    bundle_sha256=bundle_sha,
+                    analysis=analysis,
+                    root_path=bundle.root_path,
+                    child_paths=bundle.child_paths,
+                    allowed_root=bundle.allowed_root,
+                )
+            resolved_analyses.append((bundle, analysis))
+        except Exception as exc:
+            cov["parse_failed"] += 1
+            parse_errors_summary.append({
+                "provider": bundle.provider,
+                "logical_root_session_key": bundle.logical_root_session_key,
+                "error": type(exc).__name__,
+            })
+        processed_count += 1
+        _emit_progress("analyzing")
+
+    for bundle, analysis in resolved_analyses:
+        cov = coverage[bundle.provider]
         cov["analyzed_ok"] += 1
         in_win, missing_ts = _session_overlaps_window(analysis, start_dt, end_dt)
         if missing_ts:
@@ -652,6 +968,7 @@ def run_project_audit(
         suspected_signals: list[dict[str, Any]] = []
         category_counts: dict[str, dict[str, Any]] = {}
         degraded_sessions = 0
+        encrypted_only_sessions = 0
         providers_used: set[str] = set()
         flagged_session_cards: list[dict[str, Any]] = []
         clean_sessions_after_latest_issue = 0
@@ -659,9 +976,16 @@ def run_project_audit(
 
         for sess in sess_list:
             providers_used.add(str(sess["provider"]))
-            has_gap = bool(sess.get("visibility_gaps")) or sess.get("integrity") != "COMPLETE"
-            if has_gap:
+            gaps = sess.get("visibility_gaps") or []
+            integrity_ok = sess.get("integrity") == "COMPLETE"
+            non_enc_gaps = [g for g in gaps if g.get("kind") not in ("ENCRYPTED_PAYLOAD", "NATIVE_CHILD_CONFLICT")]
+            # A session with COMPLETE integrity and readable events (>0) is NOT "corrupt/missing" solely
+            # because Codex encrypted internal reasoning/subagent blocks; mark coverage PARTIAL instead of UNKNOWN!
+            is_corrupt_or_unreadable = (not integrity_ok) or bool(non_enc_gaps) or int(sess.get("event_count") or 0) == 0
+            if is_corrupt_or_unreadable:
                 degraded_sessions += 1
+            elif gaps:
+                encrypted_only_sessions += 1
 
             eff_sigs = _apply_confirmations_to_signals(sess, confirmations, start_dt, end_dt)
             active_sigs = [s for s in eff_sigs if not s.get("dismissed_false_positive")]
@@ -691,7 +1015,7 @@ def run_project_audit(
                 c_entry["signal_count"] += 1
                 c_entry["distinct_root_sessions"].add(sess["logical_root_session_key"])
 
-            if active_sigs or has_gap:
+            if active_sigs or is_corrupt_or_unreadable or gaps:
                 flagged_session_cards.append({
                     "provider": sess["provider"],
                     "logical_root_session_key": sess["logical_root_session_key"],
@@ -701,9 +1025,9 @@ def run_project_audit(
                     "event_ts_max": sess["event_ts_max"],
                     "confirmed_count": len(s_conf),
                     "suspected_count": len(s_susp),
-                    "visibility_gap_count": len(sess.get("visibility_gaps") or []),
+                    "visibility_gap_count": len(gaps),
                     "signals": active_sigs[:8],
-                    "visibility_gaps": sess.get("visibility_gaps") or [],
+                    "visibility_gaps": gaps,
                 })
 
         # Check if a later clean session ran after the latest issue (distinguishes historical vs unresolved!)
@@ -715,13 +1039,19 @@ def run_project_audit(
                 if isinstance(ts_max, str) and ts_max > latest_issue_ts and not active_sigs and sess.get("integrity") == "COMPLETE":
                     clean_sessions_after_latest_issue += 1
 
-        # Evidence Coverage Dimension (R07)
+        # Evidence Coverage Dimension (R07) — only degrade for global truncation or THIS project's own provider skips!
         complete_sessions = len(sess_list) - degraded_sessions
+        own_provider_skipped = any(
+            int(coverage.get(p, {}).get("skipped_over_budget") or 0) > 0
+            or int(coverage.get(p, {}).get("parse_failed") or 0) > 0
+            for p in providers_used
+        )
+        proj_truncated = bool(scan_meta.get("global_truncated")) or own_provider_skipped
         if total_proj_sessions == 0 or len(sess_list) == 0:
             evidence_coverage = "NONE" if total_proj_sessions == 0 else "INSUFFICIENT"
         else:
             usable_ratio = complete_sessions / total_proj_sessions
-            if usable_ratio >= 0.8 and miss_ts_cnt == 0 and not scan_meta["truncated"]:
+            if usable_ratio >= 0.8 and miss_ts_cnt == 0 and encrypted_only_sessions == 0 and not proj_truncated:
                 evidence_coverage = "SUFFICIENT"
             elif complete_sessions > 0 or len(sess_list) > 0:
                 evidence_coverage = "PARTIAL" if usable_ratio >= 0.3 else "INSUFFICIENT"
