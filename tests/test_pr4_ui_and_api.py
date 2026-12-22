@@ -930,8 +930,10 @@ class Pr4UiAndApiTests(unittest.TestCase):
             page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
             page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-            # 1) Honest Empty Onboarding
+            # 1) Default landing on 0. Health Empty State -> switch to 1. Work Honest Empty Onboarding
             page.goto(self.base_url, wait_until="networkidle")
+            page.wait_for_selector("#healthEmptyState")
+            page.click("#navWork")
             page.wait_for_selector("#emptyOnboarding")
             if shot_dir:
                 page.screenshot(path=str(shot_dir / "01_empty_onboarding.png"), full_page=True)

@@ -8,15 +8,19 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">PRC<span> / 4-SURFACE</span></div>
+    <div class="brand">PRC<span> / CONSOLE</span></div>
 
     <div class="run-controls">
       <select id="runSelect" class="run-picker" aria-label="选择已注册运行记录"></select>
       <button type="button" class="btn btn-icon hidden" id="deleteRunBtn" title="从 PRC 移除当前已导入记录（不删除原日志文件）">移除</button>
     </div>
 
-    <nav class="surface-tabs" role="tablist" aria-label="四面主视图切换">
-      <button type="button" class="stab on" data-surface="work" id="navWork" role="tab" aria-selected="true">1. Work</button>
+    <nav class="surface-tabs" role="tablist" aria-label="主视图切换">
+      <button type="button" class="stab on" data-surface="health" id="navHealth" role="tab" aria-selected="true">
+        0. 体检 <span class="badge hidden" id="healthAttentionBadge">0</span>
+      </button>
+      <span class="stab-sep" aria-hidden="true"></span>
+      <button type="button" class="stab" data-surface="work" id="navWork" role="tab" aria-selected="false">1. Work</button>
       <button type="button" class="stab" data-surface="agents" id="navAgents" role="tab" aria-selected="false">2. Agents</button>
       <button type="button" class="stab" data-surface="trace" id="navTrace" role="tab" aria-selected="false">3. Trace</button>
       <button type="button" class="stab" data-surface="evolve" id="navEvolve" role="tab" aria-selected="false">
@@ -52,6 +56,20 @@
   <div id="toastArea" class="toast-banner hidden" role="status" aria-live="polite"></div>
 
   <div id="surfaceRoot"></div>
+
+  <!-- Phase 3 Project Evidence Slide-Over Drawer -->
+  <div id="healthDrawerBackdrop" class="backdrop hidden"></div>
+  <aside id="healthDrawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="healthDrawerTitle" aria-hidden="true">
+    <div class="drawer-head">
+      <div class="drawer-head-info">
+        <div id="healthDrawerSub" class="drawer-label"></div>
+        <h2 id="healthDrawerTitle" class="drawer-title">项目执行证据</h2>
+      </div>
+      <button type="button" class="btn" id="closeHealthDrawerBtn" aria-label="关闭项目证据抽屉">关闭 ✕</button>
+    </div>
+    <div class="drawer-body" id="healthDrawerBody"></div>
+    <div class="drawer-foot" id="healthDrawerFoot"></div>
+  </aside>
 
   <!-- Format C Slide-Over Evolve Drawer -->
   <div id="evolveDrawerBackdrop" class="backdrop hidden"></div>

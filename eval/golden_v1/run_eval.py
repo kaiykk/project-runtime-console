@@ -135,6 +135,9 @@ STRICT_NEW_FILES = [
     "apps/console/weekly_audit.py",
     "tests/test_d2_phase1_foundation.py",
     "tests/test_d2_phase2_audit_engine.py",
+    # Direction 2 Phase 3: 0. Health Surface Visual Contract & Playwright 5-State E2E
+    "docs/D2_P3_HEALTH_UI_CONTRACT.md",
+    "tests/test_d2_phase3_health_ui.py",
 ]
 
 MODIFIED_LEGACY_FILES = [

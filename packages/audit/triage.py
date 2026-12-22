@@ -17,6 +17,7 @@ Core epistemic guarantees:
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import re
 from datetime import datetime, timedelta, timezone
@@ -101,6 +102,54 @@ def _parse_iso_utc(ts: str | None) -> datetime | None:
 
 def _quote_sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+_XML_WRAPPER_LINE_RE = re.compile(
+    r"^(?:</?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY|SYSTEM_MESSAGE|turn_aborted|environment_context|permissions instructions)[^>]*>|The current local time is:.*|---+)$",
+    re.I,
+)
+_XML_INLINE_TAG_RE = re.compile(
+    r"</?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY)[^>]*>",
+    re.I,
+)
+
+
+def _extract_meaningful_verbatim_quote(
+    txt: str,
+    *,
+    matched_hints: tuple[str, ...] = (),
+    max_len: int = 160,
+) -> str:
+    """Return an exact verbatim substring of `txt` skipping XML wrapper lines like `<USER_REQUEST>`."""
+    substantive_lines: list[str] = []
+    for raw_ln in txt.splitlines():
+        s = raw_ln.strip()
+        if not s or _XML_WRAPPER_LINE_RE.fullmatch(s):
+            continue
+        cleaned = _XML_INLINE_TAG_RE.sub("", s).strip()
+        if not cleaned:
+            continue
+        # Only use `cleaned` if it remains a verbatim substring of `txt`, else keep `s`
+        cand = cleaned if cleaned in txt else s
+        substantive_lines.append(cand)
+
+    if matched_hints:
+        for ln in substantive_lines:
+            low_ln = ln.lower()
+            if any(h in low_ln or h in ln for h in matched_hints):
+                return ln[:max_len]
+    if substantive_lines:
+        return substantive_lines[0][:max_len]
+    return txt.strip().splitlines()[0][:max_len]
+
+
+def _clean_title_preview(txt: str, max_len: int = 96) -> str:
+    """Strip Antigravity/XML wrapper tags and metadata blocks for concise session titles."""
+    body = re.sub(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>", " ", txt, flags=re.I)
+    body = re.sub(r"<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>", " ", body, flags=re.I)
+    body = _XML_INLINE_TAG_RE.sub(" ", body)
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not _XML_WRAPPER_LINE_RE.fullmatch(ln.strip())]
+    return " ".join(" ".join(lines).split())[:max_len]
 
 
 def _import_bundle_in_memory(bundle: DiscoveredBundle) -> dict[str, Any]:
@@ -332,21 +381,24 @@ def _extract_session_analysis(
 
             low = txt.lower()
             matched_hint: str | None = None
+            matched_terms: tuple[str, ...] = ()
             for ckey, _, _, _, hints in _HUMAN_CORRECTION_HINTS:
                 if any(h in low or h in txt for h in hints):
                     matched_hint = ckey
+                    matched_terms = tuple(hints)
                     break
             if matched_hint is None:
                 for ckey, hints in _EXTRA_SUSPECTED_CORRECTION_HINTS:
                     if any(h in low or h in txt for h in hints):
                         matched_hint = ckey
+                        matched_terms = tuple(hints)
                         break
             if matched_hint is None:
                 continue
 
             line = get_event_line(ev)
             ev_id = str(ev.get("event_id") or "")
-            q = txt.strip().splitlines()[0][:140]
+            q = _extract_meaningful_verbatim_quote(txt, matched_hints=matched_terms, max_len=160)
             if not line or not resolve_verbatim_anchor(events, line=line, field="text", quote=q)["valid"]:
                 continue
             dedup = (ev_id, matched_hint)
@@ -436,8 +488,9 @@ def _extract_session_analysis(
             if str(ident.get("agent_id") or "root") == "root" and prov.get("is_machine_relay") is not True:
                 t = (ev.get("payload") or {}).get("text")
                 if isinstance(t, str) and t.strip():
-                    first_user_preview = " ".join(t.strip().split())[:96]
-                    break
+                    first_user_preview = _clean_title_preview(t, max_len=96)
+                    if first_user_preview:
+                        break
 
     return {
         "schema_version": AUDIT_SCHEMA_VERSION,
@@ -491,6 +544,10 @@ def _apply_confirmations_to_signals(
         if ets is not None and not (window_start <= ets < window_end):
             continue
         item = dict(sig)
+        orig_cat = str(item.get("original_category") or item.get("category") or "")
+        orig_tier = str(item.get("original_tier") or item.get("tier") or "")
+        item["original_category"] = orig_cat
+        item["original_tier"] = orig_tier
         ck = (
             bsha,
             str(item.get("event_id") or ""),
@@ -501,18 +558,172 @@ def _apply_confirmations_to_signals(
         if conf is not None:
             v = conf.get("verdict")
             item["user_confirmation"] = v
-            if v == "CONFIRMED_HUMAN_CORRECTION" and item["category"] == "SUSPECTED_HUMAN_CORRECTION":
+            if v == "CONFIRMED_HUMAN_CORRECTION" and orig_cat == "SUSPECTED_HUMAN_CORRECTION":
                 item["category"] = "VERIFIED_HUMAN_CORRECTION"
                 item["category_label_zh"] = _CATEGORY_LABELS_ZH["VERIFIED_HUMAN_CORRECTION"]
                 item["tier"] = "CONFIRMED_SIGNAL"
                 item["needs_human_confirmation"] = False
+                item["dismissed_false_positive"] = False
+                item["marked_resolved"] = False
             elif v == "NORMAL_EXPLORATION_FALSE_POSITIVE":
+                item["category"] = orig_cat
+                item["category_label_zh"] = _CATEGORY_LABELS_ZH.get(orig_cat, orig_cat)
+                item["tier"] = orig_tier
                 item["dismissed_false_positive"] = True
                 item["needs_human_confirmation"] = False
+                item["marked_resolved"] = False
             elif v == "RESOLVED_LATER":
+                item["category"] = orig_cat
+                item["category_label_zh"] = _CATEGORY_LABELS_ZH.get(orig_cat, orig_cat)
+                item["tier"] = orig_tier
+                item["dismissed_false_positive"] = False
                 item["marked_resolved"] = True
         out.append(item)
     return out
+
+
+def reapply_confirmations_to_snapshot(
+    snapshot: dict[str, Any],
+    confirmations: dict[tuple[str, str, str, str], dict[str, Any]],
+) -> dict[str, Any]:
+    """Re-apply latest two-tier confirmations onto an existing saved snapshot without rescanning disks."""
+    updated = copy.deepcopy(snapshot)
+
+    def _refresh_card(card: dict[str, Any]) -> dict[str, Any]:
+        confirmed_count = 0
+        suspected_count = 0
+        cat_counts: dict[str, dict[str, Any]] = {}
+        new_flagged: list[dict[str, Any]] = []
+
+        for fs in card.get("flagged_sessions") or []:
+            if not isinstance(fs, dict):
+                continue
+            bsha = str(fs.get("bundle_sha256") or "")
+            lkey = str(fs.get("logical_root_session_key") or "")
+            s_conf = 0
+            s_susp = 0
+            new_sigs: list[dict[str, Any]] = []
+            for raw_sig in fs.get("signals") or []:
+                if not isinstance(raw_sig, dict):
+                    continue
+                item = dict(raw_sig)
+                orig_cat = str(item.get("original_category") or item.get("category") or "")
+                orig_tier = str(item.get("original_tier") or item.get("tier") or "")
+                if orig_cat == "VERIFIED_HUMAN_CORRECTION" and "original_category" not in raw_sig:
+                    orig_cat = "SUSPECTED_HUMAN_CORRECTION"
+                    orig_tier = "SUSPECTED_SIGNAL"
+                item["original_category"] = orig_cat
+                item["original_tier"] = orig_tier
+                ck = (
+                    bsha,
+                    str(item.get("event_id") or ""),
+                    str(item.get("field") or ""),
+                    str(item.get("quote_sha256") or ""),
+                )
+                conf = confirmations.get(ck) if all(ck) else None
+                if conf is not None:
+                    v = conf.get("verdict")
+                    item["user_confirmation"] = v
+                    if v == "CONFIRMED_HUMAN_CORRECTION" and orig_cat == "SUSPECTED_HUMAN_CORRECTION":
+                        item["category"] = "VERIFIED_HUMAN_CORRECTION"
+                        item["category_label_zh"] = _CATEGORY_LABELS_ZH["VERIFIED_HUMAN_CORRECTION"]
+                        item["tier"] = "CONFIRMED_SIGNAL"
+                        item["needs_human_confirmation"] = False
+                        item["dismissed_false_positive"] = False
+                        item["marked_resolved"] = False
+                    elif v == "NORMAL_EXPLORATION_FALSE_POSITIVE":
+                        item["category"] = orig_cat
+                        item["category_label_zh"] = _CATEGORY_LABELS_ZH.get(orig_cat, orig_cat)
+                        item["tier"] = orig_tier
+                        item["dismissed_false_positive"] = True
+                        item["needs_human_confirmation"] = False
+                        item["marked_resolved"] = False
+                    elif v == "RESOLVED_LATER":
+                        item["category"] = orig_cat
+                        item["category_label_zh"] = _CATEGORY_LABELS_ZH.get(orig_cat, orig_cat)
+                        item["tier"] = orig_tier
+                        item["dismissed_false_positive"] = False
+                        item["marked_resolved"] = True
+                new_sigs.append(item)
+                if item.get("dismissed_false_positive"):
+                    continue
+                if item.get("tier") == "CONFIRMED_SIGNAL":
+                    s_conf += 1
+                    confirmed_count += 1
+                elif item.get("tier") == "SUSPECTED_SIGNAL":
+                    s_susp += 1
+                    suspected_count += 1
+                cat = str(item.get("category") or "")
+                ce = cat_counts.setdefault(cat, {
+                    "category": cat,
+                    "label_zh": item.get("category_label_zh", cat),
+                    "tier": item.get("tier"),
+                    "signal_count": 0,
+                    "distinct_root_sessions": set(),
+                })
+                ce["signal_count"] += 1
+                ce["distinct_root_sessions"].add(lkey)
+            fs_copy = dict(fs)
+            fs_copy["signals"] = new_sigs
+            fs_copy["confirmed_count"] = s_conf
+            fs_copy["suspected_count"] = s_susp
+            new_flagged.append(fs_copy)
+
+        analyzed = int(card.get("root_sessions_analyzed") or 0)
+        complete = int(card.get("root_sessions_complete") or 0)
+        if analyzed == 0:
+            issue_status = "UNKNOWN"
+        elif confirmed_count >= 1:
+            issue_status = "NEED_ATTENTION"
+        elif suspected_count >= 1:
+            issue_status = "WATCH"
+        elif complete == 0:
+            issue_status = "UNKNOWN"
+        else:
+            issue_status = "NO_ISSUE_OBSERVED"
+
+        card["issue_status"] = issue_status
+        card["confirmed_signal_count"] = confirmed_count
+        card["suspected_signal_count"] = suspected_count
+        card["flagged_sessions"] = new_flagged
+        card["categories"] = sorted(
+            (
+                {
+                    "category": v["category"],
+                    "label_zh": v["label_zh"],
+                    "tier": v["tier"],
+                    "signal_count": v["signal_count"],
+                    "distinct_root_sessions": len(v["distinct_root_sessions"]),
+                }
+                for v in cat_counts.values()
+            ),
+            key=lambda x: (0 if x["tier"] == "CONFIRMED_SIGNAL" else 1, -x["distinct_root_sessions"], -x["signal_count"]),
+        )
+        return card
+
+    projs = [_refresh_card(c) for c in (updated.get("projects") or []) if isinstance(c, dict)]
+    projs.sort(
+        key=lambda c: (
+            _ISSUE_STATUS_RANK.get(c["issue_status"], 9),
+            -c["confirmed_signal_count"],
+            -c["suspected_signal_count"],
+            -c["root_sessions_analyzed"],
+            c["project_label"],
+        )
+    )
+    updated["projects"] = projs
+    if isinstance(updated.get("unscoped"), dict):
+        updated["unscoped"] = _refresh_card(updated["unscoped"])
+    if isinstance(updated.get("summary"), dict):
+        updated["summary"]["need_attention_count"] = sum(1 for c in projs if c["issue_status"] == "NEED_ATTENTION")
+        updated["summary"]["watch_count"] = sum(1 for c in projs if c["issue_status"] == "WATCH")
+        updated["summary"]["no_issue_observed_count"] = sum(1 for c in projs if c["issue_status"] == "NO_ISSUE_OBSERVED")
+        updated["summary"]["unknown_count"] = sum(1 for c in projs if c["issue_status"] == "UNKNOWN")
+
+    leaks = _find_privacy_leaks(updated)
+    if leaks:
+        raise AssertionError(f"AUDIT_SNAPSHOT_PRIVACY_LEAK:{leaks[:3]}")
+    return updated
 
 
 def run_project_audit(
