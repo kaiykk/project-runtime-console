@@ -1902,7 +1902,8 @@ class PrcV1Api:
         if st_d != 200:
             return st_d, dream_body
         dream_body["imported_confirmed_sessions"] = imported_count
-        dream_body["resolved_project_key"] = resolved_pk
+        if not dream_body.get("resolved_project_key"):
+            dream_body["resolved_project_key"] = resolved_pk
         return 200, dream_body
 
     def _handle_dream(self, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
@@ -1968,16 +1969,33 @@ class PrcV1Api:
             except Exception:
                 return _public_error(500, "dreaming_failed", "Offline Dreaming cycle failed.")
 
+            view_pk = req_pk
+            emitted_pks = {
+                str(p.get("project_key") or "").strip()
+                for p in (res.get("proposals") or [])
+                if isinstance(p, dict) and str(p.get("project_key") or "").strip() and str(p.get("project_key") or "").strip() != "UNSCOPED"
+            }
+            scoped_pks = {
+                str(r.get("project_key") or "").strip()
+                for r in scoped_runs
+                if isinstance(r, dict) and str(r.get("project_key") or "").strip() and str(r.get("project_key") or "").strip() != "UNSCOPED"
+            }
+            if req_pk and len(emitted_pks) == 1 and req_pk not in emitted_pks:
+                view_pk = next(iter(emitted_pks))
+            elif req_pk and not emitted_pks and len(scoped_pks) == 1 and req_pk not in scoped_pks:
+                view_pk = next(iter(scoped_pks))
+
             evolve_state: dict[str, Any] | None = None
             refresh_error: str | None = None
             try:
-                evolve_state = self._public_evolve_state(project_key=req_pk)
+                evolve_state = self._public_evolve_state(project_key=view_pk)
             except Exception:
                 refresh_error = "evolve_state_refresh_failed"
 
             return 200, {
                 "ok": True,
                 "committed": True,
+                "resolved_project_key": view_pk,
                 "cycle": {
                     "cycle_status": res.get("cycle_status"),
                     "processed_sources": res.get("processed_sources", 0),
