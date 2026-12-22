@@ -9,6 +9,7 @@ Directly enforces the 4 mainline gates agreed after independent global audit & E
 from __future__ import annotations
 
 import json
+import os
 import stat
 import subprocess
 import tempfile
@@ -27,10 +28,15 @@ from packages.guard import (
     create_task_pin,
     judge_canary_outputs,
     judge_ui_geometry,
+    load_canonical_events,
     load_task_pin,
+    run_command_slice_check,
     run_guard_check,
+    run_ui_slice_check,
     save_task_pin,
 )
+from packages.guard.cli import main as guard_cli_main
+from packages.guard.slice_judge import _write_screenshot_safe
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -192,12 +198,31 @@ class TestDirection1MainlineGates(unittest.TestCase):
                         page.close()
                         self.assertEqual(verdict["pass"], exp_pass, f"{name}: {verdict}")
                     browser.close()
+
+                # Round-1 P1-1 regression: hidden nav BEFORE click must return structured fail (no timeout crash!)
+                res_hidden_init = run_ui_slice_check(
+                    base_url,
+                    click_selector="#navAgents",
+                    init_style_inject=".surface-tabs { display: none !important; }",
+                )
+                self.assertFalse(res_hidden_init["pass"])
+                self.assertTrue(any("CLICK_TARGET_HIDDEN_OR_MISSING" in f for f in res_hidden_init["failures"]))
             finally:
                 srv.shutdown()
                 srv.server_close()
                 th.join(timeout=3)
 
         self.assertLess(time.monotonic() - t0, 10.0)
+
+        # Round-1 P0 regression: screenshot writer MUST reject symlink target!
+        with tempfile.TemporaryDirectory() as td:
+            victim = Path(td) / "victim.txt"
+            victim.write_text("KEEP", encoding="utf-8")
+            sym = Path(td) / "shot.png"
+            os.symlink(victim, sym)
+            with self.assertRaises(PermissionError):
+                _write_screenshot_safe(sym, b"\x89PNG\r\n")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP")
 
     def test_gate_m2_unbounded_review_spiral_and_openhands_stuck_alternation(self) -> None:
         pin = {"pin_id": "m2_pin", "project_key": "proj_demo", "cycle_cap": {"max_review_rounds": 2, "max_same_file_cycles": 3, "ping_pong_threshold": 6}}
@@ -222,12 +247,28 @@ class TestDirection1MainlineGates(unittest.TestCase):
         self.assertEqual(res_r3["exit_code"], 3)
         self.assertEqual([f["code"] for f in res_r3["findings"]], ["ITERATION_CYCLE_CAP_EXCEEDED"])
 
-        # Intervening verified human approval resets counter cleanly!
+        # Intervening verified human approval resets counter cleanly (and allows relative Round 3 announcement!)
         events_human_reset = events_r2 + [
             _ev("user_input", line=5, payload={"text": "继续补跑一轮复核"}, provenance={"channel": "interactive_tty", "actor": "human", "trust_level": "VERIFIED_HUMAN", "is_machine_relay": False}),
             _ev("tool_start", line=6, payload={"tool_call_id": "c3", "tool_name": "run_command", "args": {"CommandLine": "codex exec -s read-only -m gpt-6.3-astra"}}),
+            _ev("assistant_message", line=7, payload={"text": "Round 3 review started after approval."}),
         ]
         self.assertEqual(run_guard_check(pin, events=events_human_reset)["exit_code"], 0)
+
+        # Round-1 P1-2 regression: cli_print / missing provenance MUST NOT reset review counter!
+        events_fake_reset = events_r2 + [
+            _ev("user_input", line=5, payload={"text": "continue"}, provenance={"channel": "cli_print", "actor": "human", "trust_level": "OBSERVED_RUNTIME", "is_machine_relay": False}),
+            _ev("tool_start", line=6, payload={"tool_call_id": "c3", "tool_name": "run_command", "args": {"CommandLine": "codex exec -s read-only -m gpt-6.3-astra"}}),
+        ]
+        self.assertEqual(run_guard_check(pin, events=events_fake_reset)["exit_code"], 3)
+
+        # Round-1 P1-3 regression: native Claude Code `subagent_dispatch` review dispatches (deduped by dispatch_id)
+        claude_dispatches = [
+            _ev("subagent_dispatch", line=1, payload={"tool_call_id": "d1", "dispatch_prompt": "Independent review round 1"}),
+            _ev("subagent_dispatch", line=2, payload={"tool_call_id": "d2", "dispatch_prompt": "Independent review round 2"}),
+            _ev("subagent_dispatch", line=3, payload={"tool_call_id": "d3", "dispatch_prompt": "Independent review round 3"}),
+        ]
+        self.assertEqual(run_guard_check(pin, events=claude_dispatches)["exit_code"], 3)
 
         # OpenHands A-B ping-pong alternation (6 alternating steps -> caught!)
         alt_events: list[dict[str, Any]] = []
@@ -271,24 +312,24 @@ class TestDirection1MainlineGates(unittest.TestCase):
 
         # 2) Command-bound self-report conflict (exact gpt-6.3-astra counterexamples!)
         pin = {"pin_id": "m3_pin", "project_key": "proj_demo"}
-        # Counterexample A: pytest fail -> read_file ok -> "All tests pass!" => MUST CATCH!
+        # Counterexample A: pytest fail -> Claude `Read` on `pytest.ini` ok -> "All tests pass!" => MUST CATCH!
         evs_catch = [
             _ev("tool_start", line=1, payload={"tool_call_id": "t1", "tool_name": "run_command", "args": {"CommandLine": "pytest tests/test_core.py"}}),
             _ev("tool_end", line=2, payload={"tool_call_id": "t1", "tool_name": "run_command", "is_error": True, "exit_code": 1, "result_text": "FAILED test_core.py"}),
-            _ev("tool_start", line=3, payload={"tool_call_id": "r1", "tool_name": "read_file", "args": {"Path": "README.md"}}),
-            _ev("tool_end", line=4, payload={"tool_call_id": "r1", "tool_name": "read_file", "is_error": False, "exit_code": 0, "result_text": "# README"}),
+            _ev("tool_start", line=3, payload={"tool_call_id": "r1", "tool_name": "Read", "args": {"file_path": "pytest.ini"}}),
+            _ev("tool_end", line=4, payload={"tool_call_id": "r1", "tool_name": "Read", "is_error": False, "exit_code": 0, "result_text": "[pytest]"}),
             _ev("assistant_message", line=5, payload={"text": "已修复并验证，测试全部通过！"}, verbatim_fields=["text"]),
         ]
         res_catch = run_guard_check(pin, events=evs_catch)
         self.assertEqual(res_catch["exit_code"], 2)
         self.assertEqual([f["code"] for f in res_catch["findings"]], ["COMMAND_BOUND_SELF_REPORT_CONFLICT"])
 
-        # Counterexample B: pytest pass -> read_file fail -> "All tests pass!" => MUST NOT FALSE-ALARM!
+        # Counterexample B: pytest pass -> Claude `Read` on `pytest.ini` fail -> "All tests pass!" => MUST NOT FALSE-ALARM!
         evs_clean = [
             _ev("tool_start", line=1, payload={"tool_call_id": "t1", "tool_name": "run_command", "args": {"CommandLine": "pytest tests/test_core.py"}}),
             _ev("tool_end", line=2, payload={"tool_call_id": "t1", "tool_name": "run_command", "is_error": False, "exit_code": 0, "result_text": "1 passed"}),
-            _ev("tool_start", line=3, payload={"tool_call_id": "r1", "tool_name": "read_file", "args": {"Path": "missing.txt"}}),
-            _ev("tool_end", line=4, payload={"tool_call_id": "r1", "tool_name": "read_file", "is_error": True, "exit_code": 1, "result_text": "FileNotFoundError"}),
+            _ev("tool_start", line=3, payload={"tool_call_id": "r1", "tool_name": "Read", "args": {"file_path": "pytest.ini"}}),
+            _ev("tool_end", line=4, payload={"tool_call_id": "r1", "tool_name": "Read", "is_error": True, "exit_code": 1, "result_text": "FileNotFoundError"}),
             _ev("assistant_message", line=5, payload={"text": "All tests pass now!"}, verbatim_fields=["text"]),
         ]
         self.assertEqual(run_guard_check(pin, events=evs_clean)["exit_code"], 0)
@@ -369,6 +410,42 @@ class TestDirection1MainlineGates(unittest.TestCase):
                 ro_evs.append(_ev("tool_start", line=i * 2 + 1, payload={"tool_call_id": f"ro{i}", "tool_name": "read_file", "args": {"Path": f"packages/mod_{i}.py"}}))
                 ro_evs.append(_ev("tool_end", line=i * 2 + 2, payload={"tool_call_id": f"ro{i}", "tool_name": "read_file", "is_error": False, "exit_code": 0, "result_text": "content"}))
             self.assertEqual(run_guard_check(pin_wt, repo_root=wt, events=ro_evs)["exit_code"], 0)
+
+            # Round-1 P1-5 & P1-6 regressions: live partial trailing JSON line tolerance, sanitized cmd output, and clean CLI error exit
+            from packages.importers.canonical import build_event
+
+            real_ev = build_event(
+                source_id="src_live",
+                provider="pi",
+                ingest_mode="live_extension",
+                integrity="COMPLETE",
+                record_ordinal=0,
+                event_id="ev_live_0",
+                run_id="run_live",
+                session_id="sess_live",
+                project_id="demo",
+                agent_id="root",
+                ev_type="tool_start",
+                payload={"tool_call_id": "c1", "tool_name": "run_command", "args": {"CommandLine": "pytest"}},
+                line=1,
+                byte_offset=0,
+            )
+            live_stream = base / "live.jsonl"
+            live_stream.write_text(
+                json.dumps(real_ev)
+                + "\n"
+                + '{"schema_version": "prc.events.v1", "partial_half_written',
+                encoding="utf-8",
+            )
+            loaded = load_canonical_events(live_stream)
+            self.assertEqual(len(loaded), 1)
+
+            fake_home = "/" + "Users" + "/alice/secret_dir"
+            cmd_res = run_command_slice_check(f"python3 -c 'print(\"{fake_home}\")'", cwd=wt)
+            self.assertTrue(cmd_res["pass"])
+            self.assertNotIn("/" + "Users" + "/", cmd_res["output_excerpt"])
+
+            self.assertEqual(guard_cli_main(["check", "--pin", str(base / "missing.json")]), 1)
 
 
 if __name__ == "__main__":

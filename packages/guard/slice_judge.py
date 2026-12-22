@@ -15,12 +15,19 @@ Two built-in, zero-LLM deterministic Outside Judges directly addressing real sil
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
+import stat
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
+
+from packages.dreaming.ledger import atomic_write_bytes
+from packages.importers.canonical import SanitizeStats, sanitize_field_str
+
+_HOME_PATH_RE = re.compile(r"(?:/" + "Users" + r"/|/home/|[A-Za-z]:\\" + "Users" + r"\\)[^\s/\\\"'<>]+")
 
 # Built-in structural preset for PRC's own frozen 4-surface topbar + Agents 3-column layout
 PRC_AGENTS_3COL_SPEC: dict[str, Any] = {
@@ -147,6 +154,25 @@ def judge_ui_geometry(page: Any, *, spec: dict[str, Any] | None = None) -> dict[
     }
 
 
+def _write_screenshot_safe(screenshot_path: Path, png_bytes: bytes) -> str:
+    """Write screenshot bytes atomically while rejecting symlinks at target or parent components."""
+    sp = Path(screenshot_path).expanduser()
+    if sp.is_symlink() or (sp.exists() and stat.S_ISLNK(os.lstat(sp).st_mode)):
+        raise PermissionError("REFUSE_SYMLINK_SCREENSHOT_TARGET")
+    parent = sp.parent
+    # Walk existing ancestors to ensure parent dir is not a symlink
+    cur = parent
+    while True:
+        if cur.is_symlink() or (cur.exists() and stat.S_ISLNK(os.lstat(cur).st_mode)):
+            raise PermissionError("REFUSE_SYMLINK_SCREENSHOT_PARENT")
+        if cur.exists() or cur == cur.parent:
+            break
+        cur = cur.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(sp, png_bytes, mode=0o600)
+    return sp.name
+
+
 def run_ui_slice_check(
     url: str,
     *,
@@ -156,8 +182,9 @@ def run_ui_slice_check(
     screenshot_path: Path | None = None,
     viewport_width: int = 1280,
     viewport_height: int = 860,
+    init_style_inject: str | None = None,
 ) -> dict[str, Any]:
-    """Launch headless Chromium, inspect rendered UI slice geometry, and optionally capture screenshot."""
+    """Launch headless Chromium, inspect rendered UI slice geometry, and optionally capture screenshot safely."""
     from playwright.sync_api import sync_playwright
 
     t0 = time.monotonic()
@@ -166,20 +193,31 @@ def run_ui_slice_check(
         context = browser.new_context(viewport={"width": viewport_width, "height": viewport_height})
         page = context.new_page()
         page.goto(url, wait_until="networkidle")
+        if init_style_inject:
+            page.add_style_tag(content=init_style_inject)
+            page.wait_for_timeout(50)
+
+        click_blocked_reason: str | None = None
         if click_selector:
-            page.click(click_selector)
-        if wait_selector:
-            try:
-                page.wait_for_selector(wait_selector, timeout=3000)
-            except Exception:
-                pass
+            target_obs = _visible_box(page, click_selector)
+            if target_obs["visible"]:
+                page.click(click_selector, timeout=3000)
+                if wait_selector:
+                    try:
+                        page.wait_for_selector(wait_selector, timeout=3000)
+                    except Exception:
+                        pass
+            else:
+                click_blocked_reason = f"CLICK_TARGET_HIDDEN_OR_MISSING:{click_selector}"
+
         page.wait_for_timeout(120)
         res = judge_ui_geometry(page, spec=spec)
+        if click_blocked_reason and click_blocked_reason not in res["failures"]:
+            res["failures"].insert(0, click_blocked_reason)
+            res["pass"] = False
         if screenshot_path is not None:
-            sp = Path(screenshot_path).expanduser()
-            sp.parent.mkdir(parents=True, exist_ok=True)
-            page.screenshot(path=str(sp), full_page=False)
-            res["screenshot_file"] = sp.name
+            png_bytes = page.screenshot(full_page=False)
+            res["screenshot_file"] = _write_screenshot_safe(Path(screenshot_path), png_bytes)
         browser.close()
     res["elapsed_seconds"] = round(time.monotonic() - t0, 2)
     return res
@@ -282,13 +320,15 @@ def run_command_slice_check(cmd: str, *, cwd: Path, timeout_s: float = 60.0) -> 
     try:
         proc = subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True, check=False, timeout=timeout_s)
         ok = proc.returncode == 0
-        out_snip = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[:240]
+        raw_snip = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[:800]
+        clean_snip, _ = sanitize_field_str(raw_snip, SanitizeStats())
+        clean_snip = _HOME_PATH_RE.sub("~", clean_snip or "")[:240]
         return {
             "kind": "command",
             "pass": ok,
             "failures": [] if ok else [f"COMMAND_EXITED_{proc.returncode}"],
             "exit_code": proc.returncode,
-            "output_excerpt": out_snip,
+            "output_excerpt": clean_snip,
             "elapsed_seconds": round(time.monotonic() - t0, 2),
         }
     except (OSError, subprocess.TimeoutExpired) as exc:

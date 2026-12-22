@@ -168,7 +168,17 @@ def main(argv: list[str] | None = None) -> int:
     p_chk.set_defaults(func=_cmd_check)
 
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        print(
+            json.dumps(
+                {"status": "ERROR", "exit_code": 1, "error_type": type(exc).__name__, "message": str(exc)[:240]},
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 1
 
 
 if __name__ == "__main__":

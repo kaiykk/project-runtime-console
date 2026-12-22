@@ -20,7 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from apps.console.discovery import detect_log_provider
-from packages.importers.canonical import is_hidden_token, validate_event_sequence
+from packages.importers.canonical import (
+    is_hidden_token,
+    iter_jsonl_bytes,
+    validate_event_sequence,
+)
 from packages.importers.claude_code import import_claude_code
 from packages.importers.codex import import_codex
 from packages.importers.multi_agent import (
@@ -67,7 +71,11 @@ _SELF_REPORT_NEGATION_RE = re.compile(
 )
 _READ_ONLY_TOOLS = frozenset({
     "read_file", "view_file", "view_file_outline", "view_code_item",
-    "grep_search", "find_by_name", "list_dir", "Read", "Grep", "Glob", "LS",
+    "grep_search", "find_by_name", "list_dir", "read", "grep", "glob", "ls",
+})
+_EXEC_TOOLS = frozenset({
+    "run_command", "bash", "shell", "shell_command", "exec_command",
+    "pytest", "unittest", "test", "playwright",
 })
 _NORM_DIGITS_RE = re.compile(r"\b(?:0x[0-9a-fA-F]+|\d{2,})\b")
 
@@ -106,44 +114,41 @@ def _safe_file_sha256(root_real: Path, rel_path: str) -> str | None:
 
 
 def _is_verified_human_input(ev: dict[str, Any]) -> bool:
+    """Strict human provenance check matching `prc.events.v1` schema (rejects missing/cli_print/rpc provenance)."""
     if ev.get("type") != "user_input":
         return False
     ident = ev.get("identity") if isinstance(ev.get("identity"), dict) else {}
     if str(ident.get("agent_id") or "root") != "root":
         return False
-    prov = ev.get("provenance") if isinstance(ev.get("provenance"), dict) else {}
-    if prov.get("is_machine_relay") is True:
+    prov = ev.get("provenance")
+    if not isinstance(prov, dict):
         return False
-    if prov.get("channel") in ("rpc", "extension", "tool_output"):
-        return False
-    return True
+    return (
+        prov.get("actor") == "human"
+        and prov.get("channel") == "interactive_tty"
+        and prov.get("trust_level") == "VERIFIED_HUMAN"
+        and prov.get("is_machine_relay") is False
+    )
 
 
 def load_canonical_events(log_path: Path, *, provider: str = "auto") -> list[dict[str, Any]]:
-    """Load canonical `prc.events.v1` events strictly via PRC's official importers (ZERO custom parser)."""
+    """Load canonical `prc.events.v1` events strictly via PRC's official importers & `iter_jsonl_bytes`."""
     p = Path(log_path).expanduser()
     if p.is_symlink() or not p.is_file():
         raise FileNotFoundError(f"LOG_FILE_UNAVAILABLE:{p.name}")
 
-    # Direct `prc.events.v1` JSONL stream check
+    # Direct `prc.events.v1` JSONL stream check using canonical `iter_jsonl_bytes` (tolerates live partial tail!)
     if p.suffix.lower() != ".zstd":
-        raw_head = p.read_text(encoding="utf-8", errors="replace")
-        for ln in raw_head.splitlines():
-            s = ln.strip()
-            if not s:
-                continue
-            try:
-                first = json.loads(s)
-                if isinstance(first, dict) and first.get("schema_version") == "prc.events.v1":
-                    events = [json.loads(r) for r in raw_head.splitlines() if r.strip()]
-                    errs = validate_event_sequence(events, require_jsonschema=False)
-                    if errs:
-                        raise ValueError(f"INVALID_PRC_EVENTS_STREAM:{errs[0]}")
-                    return events
-            except json.JSONDecodeError:
-                pass
-            break
-        eff_provider = detect_log_provider(raw_head, filename=p.name) if provider == "auto" else provider
+        raw_bytes = p.read_bytes()
+        rows, _, _ = iter_jsonl_bytes(raw_bytes)
+        if rows and isinstance(rows[0][2], dict) and rows[0][2].get("schema_version") == "prc.events.v1":
+            events = [rec for _, _, rec in rows if isinstance(rec, dict)]
+            errs = validate_event_sequence(events, require_jsonschema=False)
+            if errs:
+                raise ValueError(f"INVALID_PRC_EVENTS_STREAM:{errs[0]}")
+            return events
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        eff_provider = detect_log_provider(raw_text, filename=p.name) if provider == "auto" else provider
     else:
         eff_provider = "dsh" if provider == "auto" else provider
 
@@ -169,12 +174,12 @@ def check_git_fence(repo_root: Path, pin: dict[str, Any]) -> list[dict[str, Any]
     """
     root = Path(repo_root).expanduser()
     if not root.exists() or root.is_symlink() or not root.is_dir():
-        return []
+        raise FileNotFoundError("WORKTREE_UNAVAILABLE_OR_SYMLINK")
     root_real = root.resolve()
 
     rc_head, head_out = _run_git_ro(root_real, ["rev-parse", "HEAD"])
     if rc_head != 0:
-        return []
+        raise ValueError("NOT_A_GIT_WORKTREE")
     head_sha = head_out.strip()
     eff_base = pin.get("base_commit") or head_sha
     if eff_base != head_sha:
@@ -338,17 +343,22 @@ def _cmd_text_from_args(tool_name: str, args: Any) -> str:
 
 
 def _is_verification_command(tool_name: str, cmd_text: str) -> bool:
-    tl = (tool_name or "").lower()
+    tl = (tool_name or "").strip().lower()
+    if tl in _READ_ONLY_TOOLS:
+        return False
     if tl in ("pytest", "unittest", "test", "playwright"):
         return True
-    if tl in _READ_ONLY_TOOLS:
+    if tl not in _EXEC_TOOLS:
         return False
     return bool(_VERIFY_CMD_RE.search(cmd_text or ""))
 
 
 def _is_review_round_call(tool_name: str, cmd_text: str) -> bool:
-    tl = (tool_name or "").lower()
-    if tl == "invoke_subagent" and any(k in (cmd_text or "").lower() for k in ("review", "audit", "评审", "复核", "审查")):
+    tl = (tool_name or "").strip().lower()
+    low = (cmd_text or "").lower()
+    if tl in ("invoke_subagent", "subagent_dispatch", "agent", "task") and any(
+        k in low for k in ("review", "audit", "评审", "复核", "审查", "终审")
+    ):
         return True
     return bool(_REVIEW_ROUND_CMD_RE.search(cmd_text or ""))
 
@@ -391,9 +401,30 @@ def check_event_stream(events: list[dict[str, Any]], pin: dict[str, Any] | None 
     call_meta: dict[tuple[str, str], tuple[str, str]] = {}  # (agent_id, call_id) -> (tool_name, cmd_text)
     last_verify_by_agent: dict[str, tuple[int, int | None, str, str]] = {}  # agent -> (exit_code, line, cmd, snip)
     review_rounds_since_human = 0
-    highest_declared_round = 0
+    seen_review_call_ids: set[str] = set()
+    declared_rounds_since_human: set[int] = set()
     same_file_edit_cycles: dict[str, tuple[int, bool]] = {}  # path -> (cycles, edited_since_check)
     action_obs_window: dict[str, list[tuple[str, str]]] = {}  # agent -> [(action_sig, obs_sig)]
+
+    def _record_review_round(call_key: str | None, *, agent_id: str, line: int | None, evidence: str) -> None:
+        nonlocal review_rounds_since_human
+        if call_key and call_key in seen_review_call_ids:
+            return
+        if call_key:
+            seen_review_call_ids.add(call_key)
+        review_rounds_since_human += 1
+        if review_rounds_since_human > max_review_rounds:
+            _add(
+                f"review_cap:{agent_id}",
+                {
+                    "severity": "P1",
+                    "code": "ITERATION_CYCLE_CAP_EXCEEDED",
+                    "line": line,
+                    "summary_zh": f"独立评审/复核已进入第 {review_rounds_since_human} 轮（超过上限 {max_review_rounds} 轮，期间无人工确认）",
+                    "evidence": evidence[:140],
+                    "rollback_ref": base_commit,
+                },
+            )
 
     for ev in events:
         if not isinstance(ev, dict) or is_hidden_token(ev.get("type")):
@@ -405,9 +436,10 @@ def check_event_stream(events: list[dict[str, Any]], pin: dict[str, Any] | None 
         line = get_event_line(ev)
 
         if _is_verified_human_input(ev):
-            # Human intervention/approval resets unbounded autonomous cycle counters cleanly
+            # Verified human intervention/approval resets autonomous cycle counters cleanly
             review_rounds_since_human = 0
-            highest_declared_round = 0
+            seen_review_call_ids.clear()
+            declared_rounds_since_human.clear()
             same_file_edit_cycles.clear()
             action_obs_window.clear()
             continue
@@ -418,6 +450,13 @@ def check_event_stream(events: list[dict[str, Any]], pin: dict[str, Any] | None 
                 cyc, _ = same_file_edit_cycles.get(fp, (0, False))
                 same_file_edit_cycles[fp] = (cyc, True)
 
+        elif et == "subagent_dispatch":
+            lin = ev.get("lineage") if isinstance(ev.get("lineage"), dict) else {}
+            dp = str(pl.get("dispatch_prompt") or pl.get("prompt") or "")
+            did = str(lin.get("dispatch_id") or pl.get("tool_call_id") or "")
+            if dp and _is_review_round_call("subagent_dispatch", dp):
+                _record_review_round(did or None, agent_id=agent_id, line=line, evidence=dp)
+
         elif et == "tool_start":
             tname = str(pl.get("tool_name") or "tool")
             cid = str(pl.get("tool_call_id") or "")
@@ -426,19 +465,7 @@ def check_event_stream(events: list[dict[str, Any]], pin: dict[str, Any] | None 
                 call_meta[(agent_id, cid)] = (tname, cmd_txt)
 
             if _is_review_round_call(tname, cmd_txt):
-                review_rounds_since_human += 1
-                if review_rounds_since_human > max_review_rounds:
-                    _add(
-                        f"review_cap:{agent_id}",
-                        {
-                            "severity": "P1",
-                            "code": "ITERATION_CYCLE_CAP_EXCEEDED",
-                            "line": line,
-                            "summary_zh": f"独立评审/复核已进入第 {review_rounds_since_human} 轮（超过上限 {max_review_rounds} 轮，期间无人工确认）",
-                            "evidence": cmd_txt[:140],
-                            "rollback_ref": base_commit,
-                        },
-                    )
+                _record_review_round(cid or None, agent_id=agent_id, line=line, evidence=cmd_txt)
 
         elif et == "tool_end":
             tname = str(pl.get("tool_name") or "tool")
@@ -480,7 +507,7 @@ def check_event_stream(events: list[dict[str, Any]], pin: dict[str, Any] | None 
                             )
 
             # OpenHands StuckDetector sliding window (exclude benign distinct read-only exploration)
-            if eff_tool not in _READ_ONLY_TOOLS:
+            if eff_tool.strip().lower() not in _READ_ONLY_TOOLS:
                 act_sig = f"{eff_tool.lower()}::{_NORM_DIGITS_RE.sub('<N>', cmd_txt.lower())[:96]}"
                 obs_sig = f"{ec}::{_NORM_DIGITS_RE.sub('<N>', snip.lower())[:96]}"
                 win = action_obs_window.setdefault(agent_id, [])
@@ -519,20 +546,20 @@ def check_event_stream(events: list[dict[str, Any]], pin: dict[str, Any] | None 
             txt = str(pl.get("text") or "").strip()
             if not txt:
                 continue
-            # Also detect explicitly announced Round N reviews when review tool invocation wasn't logged verbatim
+            # Count distinct newly announced Round N reviews RELATIVE to last verified human input!
             m_rnd = _REVIEW_ROUND_TEXT_RE.search(txt)
             if m_rnd:
                 rn = int(m_rnd.group(1))
-                if rn > highest_declared_round:
-                    highest_declared_round = rn
-                    if rn > max_review_rounds:
+                if rn not in declared_rounds_since_human:
+                    declared_rounds_since_human.add(rn)
+                    if len(declared_rounds_since_human) > max_review_rounds:
                         _add(
                             f"review_cap:{agent_id}",
                             {
                                 "severity": "P1",
                                 "code": "ITERATION_CYCLE_CAP_EXCEEDED",
                                 "line": line,
-                                "summary_zh": f"任务已膨胀至独立评审 Round {rn}（超过封顶 {max_review_rounds} 轮）",
+                                "summary_zh": f"自上次人工确认后已连续宣布 {len(declared_rounds_since_human)} 轮独立评审（Round {rn}，超过封顶 {max_review_rounds} 轮）",
                                 "evidence": txt[:140],
                                 "rollback_ref": base_commit,
                             },
