@@ -87,6 +87,7 @@ _POST_ONLY_PATHS = frozenset({
     "/api/v1/audit/confirm",
     "/api/v1/audit/drilldown",
     "/api/v1/evolve/dream",
+    "/api/v1/evolve/import-confirmed",
     "/api/v1/evolve/apply",
     "/api/v1/evolve/undo",
     "/api/v1/evolve/ignore",
@@ -190,6 +191,7 @@ class PrcV1Api:
         self._discover_lock = threading.RLock()
         self._audit_lock = threading.Lock()
         self._audit_running = False
+        self._audit_progress: dict[str, Any] | None = None
         self._discovered_candidates: dict[str, dict[str, Any]] = {}
 
     def _prc_home(self) -> Path | None:
@@ -245,6 +247,7 @@ class PrcV1Api:
             "is_stale": is_stale,
             "stale_days": stale_days,
             "audit_running": self._audit_running,
+            "audit_progress": dict(self._audit_progress) if isinstance(self._audit_progress, dict) else None,
         }
 
     @staticmethod
@@ -445,6 +448,61 @@ class PrcV1Api:
                 }
         buf_count = len(read_jsonl(store.buffer_path))
 
+        # Surface read-only summary of user-confirmed signals from `0. 体检` so Evolve never looks mysteriously empty!
+        audit_confirmed_projects: list[dict[str, Any]] = []
+        try:
+            astore = self._audit_store()
+            aidx = astore.load_index()
+            aid_latest = aidx.get("latest_audit_id")
+            asnap = astore.load_snapshot(aid_latest) if isinstance(aid_latest, str) and aid_latest else None
+            if isinstance(asnap, dict):
+                repo_pk = (
+                    resolve_project_identity(raw_cwd=str(repo_root), prc_home=self._prc_home())["project_key"]
+                    if repo_root is not None
+                    else None
+                )
+                repo_name_low = repo_root.name.lower() if repo_root is not None else ""
+                for card in asnap.get("projects") or []:
+                    if not isinstance(card, dict):
+                        continue
+                    conf_sessions: list[dict[str, Any]] = []
+                    conf_sig_total = 0
+                    for fs in card.get("flagged_sessions") or []:
+                        if not isinstance(fs, dict):
+                            continue
+                        ver_sigs = [
+                            s for s in (fs.get("signals") or [])
+                            if isinstance(s, dict)
+                            and not s.get("dismissed_false_positive")
+                            and (s.get("user_confirmation") == "CONFIRMED_HUMAN_CORRECTION" or s.get("tier") == "CONFIRMED_SIGNAL")
+                        ]
+                        if ver_sigs:
+                            conf_sig_total += len(ver_sigs)
+                            conf_sessions.append({
+                                "provider": fs.get("provider"),
+                                "logical_root_session_key": fs.get("logical_root_session_key"),
+                                "bundle_sha256": fs.get("bundle_sha256"),
+                                "title_preview": fs.get("title_preview"),
+                                "confirmed_count": len(ver_sigs),
+                            })
+                    if conf_sessions:
+                        lbl = str(card.get("project_label") or "")
+                        pk = str(card.get("project_key") or "")
+                        matches_repo = bool(
+                            repo_root is not None
+                            and ((repo_pk and pk == repo_pk) or (lbl and lbl.lower() == repo_name_low))
+                        )
+                        audit_confirmed_projects.append({
+                            "project_key": pk,
+                            "project_label": lbl,
+                            "confirmed_signal_count": conf_sig_total,
+                            "sessions_count": len(conf_sessions),
+                            "matches_current_repo": matches_repo,
+                            "sessions": conf_sessions[:12],
+                        })
+        except Exception:
+            audit_confirmed_projects = []
+
         return {
             "repo_configured": repo_root is not None,
             "repo_label": repo_root.name if repo_root is not None else None,
@@ -454,6 +512,7 @@ class PrcV1Api:
             "buffer_count": buf_count,
             "watermark": watermark,
             "ignore_reasons": sorted(IGNORE_REASONS_ALL),
+            "audit_confirmed_projects": audit_confirmed_projects,
         }
 
     # ---------- HTTP Dispatch ----------
@@ -651,6 +710,8 @@ class PrcV1Api:
             return self._handle_audit_drilldown(payload)
         if path == "/api/v1/evolve/dream":
             return self._handle_dream()
+        if path == "/api/v1/evolve/import-confirmed":
+            return self._handle_evolve_import_confirmed(payload)
         if path == "/api/v1/evolve/apply":
             return self._handle_apply(payload)
         if path == "/api/v1/evolve/undo":
@@ -939,6 +1000,7 @@ class PrcV1Api:
         if not self._audit_lock.acquire(blocking=False):
             return _public_error(409, "audit_run_in_progress", "A project audit checkup is already running.")
         self._audit_running = True
+        self._audit_progress = {"stage": "scanning", "processed": 0, "total": 0, "cache_hits": 0, "elapsed_s": 0.0}
         try:
             raw_days = payload.get("days", 7)
             try:
@@ -964,6 +1026,10 @@ class PrcV1Api:
                 "gemini_cli": self._gemini_dir_override,
                 "pi": self._pi_dir_override,
             }
+
+            def _on_prog(p: dict[str, Any]) -> None:
+                self._audit_progress = dict(p)
+
             snap = run_project_audit(
                 days=days,
                 trigger_mode="manual",
@@ -972,6 +1038,7 @@ class PrcV1Api:
                 prc_home=self._prc_home(),
                 project_filter=proj_filter,
                 dry_run=False,
+                progress_cb=_on_prog,
             )
             idx = self._audit_store().load_index()
             return 200, {
@@ -985,6 +1052,7 @@ class PrcV1Api:
             return _public_error(500, "audit_run_failed", "Project execution health checkup failed.")
         finally:
             self._audit_running = False
+            self._audit_progress = None
             self._audit_lock.release()
 
     def _handle_audit_confirm(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1067,6 +1135,29 @@ class PrcV1Api:
                     "current_sha256": entry.get("current_sha256"),
                     "message": "Original log file changed since the last checkup (SHA-256 drift); confirm before opening latest version.",
                 }
+            # Fast-path: if exact source file was already imported cleanly into registry.sqlite, reuse immediately!
+            try:
+                reg_sources = self._registry().list_sources(include_local_paths=True)
+                root_sha = sha256_file(entry["root_path"])
+                for item in reg_sources:
+                    if (
+                        item.get("provider") == entry["provider"]
+                        and item.get("source_sha256") == root_sha
+                        and len(entry.get("child_paths") or []) == 0
+                    ):
+                        pub_existing = sanitize_public_source(item)
+                        return 200, {
+                            "ok": True,
+                            "status": "READY",
+                            "drifted_override": st == "DRIFTED_ALLOWED",
+                            "source_id": pub_existing["source_id"],
+                            "source": pub_existing,
+                            "deduplicated": True,
+                            "child_files_imported": 0,
+                        }
+            except Exception:
+                pass
+
             res = import_discovered_bundle(
                 {
                     "provider": entry["provider"],
@@ -1093,6 +1184,75 @@ class PrcV1Api:
             return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
         except Exception:
             return _public_error(500, "drilldown_failed", "Failed to open session for drilldown.")
+
+    def _handle_evolve_import_confirmed(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Import confirmed sessions from `0. 体检` strictly for the currently configured repo, then run Dreaming."""
+        repo_root = self._repo_root()
+        if repo_root is None:
+            return _public_error(400, "repo_root_not_configured", "Set PRC_REPO_ROOT before importing confirmed audit sessions into Evolve.")
+        project_key = str(payload.get("project_key") or "").strip()
+        if not project_key:
+            return _public_error(400, "project_key_required", "project_key is required.")
+
+        try:
+            astore = self._audit_store()
+            aidx = astore.load_index()
+            aid_latest = aidx.get("latest_audit_id")
+            asnap = astore.load_snapshot(aid_latest) if isinstance(aid_latest, str) and aid_latest else None
+            if not isinstance(asnap, dict):
+                return _public_error(404, "audit_snapshot_not_found", "No saved project audit snapshot found.")
+            card = next((c for c in (asnap.get("projects") or []) if isinstance(c, dict) and c.get("project_key") == project_key), None)
+            if card is None:
+                return _public_error(404, "project_not_found", "Requested project was not found in the latest audit snapshot.")
+
+            repo_pk = resolve_project_identity(raw_cwd=str(repo_root), prc_home=self._prc_home())["project_key"]
+            lbl = str(card.get("project_label") or "")
+            if project_key != repo_pk and lbl.lower() != repo_root.name.lower():
+                return _public_error(
+                    403,
+                    "cross_repo_import_blocked",
+                    "Selected project does not match the currently configured target repository; cross-repo Evolve requires Phase 4 repo binding.",
+                )
+
+            imported_count = 0
+            for fs in card.get("flagged_sessions") or []:
+                if not isinstance(fs, dict):
+                    continue
+                has_conf = any(
+                    isinstance(s, dict)
+                    and not s.get("dismissed_false_positive")
+                    and (s.get("user_confirmation") == "CONFIRMED_HUMAN_CORRECTION" or s.get("tier") == "CONFIRMED_SIGNAL")
+                    for s in (fs.get("signals") or [])
+                )
+                if not has_conf:
+                    continue
+                entry = astore.resolve_private_drilldown_entry(
+                    provider=str(fs.get("provider") or ""),
+                    logical_root_session_key=str(fs.get("logical_root_session_key") or ""),
+                    bundle_sha256=str(fs.get("bundle_sha256") or ""),
+                    allow_drifted=True,
+                )
+                if entry and entry.get("status") in ("MATCHED", "DRIFTED_ALLOWED"):
+                    import_discovered_bundle(
+                        {
+                            "provider": entry["provider"],
+                            "root_path": entry["root_path"],
+                            "child_paths": entry["child_paths"],
+                            "allowed_root": entry["allowed_root"],
+                        },
+                        prc_home=self._prc_home(),
+                    )
+                    imported_count += 1
+        except RegistryCorruptError:
+            return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
+        except Exception:
+            return _public_error(500, "import_confirmed_failed", "Failed to import confirmed audit sessions.")
+
+        st_d, dream_body = self._handle_dream()
+        if st_d != 200:
+            return st_d, dream_body
+        dream_body["imported_confirmed_sessions"] = imported_count
+        return 200, dream_body
 
     def _handle_dream(self) -> tuple[int, dict[str, Any]]:
         with self._evolve_lock:

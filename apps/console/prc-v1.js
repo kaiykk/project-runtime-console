@@ -18,6 +18,8 @@
       isStale: false,
       staleDays: 0,
       auditRunning: false,
+      auditProgress: null,
+      drilling: false,
       days: 7,
       showManifest: false,
       showAllClean: false,
@@ -386,6 +388,7 @@
     state.health.isStale = Boolean(data.is_stale);
     state.health.staleDays = Number.isInteger(data.stale_days) ? data.stale_days : 0;
     state.health.auditRunning = Boolean(data.audit_running);
+    state.health.auditProgress = data.audit_progress || null;
     if (state.health.snapshot) {
       state.nav.health.audit_id = state.health.snapshot.audit_id || null;
       if (Number.isInteger(state.health.snapshot.days)) {
@@ -564,6 +567,31 @@
     return (snap.projects || []).find((p) => p.project_key === projectKey) || null;
   }
 
+  let healthProgressTimer = null;
+
+  function stopHealthProgressPoll() {
+    if (healthProgressTimer) {
+      clearInterval(healthProgressTimer);
+      healthProgressTimer = null;
+    }
+  }
+
+  function updateRunningBannerText() {
+    const el = $('healthRunningText');
+    if (!el) return;
+    const p = state.health.auditProgress;
+    const days = state.health.days || 7;
+    if (p && Number.isInteger(p.total) && p.total > 0) {
+      el.innerHTML = `<strong>正在只读分析近 ${safeInt(days, '7')} 天会话：第 ${safeInt(p.processed, '0')} / ${safeInt(p.total, '0')} 个</strong>（命中缓存 ${safeInt(p.cache_hits, '0')} · 已耗时 ${esc(String(p.elapsed_s ?? 0))} 秒 · 绝不修改仓库文件）`;
+      const bar = $('healthProgressFill');
+      if (bar) {
+        const pct = Math.max(6, Math.min(100, Math.round((p.processed / p.total) * 100)));
+        bar.style.animation = 'none';
+        bar.style.width = `${pct}%`;
+      }
+    }
+  }
+
   async function runHealthAudit(daysOverride = null) {
     if (state.health.auditRunning) {
       showToast('项目体检正在运行中，请稍候完成后再试', 'err');
@@ -572,10 +600,27 @@
     const days = Number(daysOverride || $('healthDaysSelect')?.value || state.health.days || 7);
     state.health.days = days;
     state.health.auditRunning = true;
+    state.health.auditProgress = { stage: 'scanning', processed: 0, total: 0, cache_hits: 0, elapsed_s: 0 };
     state.health.driftKey = null;
     state.health.driftInfo = null;
     state.health.driftSession = null;
     if (state.currentSurface === 'health') renderHealth($('surfaceRoot'));
+
+    stopHealthProgressPoll();
+    healthProgressTimer = setInterval(async () => {
+      if (!state.health.auditRunning) {
+        stopHealthProgressPoll();
+        return;
+      }
+      try {
+        const latest = await apiGet('/api/v1/audit/latest');
+        if (latest.audit_progress) {
+          state.health.auditProgress = latest.audit_progress;
+          updateRunningBannerText();
+        }
+      } catch (_) {}
+    }, 900);
+
     try {
       const res = await apiPost('/api/v1/audit/run', { days });
       state.health.snapshot = res.snapshot || null;
@@ -592,7 +637,9 @@
     } catch (err) {
       showToast(`项目体检失败：${err.message}`, 'err');
     } finally {
+      stopHealthProgressPoll();
       state.health.auditRunning = false;
+      state.health.auditProgress = null;
       if (state.currentSurface === 'health') {
         renderHealth($('surfaceRoot'));
         if (state.nav.health.drawer_open && state.nav.health.project_key) {
@@ -635,7 +682,15 @@
     }
   }
 
-  async function drilldownAuditSession({ projectKey, provider, sessionKey, bundleSha, eventId = null, allowDriftedLatest = false }) {
+  async function drilldownAuditSession({ projectKey, provider, sessionKey, bundleSha, eventId = null, allowDriftedLatest = false, triggerBtn = null }) {
+    if (state.health.drilling) return;
+    state.health.drilling = true;
+    const origText = triggerBtn ? triggerBtn.textContent : '';
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = '载入会话中…';
+    }
+    showToast('正在校验快照哈希并载入该会话，请稍候…', 'ok');
     try {
       const res = await apiPost('/api/v1/audit/drilldown', {
         provider,
@@ -692,11 +747,18 @@
         state.health.driftSession = { projectKey, provider, sessionKey, bundleSha, eventId };
         if (projectKey) {
           openHealthDrawer(projectKey);
+          setTimeout(() => $('healthDriftAlert')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 40);
         }
         showToast('原日志文件已变更或移除，已在抽屉内展示安全提示', 'err');
         return;
       }
       showToast(`一键深挖失败：${err.message}`, 'err');
+    } finally {
+      state.health.drilling = false;
+      if (triggerBtn && document.body.contains(triggerBtn)) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = origText;
+      }
     }
   }
 
@@ -842,6 +904,7 @@
         bundleSha: btn.dataset.drillBsha,
         eventId: btn.dataset.drillEid || null,
         allowDriftedLatest: false,
+        triggerBtn: btn,
       });
     });
 
@@ -850,6 +913,7 @@
       driftLatestBtn.onclick = () => drilldownAuditSession({
         ...state.health.driftSession,
         allowDriftedLatest: true,
+        triggerBtn: driftLatestBtn,
       });
     }
     const rerunBtn = $('rerunAfterDriftBtn');
@@ -877,12 +941,18 @@
     const stMeta = HEALTH_STATUS_META[card.issue_status] || HEALTH_STATUS_META.UNKNOWN;
     const covMeta = HEALTH_COV_META[card.evidence_coverage] || HEALTH_COV_META.NONE;
     const provPills = (card.providers || []).map((p) => `<span class="pill">${esc(HEALTH_PROV_ZH[p] || p)}</span>`).join('');
-    const catSummary = (card.categories || []).length
-      ? card.categories.slice(0, 3).map((c) => `<b>${esc(c.label_zh)}（${safeInt(c.distinct_root_sessions, '0')} 会话）</b>`).join('、')
-      : '未命中明确异常信号';
     const resNote = card.resolution_status === 'LATER_CLEAN_SESSION_OBSERVED'
       ? ` · 后续已有 ${safeInt(card.clean_sessions_after_latest_issue, '1')} 个干净会话`
       : (card.resolution_status === 'NO_RESOLUTION_OBSERVED_YET' ? ' · 尚未观察到后续干净会话' : '');
+    let summaryLineHtml = '';
+    if ((card.categories || []).length) {
+      const catSummary = card.categories.slice(0, 3).map((c) => `<b>${esc(c.label_zh)}（${safeInt(c.distinct_root_sessions, '0')} 会话）</b>`).join('、');
+      summaryLineHtml = `命中 ${catSummary}${esc(resNote)}。`;
+    } else if (card.issue_status === 'UNKNOWN') {
+      summaryLineHtml = `共找到 ${safeInt(card.root_sessions_analyzed, '0')} 个会话，但日志均不完整或缺少时间戳，暂无法判断是否异常。`;
+    } else {
+      summaryLineHtml = '未命中明确异常信号。';
+    }
     const topSess = (card.flagged_sessions || [])[0] || null;
 
     return `
@@ -897,7 +967,7 @@
             <span class="pill ${covMeta.pill}">${esc(covMeta.zh)}</span>
           </div>
         </div>
-        <p class="health-card-summary">命中 ${catSummary}${esc(resNote)}。</p>
+        <p class="health-card-summary">${summaryLineHtml}</p>
         <div class="health-card-foot">
           <div class="health-card-metrics">
             <span>完整根会话 ${safeInt(card.root_sessions_complete, '0')}/${safeInt(card.root_sessions_analyzed, '0')}</span>
@@ -1008,8 +1078,8 @@
 
         ${isRunning ? `
           <div id="healthRunningBanner" class="health-banner blue">
-            <div><strong>正在只读扫描 6 工具近 ${safeInt(days, '7')} 天会话并按项目归类…</strong>（已启用不可重入锁，命中增量缓存，绝不污染单会话工作台或修改仓库文件）</div>
-            <div class="health-progress-track"><div class="health-progress-fill"></div></div>
+            <div id="healthRunningText"><strong>正在只读扫描 6 工具近 ${safeInt(days, '7')} 天会话并按项目归类…</strong>（首次冷扫描会建立增量缓存，后续重跑仅需数秒，绝不修改仓库文件）</div>
+            <div class="health-progress-track"><div class="health-progress-fill" id="healthProgressFill"></div></div>
           </div>` : ''}
 
         ${snap ? `
@@ -1019,7 +1089,7 @@
                 覆盖 <b>${safeInt(summary.projects_total, '0')} 个项目</b> ·
                 <b>${safeInt(summary.total_root_sessions_analyzed, '0')} 个根会话</b> ·
                 ${safeInt(summary.total_parse_failed, '0')} 解析失败 ·
-                ${safeInt(summary.total_skipped_over_budget, '0')} 超限跳过
+                ${safeInt(summary.total_skipped_over_budget, '0')} 超大文件跳过
               </div>
               <button type="button" class="link-accent" id="toggleCoverageManifestBtn">
                 ${state.health.showManifest ? '收起 6 工具覆盖清单 ▴' : '展开 6 工具覆盖清单 ▾'}
@@ -1030,14 +1100,24 @@
             </div>
           </div>
 
-          ${isTruncated ? `
-            <div id="healthTruncatedBanner" class="health-banner amber">
-              <div>
-                <strong>⚠ 本次体检覆盖受限（${snap.scan_meta?.truncated ? '达到单次预算上限，部分会话未纳入扫描' : '存在部分解析失败'}）</strong> ·
-                ${(summary.total_parse_failed || 0) > 0 ? `解析失败 ${safeInt(summary.total_parse_failed, '0')} 份 · ` : ''}${(summary.total_skipped_over_budget || 0) > 0 ? `超限跳过 ${safeInt(summary.total_skipped_over_budget, '0')} 份 · ` : ''}受影响项目已诚实标注覆盖度。
-              </div>
-              <button type="button" class="btn" id="openManifestFromTruncBtn">查看各工具缺口</button>
-            </div>` : ''}
+          ${isTruncated ? (() => {
+            const ovProvs = Object.entries(snap.scan_meta?.oversized_skipped_providers || {})
+              .map(([p, cnt]) => `${HEALTH_PROV_ZH[p] || p} ${cnt} 份`)
+              .join('、');
+            const reasonTitle = snap.scan_meta?.global_truncated
+              ? '达到单次扫描上限，仍有部分会话未纳入'
+              : (ovProvs
+                ? `${ovProvs}超大日志超过单文件 64 MB 保护上限已跳过（其余工具与无关项目不受影响）`
+                : '存在部分解析失败文件');
+            return `
+              <div id="healthTruncatedBanner" class="health-banner amber">
+                <div>
+                  <strong>⚠ 本次体检覆盖提示：${esc(reasonTitle)}</strong>
+                  ${(summary.total_parse_failed || 0) > 0 ? ` · 解析失败 ${safeInt(summary.total_parse_failed, '0')} 份` : ''}
+                </div>
+                <button type="button" class="btn" id="openManifestFromTruncBtn">查看各工具缺口</button>
+              </div>`;
+          })() : ''}
 
           <section class="health-group" id="healthGroupNeedAttention">
             <div class="health-group-head">
@@ -1150,6 +1230,7 @@
         bundleSha: btn.dataset.cardDrillBsha,
         eventId: btn.dataset.cardDrillEid || null,
         allowDriftedLatest: false,
+        triggerBtn: btn,
       });
     });
     root.querySelectorAll('[data-card-evolve]').forEach((btn) => {
@@ -2479,6 +2560,31 @@
           <button type="button" class="btn" id="runDreamBtn">运行离线 Dreaming 整合</button>
         </div>
 
+        ${(ev.audit_confirmed_projects || []).length ? `
+          <div class="health-cov-bar" id="evolveAuditBridge" style="margin-bottom:18px;">
+            <div class="health-cov-top" style="margin-bottom:8px;">
+              <div><strong>来自「0. 体检」的已核实纠偏线索</strong>（按目标仓隔离，绝不跨仓误写 <code class="mono">AGENTS.md</code>）</div>
+              <span class="pill blue">${safeInt(ev.audit_confirmed_projects.length, '0')} 个项目</span>
+            </div>
+            ${ev.audit_confirmed_projects.map((ap) => `
+              <div class="health-clean-row" style="padding:9px 0;border-top:1px solid var(--hairline-soft);">
+                <div class="health-clean-left">
+                  <strong>${esc(ap.project_label)}</strong>
+                  <span class="pill fail">已核实 ${safeInt(ap.confirmed_signal_count, '0')} 条纠偏 · ${safeInt(ap.sessions_count, '0')} 会话</span>
+                  ${ap.matches_current_repo
+                    ? '<span class="pill ok">匹配当前目标仓</span>'
+                    : `<span class="pill amber">与当前目标仓（${esc(ev.repo_label || '未配置')}）不同，已安全隔离</span>`}
+                </div>
+                <div class="health-clean-right">
+                  ${ap.matches_current_repo
+                    ? `<button type="button" class="btn-primary" style="padding:5px 12px;font-size:12px;" data-import-conf-pk="${esc(ap.project_key)}">导入本仓已确认会话并整合</button>`
+                    : `<button type="button" class="btn" data-back-health-pk="${esc(ap.project_key)}">回 0. 体检查看证据</button>`}
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+
         <div class="sub-tabs">
           <button type="button" class="sub-tab ${tab === 'pending' ? 'on' : ''}" data-etab="pending" id="etabPending">待决定规则 <span class="n">${pending.length}</span></button>
           <button type="button" class="sub-tab ${tab === 'ledger' ? 'on' : ''}" data-etab="ledger" id="etabLedger">规则复核台账 <span class="n">${rules.length}</span></button>
@@ -2539,6 +2645,41 @@
       </main>
     `;
 
+    root.querySelectorAll('[data-import-conf-pk]').forEach((btn) => {
+      btn.onclick = async () => {
+        const pk = btn.dataset.importConfPk;
+        btn.disabled = true;
+        btn.textContent = '导入并整合中…';
+        try {
+          const res = await apiPost('/api/v1/evolve/import-confirmed', { project_key: pk });
+          state.lastDreamCycle = res.cycle;
+          if (res.evolve) {
+            state.evolve = res.evolve;
+            updatePendingBadge(state.evolve.pending_proposals?.length || 0);
+          } else {
+            await loadEvolve().catch(() => {});
+          }
+          renderSurface();
+          showToast(
+            `已导入 ${safeInt(res.imported_confirmed_sessions, '0')} 个已确认会话并完成整合：产出 ${safeInt(res.cycle?.emitted_proposals_count, '0')} 条提案，缓冲保留 ${safeInt(res.cycle?.buffered_signals_remaining, '0')} 条`,
+            'ok'
+          );
+        } catch (err) {
+          showToast(`导入已确认会话失败：${err.message}`, 'err');
+          btn.disabled = false;
+          btn.textContent = '导入本仓已确认会话并整合';
+        }
+      };
+    });
+    root.querySelectorAll('[data-back-health-pk]').forEach((btn) => {
+      btn.onclick = () => {
+        state.currentSurface = 'health';
+        syncHeader();
+        renderSurface();
+        openHealthDrawer(btn.dataset.backHealthPk);
+      };
+    });
+
     $('runDreamBtn').onclick = async () => {
       const btn = $('runDreamBtn');
       btn.disabled = true;
@@ -2552,14 +2693,21 @@
         } else {
           await loadEvolve().catch(() => {});
         }
-        const msg = res.cycle.cycle_status === 'QUIET_NO_PROPOSALS'
-          ? `Dreaming 完成：安静周期（0 条新提案，缓冲 ${safeInt(res.cycle.buffered_signals_remaining, '0')} 条）`
-          : `Dreaming 完成：产出 ${safeInt(res.cycle.emitted_proposals_count, '0')} 条通过 L1 门禁的规则提案`;
-        showToast(res.refresh_error ? `${msg}（界面刷新失败，请手动刷新）` : msg, res.refresh_error ? 'err' : 'ok');
         renderSurface();
+        const proc = res.cycle?.processed_sources || 0;
+        const emitted = res.cycle?.emitted_proposals_count || 0;
+        const bufRem = res.cycle?.buffered_signals_remaining || 0;
+        if (proc === 0 && emitted === 0) {
+          showToast(`本次无新增未处理的已导入会话（此前记录均已整合过，缓冲保留 ${safeInt(bufRem, '0')} 条；请从「0. 体检」导入匹配目标仓的会话后再整合）`, 'ok');
+        } else if (emitted > 0) {
+          showToast(`离线整合完成：处理 ${safeInt(proc, '0')} 个来源，生成 ${safeInt(emitted, '0')} 条候选规则`, 'ok');
+        } else {
+          showToast(`离线整合完成（安静周期）：处理 ${safeInt(proc, '0')} 个来源，暂存 ${safeInt(bufRem, '0')} 条候选到跨周期缓冲`, 'ok');
+        }
       } catch (err) {
-        showToast(`Dreaming 执行失败：${err.message}`, 'err');
-        renderSurface();
+        showToast(`离线整合失败：${err.message}`, 'err');
+        btn.disabled = false;
+        btn.textContent = '运行离线 Dreaming 整合';
       }
     };
 

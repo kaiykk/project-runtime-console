@@ -242,6 +242,17 @@ class Direction2Phase3HealthApiAndUiTests(unittest.TestCase):
         self.assertEqual(beta_after_conf["issue_status"], "NEED_ATTENTION")
         self.assertEqual(c1["snapshot"]["summary"]["need_attention_count"], 2)
 
+        # Evolve bridge surfaces confirmed audit projects & blocks cross-repo import into mismatched repo_root (`repo`)!
+        st_ev, ev_state = self._get("/api/v1/evolve")
+        self.assertEqual(st_ev, 200)
+        conf_projs = ev_state.get("audit_confirmed_projects") or []
+        beta_bridge = next((x for x in conf_projs if x["project_label"] == "repo_beta"), None)
+        self.assertIsNotNone(beta_bridge)
+        self.assertFalse(beta_bridge["matches_current_repo"])
+        st_cross, cross_body = self._post("/api/v1/evolve/import-confirmed", {"project_key": beta_card["project_key"]})
+        self.assertEqual(st_cross, 403, cross_body)
+        self.assertEqual(cross_body["error"], "cross_repo_import_blocked")
+
         st_c2, c2 = self._post("/api/v1/audit/confirm", {
             "audit_id": snap["audit_id"],
             "project_key": beta_card["project_key"],

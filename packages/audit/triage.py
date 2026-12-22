@@ -19,10 +19,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import os
 import re
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from packages.dreaming.engine import (
     _HUMAN_CORRECTION_HINTS,
@@ -726,6 +729,25 @@ def reapply_confirmations_to_snapshot(
     return updated
 
 
+def _analyze_cold_bundle_worker(
+    bundle: DiscoveredBundle,
+    bundle_sha: str,
+    src_manifest: list[dict[str, Any]],
+) -> tuple[str, dict[str, Any] | None, str | None]:
+    """Top-level picklable worker for parallel cold-cache bundle analysis."""
+    try:
+        imported = _import_bundle_in_memory(bundle)
+        analysis = _extract_session_analysis(
+            bundle=bundle,
+            imported=imported,
+            bundle_sha256=bundle_sha,
+            source_manifest=src_manifest,
+        )
+        return bundle.logical_root_session_key, analysis, None
+    except Exception as exc:
+        return bundle.logical_root_session_key, None, type(exc).__name__
+
+
 def run_project_audit(
     *,
     days: int = 7,
@@ -736,8 +758,10 @@ def run_project_audit(
     project_filter: list[str] | None = None,
     now: datetime | None = None,
     dry_run: bool = False,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one full bounded cross-project Agent execution health checkup (Phase 2 SSOT)."""
+    run_mono = time.monotonic()
     days_clamped = max(1, min(30, int(days)))
     end_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     start_dt = end_dt - timedelta(days=days_clamped)
@@ -752,22 +776,49 @@ def run_project_audit(
         prc_home=prc_home,
     )
 
-    analyzed_sessions: list[dict[str, Any]] = []
-    missing_ts_sessions: list[dict[str, Any]] = []
-    parse_errors_summary: list[dict[str, Any]] = []
+    # Deduplicate bundles by logical_root_session_key first
+    unique_bundles: list[DiscoveredBundle] = []
     seen_logical_keys: set[str] = set()
-
     for bundle in bundles:
-        cov = coverage[bundle.provider]
-        # Root-session deduplication: never double-count the same logical root session! (P0-03 / R09)
         if bundle.logical_root_session_key in seen_logical_keys:
             continue
         seen_logical_keys.add(bundle.logical_root_session_key)
+        unique_bundles.append(bundle)
 
+    total_bundles = len(unique_bundles)
+    processed_count = 0
+    total_cache_hits = 0
+
+    def _emit_progress(stage: str = "analyzing") -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb({
+                    "stage": stage,
+                    "processed": processed_count,
+                    "total": total_bundles,
+                    "cache_hits": total_cache_hits,
+                    "elapsed_s": round(time.monotonic() - run_mono, 1),
+                })
+            except Exception:
+                pass
+
+    _emit_progress("scanning")
+
+    analyzed_sessions: list[dict[str, Any]] = []
+    missing_ts_sessions: list[dict[str, Any]] = []
+    parse_errors_summary: list[dict[str, Any]] = []
+
+    # Step 1: Resolve cache hits immediately; queue cold misses for parallel analysis
+    cold_queue: list[tuple[DiscoveredBundle, str, list[dict[str, Any]]]] = []
+    resolved_analyses: list[tuple[DiscoveredBundle, dict[str, Any]]] = []
+
+    for bundle in unique_bundles:
+        cov = coverage[bundle.provider]
         try:
             bundle_sha, src_manifest = compute_bundle_snapshot_sha(bundle.root_path, bundle.child_paths)
         except OSError:
             cov["parse_failed"] += 1
+            processed_count += 1
             continue
 
         cached = store.get_cached_analysis(
@@ -777,35 +828,89 @@ def run_project_audit(
         )
         if cached is not None:
             cov["cache_hits"] += 1
-            analysis = cached
+            total_cache_hits += 1
+            processed_count += 1
+            resolved_analyses.append((bundle, cached))
         else:
-            try:
-                imported = _import_bundle_in_memory(bundle)
-                analysis = _extract_session_analysis(
-                    bundle=bundle,
-                    imported=imported,
-                    bundle_sha256=bundle_sha,
-                    source_manifest=src_manifest,
-                )
-                if not dry_run:
-                    store.put_cached_analysis(
-                        provider=bundle.provider,
-                        logical_root_session_key=bundle.logical_root_session_key,
-                        bundle_sha256=bundle_sha,
-                        analysis=analysis,
-                        root_path=bundle.root_path,
-                        child_paths=bundle.child_paths,
-                        allowed_root=bundle.allowed_root,
-                    )
-            except Exception as exc:
-                cov["parse_failed"] += 1
-                parse_errors_summary.append({
-                    "provider": bundle.provider,
-                    "logical_root_session_key": bundle.logical_root_session_key,
-                    "error": type(exc).__name__,
-                })
-                continue
+            cold_queue.append((bundle, bundle_sha, src_manifest))
 
+    _emit_progress("analyzing")
+
+    # Step 2: Analyze cold misses (parallel across CPU cores when >= 4 cold bundles!)
+    if len(cold_queue) >= 4:
+        workers = min(4, max(2, (os.cpu_count() or 2) - 1), len(cold_queue))
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                fut_map = {
+                    pool.submit(_analyze_cold_bundle_worker, b, bsha, smf): (b, bsha)
+                    for b, bsha, smf in cold_queue
+                }
+                for fut in as_completed(fut_map):
+                    b, bsha = fut_map[fut]
+                    cov = coverage[b.provider]
+                    try:
+                        _, analysis, err_name = fut.result()
+                    except Exception as exc:
+                        analysis, err_name = None, type(exc).__name__
+                    processed_count += 1
+                    if err_name or analysis is None:
+                        cov["parse_failed"] += 1
+                        parse_errors_summary.append({
+                            "provider": b.provider,
+                            "logical_root_session_key": b.logical_root_session_key,
+                            "error": err_name or "WorkerFailed",
+                        })
+                    else:
+                        if not dry_run:
+                            store.put_cached_analysis(
+                                provider=b.provider,
+                                logical_root_session_key=b.logical_root_session_key,
+                                bundle_sha256=bsha,
+                                analysis=analysis,
+                                root_path=b.root_path,
+                                child_paths=b.child_paths,
+                                allowed_root=b.allowed_root,
+                            )
+                        resolved_analyses.append((b, analysis))
+                    _emit_progress("analyzing")
+            cold_queue = []
+        except Exception:
+            # Clean fallback to sequential if process pool cannot spawn in restricted sandbox
+            pass
+
+    for bundle, bundle_sha, src_manifest in cold_queue:
+        cov = coverage[bundle.provider]
+        try:
+            imported = _import_bundle_in_memory(bundle)
+            analysis = _extract_session_analysis(
+                bundle=bundle,
+                imported=imported,
+                bundle_sha256=bundle_sha,
+                source_manifest=src_manifest,
+            )
+            if not dry_run:
+                store.put_cached_analysis(
+                    provider=bundle.provider,
+                    logical_root_session_key=bundle.logical_root_session_key,
+                    bundle_sha256=bundle_sha,
+                    analysis=analysis,
+                    root_path=bundle.root_path,
+                    child_paths=bundle.child_paths,
+                    allowed_root=bundle.allowed_root,
+                )
+            resolved_analyses.append((bundle, analysis))
+        except Exception as exc:
+            cov["parse_failed"] += 1
+            parse_errors_summary.append({
+                "provider": bundle.provider,
+                "logical_root_session_key": bundle.logical_root_session_key,
+                "error": type(exc).__name__,
+            })
+        processed_count += 1
+        _emit_progress("analyzing")
+
+    for bundle, analysis in resolved_analyses:
+        cov = coverage[bundle.provider]
         cov["analyzed_ok"] += 1
         in_win, missing_ts = _session_overlaps_window(analysis, start_dt, end_dt)
         if missing_ts:
@@ -863,6 +968,7 @@ def run_project_audit(
         suspected_signals: list[dict[str, Any]] = []
         category_counts: dict[str, dict[str, Any]] = {}
         degraded_sessions = 0
+        encrypted_only_sessions = 0
         providers_used: set[str] = set()
         flagged_session_cards: list[dict[str, Any]] = []
         clean_sessions_after_latest_issue = 0
@@ -870,9 +976,16 @@ def run_project_audit(
 
         for sess in sess_list:
             providers_used.add(str(sess["provider"]))
-            has_gap = bool(sess.get("visibility_gaps")) or sess.get("integrity") != "COMPLETE"
-            if has_gap:
+            gaps = sess.get("visibility_gaps") or []
+            integrity_ok = sess.get("integrity") == "COMPLETE"
+            non_enc_gaps = [g for g in gaps if g.get("kind") not in ("ENCRYPTED_PAYLOAD", "NATIVE_CHILD_CONFLICT")]
+            # A session with COMPLETE integrity and readable events (>0) is NOT "corrupt/missing" solely
+            # because Codex encrypted internal reasoning/subagent blocks; mark coverage PARTIAL instead of UNKNOWN!
+            is_corrupt_or_unreadable = (not integrity_ok) or bool(non_enc_gaps) or int(sess.get("event_count") or 0) == 0
+            if is_corrupt_or_unreadable:
                 degraded_sessions += 1
+            elif gaps:
+                encrypted_only_sessions += 1
 
             eff_sigs = _apply_confirmations_to_signals(sess, confirmations, start_dt, end_dt)
             active_sigs = [s for s in eff_sigs if not s.get("dismissed_false_positive")]
@@ -902,7 +1015,7 @@ def run_project_audit(
                 c_entry["signal_count"] += 1
                 c_entry["distinct_root_sessions"].add(sess["logical_root_session_key"])
 
-            if active_sigs or has_gap:
+            if active_sigs or is_corrupt_or_unreadable or gaps:
                 flagged_session_cards.append({
                     "provider": sess["provider"],
                     "logical_root_session_key": sess["logical_root_session_key"],
@@ -912,9 +1025,9 @@ def run_project_audit(
                     "event_ts_max": sess["event_ts_max"],
                     "confirmed_count": len(s_conf),
                     "suspected_count": len(s_susp),
-                    "visibility_gap_count": len(sess.get("visibility_gaps") or []),
+                    "visibility_gap_count": len(gaps),
                     "signals": active_sigs[:8],
-                    "visibility_gaps": sess.get("visibility_gaps") or [],
+                    "visibility_gaps": gaps,
                 })
 
         # Check if a later clean session ran after the latest issue (distinguishes historical vs unresolved!)
@@ -926,13 +1039,19 @@ def run_project_audit(
                 if isinstance(ts_max, str) and ts_max > latest_issue_ts and not active_sigs and sess.get("integrity") == "COMPLETE":
                     clean_sessions_after_latest_issue += 1
 
-        # Evidence Coverage Dimension (R07)
+        # Evidence Coverage Dimension (R07) — only degrade for global truncation or THIS project's own provider skips!
         complete_sessions = len(sess_list) - degraded_sessions
+        own_provider_skipped = any(
+            int(coverage.get(p, {}).get("skipped_over_budget") or 0) > 0
+            or int(coverage.get(p, {}).get("parse_failed") or 0) > 0
+            for p in providers_used
+        )
+        proj_truncated = bool(scan_meta.get("global_truncated")) or own_provider_skipped
         if total_proj_sessions == 0 or len(sess_list) == 0:
             evidence_coverage = "NONE" if total_proj_sessions == 0 else "INSUFFICIENT"
         else:
             usable_ratio = complete_sessions / total_proj_sessions
-            if usable_ratio >= 0.8 and miss_ts_cnt == 0 and not scan_meta["truncated"]:
+            if usable_ratio >= 0.8 and miss_ts_cnt == 0 and encrypted_only_sessions == 0 and not proj_truncated:
                 evidence_coverage = "SUFFICIENT"
             elif complete_sessions > 0 or len(sess_list) > 0:
                 evidence_coverage = "PARTIAL" if usable_ratio >= 0.3 else "INSUFFICIENT"
