@@ -2918,9 +2918,10 @@
                 <div class="health-clean-left">
                   <strong>${esc(ap.project_label)}</strong>
                   <span class="pill fail">已核实 ${safeInt(ap.confirmed_signal_count, '0')} 条纠偏 · ${safeInt(ap.sessions_count, '0')} 会话</span>
+                  ${ap.already_imported ? '<span class="pill ok">✓ 已导入</span>' : ''}
                 </div>
                 <div class="health-clean-right">
-                  <button type="button" class="btn-primary" style="padding:5px 12px;font-size:12px;" data-import-conf-pk="${esc(ap.project_key)}" data-import-conf-bound="${ap.bound ? '1' : '0'}">导入并提炼经验</button>
+                  <button type="button" class="${ap.already_imported ? 'btn' : 'btn-primary'}" style="padding:5px 12px;font-size:12px;" data-import-conf-pk="${esc(ap.project_key)}" data-import-conf-bound="${ap.bound ? '1' : '0'}">${ap.already_imported ? '重新整理线索' : '导入并提炼经验'}</button>
                   <button type="button" class="btn" data-back-health-pk="${esc(ap.project_key)}">回 0. 体检</button>
                 </div>
               </div>
@@ -2956,8 +2957,19 @@
             <div class="sheet quiet-sheet" id="evolveQuietNotice">
               <strong>当前没有待拍板的新经验</strong>
               <div class="muted" style="margin-top:6px;font-size:13.5px;">
-                同一类踩坑在 ≥2 次独立对话里反复出现、并有原始对话证据支撑时，才会提炼为候选经验让你拍板（单次偶发信号暂存在缓冲，当前 ${safeInt(ev.buffer_count, '0')} 条）。
+                同一类踩坑在 ≥2 次独立对话里反复出现、并有原始对话证据支撑时，才会提炼为候选经验让你拍板（单次偶发信号暂存在跨周期缓冲，当前 ${safeInt(ev.buffer_count, '0')} 条）。
               </div>
+              ${(ev.buffer_items || []).length ? `
+                <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--hairline-soft);display:flex;flex-direction:column;gap:6px;">
+                  <div style="font-size:12px;font-weight:600;color:var(--body);">跨周期观察缓冲中的线索（同类问题出现第 2 次对话时自动合并为待拍板规则）：</div>
+                  ${(ev.buffer_items || []).slice(0, 6).map((bi) => `
+                    <div style="font-size:12.5px;color:var(--body);background:var(--soft);border:1px solid var(--hairline);border-radius:8px;padding:7px 10px;">
+                      <span class="pill" style="font-size:10.5px;padding:0 6px;margin-right:6px;">${esc(bi.project_label || '全局')}</span>
+                      <span>“${esc(excerpt(bi.quote || '', 110))}”</span>
+                    </div>
+                  `).join('')}
+                </div>
+              ` : ''}
             </div>
           `
         ) : (
@@ -3047,13 +3059,17 @@
             project_key: pk,
             storage_mode: isBound ? 'repo_file' : 'prc_library',
           });
-          state.nav.evolve.project_key = pk;
+          const targetPk = res.resolved_project_key || pk;
+          state.nav.evolve.project_key = targetPk;
           state.lastDreamCycle = res.cycle;
           if (res.evolve) {
             state.evolve = res.evolve;
             updatePendingBadge(state.evolve.pending_proposals?.length || 0);
           } else {
-            await loadEvolve(pk).catch(() => {});
+            await loadEvolve(targetPk).catch(() => {});
+          }
+          if ((state.evolve?.pending_proposals || []).length > 0) {
+            state.nav.evolve.tab = 'pending';
           }
           renderSurface();
           showToast(

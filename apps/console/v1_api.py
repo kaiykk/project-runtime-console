@@ -592,6 +592,11 @@ class PrcV1Api:
             })
 
         buf_items = read_jsonl(store.buffer_path)
+        registered_shas: set[str] = set()
+        for src_rec in self._registry().list_sources(include_local_paths=False):
+            ssha = str(src_rec.get("source_sha256") or "").strip()
+            if ssha:
+                registered_shas.add(ssha)
 
         # Build unified per-project directory across bindings, audit snapshot, registry runs, proposals, rules, buffer
         proj_map: dict[str, dict[str, Any]] = {}
@@ -712,6 +717,10 @@ class PrcV1Api:
                         )
                         bound_path, bsrc = bstore.resolve_bound_repo(pk, fallback_repo_root=default_repo_root)
                         is_bound = bool(bound_path is not None and psrc in ("git_common_dir", "cwd_dir"))
+                        already_imp = bool(
+                            conf_sessions
+                            and all(str(cs.get("bundle_sha256") or "") in registered_shas for cs in conf_sessions)
+                        )
                         audit_confirmed_projects.append({
                             "project_key": pk,
                             "project_label": lbl,
@@ -720,6 +729,7 @@ class PrcV1Api:
                             "matches_current_repo": matches_default,
                             "bound": is_bound,
                             "binding_source": bsrc if is_bound else "unbound",
+                            "already_imported": already_imp,
                             "sessions": conf_sessions[:12],
                         })
         except Exception:
@@ -729,16 +739,33 @@ class PrcV1Api:
         if selected_pk:
             pending_proposals = [p for p in all_pending if p.get("project_key") == selected_pk]
             rules_view = [r for r in all_rules if r.get("project_key") == selected_pk]
-            buf_count = sum(1 for bi in buf_items if str(bi.get("project_key") or "").strip() == selected_pk)
-            scoped_audit_confirmed = [ap for ap in audit_confirmed_projects if ap.get("project_key") == selected_pk]
+            scoped_buf = [bi for bi in buf_items if str(bi.get("project_key") or "").strip() == selected_pk]
+            buf_count = len(scoped_buf)
             sel_meta = proj_map.get(selected_pk) or {}
             sel_label = sel_meta.get("project_label") or (selected_repo_root.name if selected_repo_root else selected_pk[:12])
+            scoped_audit_confirmed = [
+                ap for ap in audit_confirmed_projects
+                if ap.get("project_key") == selected_pk or (sel_label and ap.get("project_label") == sel_label)
+            ]
         else:
             pending_proposals = all_pending
             rules_view = all_rules
-            buf_count = len(buf_items)
+            scoped_buf = buf_items
+            buf_count = len(scoped_buf)
             scoped_audit_confirmed = audit_confirmed_projects
             sel_label = default_repo_root.name if default_repo_root is not None else None
+
+        buffer_preview: list[dict[str, Any]] = []
+        for bi in scoped_buf[:20]:
+            bpk = str(bi.get("project_key") or "").strip() or None
+            blbl = (proj_map.get(bpk, {}).get("project_label") if bpk else None) or bi.get("project_id") or "全局"
+            buffer_preview.append({
+                "project_key": bpk,
+                "project_label": blbl,
+                "cluster_key": bi.get("cluster_key"),
+                "session_id": bi.get("session_id"),
+                "quote": str(bi.get("quote") or "")[:160],
+            })
 
         for pv in proj_map.values():
             pv["has_activity"] = bool(
@@ -760,9 +787,26 @@ class PrcV1Api:
                 str(x["project_label"]).lower(),
             ),
         )
-        active_projects = [
+        raw_active_projects = [
             x for x in projects_list
             if x["has_activity"] or x["binding_source"] == "env_default" or (selected_pk and x["project_key"] == selected_pk)
+        ]
+        # Hide stale duplicate audit-only project_key when a live imported/bound project with the same label exists!
+        live_labels = {
+            str(x["project_label"])
+            for x in raw_active_projects
+            if (x["pending_count"] > 0 or x["active_rules_count"] > 0 or x["buffer_count"] > 0 or x["bound"])
+        }
+        active_projects = [
+            x for x in raw_active_projects
+            if not (
+                str(x["project_label"]) in live_labels
+                and x["pending_count"] == 0
+                and x["active_rules_count"] == 0
+                and x["buffer_count"] == 0
+                and not x["bound"]
+                and x["project_key"] != selected_pk
+            )
         ]
         quiet_projects_count = max(0, len(projects_list) - len(active_projects))
 
@@ -793,6 +837,7 @@ class PrcV1Api:
             "recurred_rules_count": sum(1 for r in rules_view if r.get("needs_revision")),
             "ignored_count": len(ignored_by_hash),
             "buffer_count": buf_count,
+            "buffer_items": buffer_preview,
             "watermark": watermark,
             "ignore_reasons": sorted(IGNORE_REASONS_ALL),
             "audit_confirmed_projects": scoped_audit_confirmed,
@@ -1793,6 +1838,7 @@ class PrcV1Api:
             imported_count = 0
             drifted_skipped = 0
             imported_source_ids: list[str] = []
+            imported_pks: list[str] = []
             for fs in card.get("flagged_sessions") or []:
                 if not isinstance(fs, dict):
                     continue
@@ -1826,9 +1872,13 @@ class PrcV1Api:
                         prc_home=self._prc_home(),
                     )
                     imported_count += 1
-                    sid_imp = str((imp_res.get("source") or {}).get("source_id") or "")
+                    src_obj = imp_res.get("source") or {}
+                    sid_imp = str(src_obj.get("source_id") or "")
+                    pk_imp = str(src_obj.get("project_key") or "").strip()
                     if sid_imp:
                         imported_source_ids.append(sid_imp)
+                    if pk_imp and pk_imp != "UNSCOPED":
+                        imported_pks.append(pk_imp)
                 except (ValueError, PermissionError):
                     drifted_skipped += 1
                     continue
@@ -1843,14 +1893,16 @@ class PrcV1Api:
         except Exception:
             return _public_error(500, "import_confirmed_failed", "Failed to import confirmed audit sessions.")
 
+        resolved_pk = imported_pks[0] if (imported_pks and len(set(imported_pks)) == 1) else project_key
         st_d, dream_body = self._handle_dream({
-            "project_key": project_key,
+            "project_key": resolved_pk,
             "storage_mode": "prc_library" if library_mode else "repo_file",
             "include_source_ids": imported_source_ids,
         })
         if st_d != 200:
             return st_d, dream_body
         dream_body["imported_confirmed_sessions"] = imported_count
+        dream_body["resolved_project_key"] = resolved_pk
         return 200, dream_body
 
     def _handle_dream(self, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
@@ -1880,11 +1932,20 @@ class PrcV1Api:
                     ]
                 else:
                     scoped_runs = valid_runs
+                runs_pks_by_sha: dict[str, set[str]] = {}
+                for vr in valid_runs:
+                    vsha = str(vr.get("source_sha256") or "").strip()
+                    vpk = str(vr.get("project_key") or "").strip()
+                    if vsha and vpk and vpk != "UNSCOPED":
+                        runs_pks_by_sha.setdefault(vsha, set()).add(vpk)
                 confirmed_keys: set[tuple[str, str, str, str, str]] = set()
                 try:
                     for (pk, _sk, bsha, eid, fld, qsha), crec in self._audit_store().load_confirmations_map().items():
                         if crec.get("verdict") == "CONFIRMED_HUMAN_CORRECTION":
                             confirmed_keys.add((pk, bsha, eid, fld, qsha))
+                            # Cryptographically bind exact confirmed file SHA + event_id + quote_sha across refreshed project_key!
+                            for cur_pk in runs_pks_by_sha.get(bsha, ()):
+                                confirmed_keys.add((cur_pk, bsha, eid, fld, qsha))
                 except Exception:
                     confirmed_keys = set()
 
