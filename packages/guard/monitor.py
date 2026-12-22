@@ -603,12 +603,14 @@ def _is_turn_user_input(ev: dict[str, Any]) -> bool:
 def _short_file_leaf(raw_path: Any) -> str:
     if not isinstance(raw_path, str) or not raw_path.strip():
         return ""
-    norm = raw_path.replace("\\", "/").strip().rstrip("/")
-    parts = [p for p in norm.split("/") if p]
+    norm = raw_path.replace("\\", "/").strip().strip("\"'`").rstrip("/")
+    parts = [p.strip("\"'`") for p in norm.split("/") if p.strip("\"'`")]
     if not parts:
         return ""
     # Keep last 2 segments for clear context without leaking user home dir
     safe_parts = [p for p in parts if p.lower() not in ("users", "home")]
+    if not safe_parts:
+        return ""
     cand = "/".join(safe_parts[-2:]) if len(safe_parts) >= 2 else safe_parts[-1]
     return _sanitize_public_text(cand, 68)
 
