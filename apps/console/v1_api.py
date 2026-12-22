@@ -39,6 +39,8 @@ from packages.audit import (
 
 from packages.dreaming.bindings import ProjectBindingsStore
 from packages.dreaming.engine import run_dreaming_cycle
+from packages.dreaming.pruner import analyze_rule_gc, prune_stale_or_covered_buffer
+from packages.dreaming.reflector import build_local_cli_reflector
 from packages.dreaming.ledger import (
     EvolveLedgerStore,
     EvolveSecurityError,
@@ -96,6 +98,7 @@ _POST_ONLY_PATHS = frozenset({
     "/api/v1/evolve/bindings/unbind",
     "/api/v1/evolve/apply",
     "/api/v1/evolve/sync-repo",
+    "/api/v1/evolve/gc/execute",
     "/api/v1/evolve/undo",
     "/api/v1/evolve/ignore",
     "/api/v1/guard/worktrees",
@@ -209,6 +212,7 @@ class PrcV1Api:
         self._discovered_candidates: dict[str, dict[str, Any]] = {}
         self._guard_svc: GuardMonitorService | None = None
         self._guard_lock = threading.RLock()
+        self._reflector_runner_override: Any = None
 
     def _guard_service(self) -> GuardMonitorService:
         with self._guard_lock:
@@ -817,6 +821,7 @@ class PrcV1Api:
         active_lib_rules = [r for r in all_rules if r.get("status") == "ACTIVE" and r.get("storage_mode") == "prc_library"]
         global_lib_count = sum(1 for r in active_lib_rules if r.get("scope_mode") == "global" or not r.get("project_key"))
         project_lib_count = len(active_lib_rules) - global_lib_count
+        gc_report = analyze_rule_gc(store=store, rules_view=rules_view, project_key=selected_pk)
 
         return {
             "repo_configured": selected_repo_root is not None,
@@ -836,6 +841,7 @@ class PrcV1Api:
                 "project_rules_count": project_lib_count,
                 "total_active_rules": len(active_lib_rules),
             },
+            "gc": gc_report,
             "pending_proposals": pending_proposals,
             "rules": rules_view,
             "recurred_rules_count": sum(1 for r in rules_view if r.get("needs_revision")),
@@ -1072,6 +1078,8 @@ class PrcV1Api:
             return self._handle_apply(payload)
         if path == "/api/v1/evolve/sync-repo":
             return self._handle_evolve_sync_repo(payload)
+        if path == "/api/v1/evolve/gc/execute":
+            return self._handle_evolve_gc_execute(payload)
         if path == "/api/v1/evolve/undo":
             return self._handle_undo(payload)
         if path == "/api/v1/evolve/ignore":
@@ -1954,12 +1962,20 @@ class PrcV1Api:
                 except Exception:
                     confirmed_keys = set()
 
+                use_reflector = bool((payload or {}).get("use_reflector"))
+                reflector_fn = (
+                    build_local_cli_reflector(runner=self._reflector_runner_override)
+                    if use_reflector
+                    else None
+                )
                 res = run_dreaming_cycle(
                     runs=scoped_runs,
                     post_apply_sessions=audit_sessions,
                     store=store,
                     repo_root=target_repo,
-                    allow_remote_cli=False,
+                    semantic_synthesizer=reflector_fn,
+                    allow_remote_cli=use_reflector,
+                    strict_semantic=False,
                     manual_trigger=True,
                     valid_source_ids=valid_source_ids,
                     confirmed_event_keys=confirmed_keys,
@@ -2002,6 +2018,7 @@ class PrcV1Api:
                 "resolved_project_key": view_pk,
                 "cycle": {
                     "cycle_status": res.get("cycle_status"),
+                    "reflector_status": res.get("semantic_status") or "OFFLINE_DETERMINISTIC",
                     "processed_sources": res.get("processed_sources", 0),
                     "newly_gathered_signals": res.get("newly_gathered_signals", 0),
                     "buffered_signals_remaining": res.get("buffered_signals_remaining", 0),
@@ -2174,6 +2191,45 @@ class PrcV1Api:
                 "target_file": sync_ev["target_file"],
                 "evolve": evolve_state,
             }
+
+    def _handle_evolve_gc_execute(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Execute user-approved rule pruning / GC actions safely (Safe Undo + atomic buffer trim)."""
+        action = str(payload.get("action") or "").strip()
+        req_pk = str(payload.get("project_key") or "").strip() or None
+        if req_pk == "__all__":
+            req_pk = None
+        if action not in ("retire_rule", "prune_buffer"):
+            return _public_error(400, "invalid_gc_action", "action must be 'retire_rule' or 'prune_buffer'.")
+
+        if action == "retire_rule":
+            rid = str(payload.get("rule_id") or "").strip()
+            reason = str(payload.get("reason") or "superseded").strip()
+            if reason not in ("superseded", "recurred_ineffective", "manual"):
+                reason = "superseded"
+            if not rid:
+                return _public_error(400, "rule_id_required", "rule_id is required to retire a rule.")
+            return self._handle_undo({"rule_id": rid, "project_key": req_pk, "reason": reason})
+
+        with self._evolve_lock:
+            try:
+                ev_cur = self._public_evolve_state(project_key=req_pk)
+                removed = prune_stale_or_covered_buffer(
+                    store=self._store(),
+                    rules_view=ev_cur.get("rules") or [],
+                    project_key=req_pk,
+                )
+                ev_next = self._public_evolve_state(project_key=req_pk)
+                return 200, {
+                    "ok": True,
+                    "committed": True,
+                    "action": "prune_buffer",
+                    "removed_buffer_count": removed,
+                    "evolve": ev_next,
+                }
+            except EvolveSecurityError:
+                return _public_error(403, "evolve_security_rejected", "GC buffer prune rejected by security check.")
+            except Exception:
+                return _public_error(500, "gc_prune_failed", "Failed to prune stale buffer entries.")
 
     def _handle_undo(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         rule_id = str(payload.get("rule_id") or "").strip()

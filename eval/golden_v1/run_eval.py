@@ -155,6 +155,10 @@ STRICT_NEW_FILES = [
     # Direction 2 Phase 4a: Multi-Project Evolve Explicit Repo Binding & Safe Cross-Repo Isolation
     "packages/dreaming/bindings.py",
     "tests/test_d2_phase4_multi_project_evolve.py",
+    # Direction 2 Phase 4b: Dreaming v2 Lightweight Rule Pruning GC & Opt-In Offline Reflector
+    "packages/dreaming/pruner.py",
+    "packages/dreaming/reflector.py",
+    "tests/test_d2_phase4b_dreaming_v2.py",
 ]
 
 MODIFIED_LEGACY_FILES = [
