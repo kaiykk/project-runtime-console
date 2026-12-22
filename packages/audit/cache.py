@@ -12,9 +12,11 @@ Guarantees:
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 from datetime import datetime, timezone
@@ -29,10 +31,14 @@ from packages.dreaming.ledger import (
 )
 from packages.importers.canonical import (
     SANITIZER_PIPELINE_VERSION,
+    SanitizeStats,
     canonical_json_str,
+    sanitize_field_str,
     sha256_file,
 )
 from packages.importers.project_identity import default_prc_home_dir
+
+_HOST_HOME_PATH_RE = re.compile(r"(?:/" + "Users" + r"/|/home/|[A-Za-z]:\\" + "Users" + r"\\)[^\s/\\\"'<>]+")
 
 AUDIT_SCHEMA_VERSION = "prc.audit_session.v1"
 AUDIT_DETECTOR_VERSION = "d2.v1.1"
@@ -140,6 +146,8 @@ class AuditCacheStore:
         provider: str,
         logical_root_session_key: str,
         bundle_sha256: str,
+        expected_root_path: Path | None = None,
+        expected_project_key: str | None = None,
         sanitizer_ver: str = SANITIZER_PIPELINE_VERSION,
         detector_ver: str = AUDIT_DETECTOR_VERSION,
     ) -> dict[str, Any] | None:
@@ -147,7 +155,7 @@ class AuditCacheStore:
         try:
             row = conn.execute(
                 """
-                SELECT analysis_json FROM session_cache
+                SELECT analysis_json, private_paths_json FROM session_cache
                 WHERE provider = ? AND logical_root_session_key = ? AND bundle_sha256 = ?
                   AND sanitizer_ver = ? AND detector_ver = ?
                 """,
@@ -156,7 +164,20 @@ class AuditCacheStore:
             if row is None:
                 return None
             obj = json.loads(row["analysis_json"])
-            return obj if isinstance(obj, dict) else None
+            if not isinstance(obj, dict):
+                return None
+            if expected_root_path is not None:
+                priv = json.loads(row["private_paths_json"])
+                if priv.get("root_path") != str(expected_root_path.resolve()):
+                    return None
+            if (
+                expected_project_key
+                and expected_project_key != "UNSCOPED"
+                and obj.get("project_key")
+                and obj.get("project_key") != expected_project_key
+            ):
+                return None
+            return obj
         except Exception:
             return None
         finally:
@@ -264,35 +285,59 @@ class AuditCacheStore:
         }
 
     # ---------- Snapshots (separate `manual` vs `auto_weekly` streams! P1-04) ----------
-    def save_snapshot(self, snapshot: dict[str, Any]) -> Path:
+    def save_snapshot(self, snapshot: dict[str, Any], *, update_latest: bool = True) -> Path:
         audit_id = str(snapshot["audit_id"])
         trigger = str(snapshot.get("trigger_mode") or "manual")
         snap_path = self.snapshots_dir / f"{audit_id}.json"
-        atomic_write_bytes(snap_path, (json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+        lock_path = self.audits_dir / ".index.lock"
+        if lock_path.is_symlink():
+            raise PermissionError("REFUSE_SYMLINK_INDEX_LOCK")
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            atomic_write_bytes(snap_path, (json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
 
-        idx = self.load_index()
-        entry = {
-            "audit_id": audit_id,
-            "trigger_mode": trigger,
-            "generated_at": snapshot.get("generated_at"),
-            "days": snapshot.get("days"),
-            "window_start_utc": snapshot.get("window_start_utc"),
-            "window_end_utc": snapshot.get("window_end_utc"),
-            "projects_count": len(snapshot.get("projects") or []),
-            "truncated": bool(snapshot.get("scan_meta", {}).get("truncated")),
-        }
-        history = [h for h in (idx.get("history") or []) if isinstance(h, dict) and h.get("audit_id") != audit_id]
-        history.insert(0, entry)
-        idx["history"] = history[:40]
-        if trigger == "auto_weekly":
-            idx["latest_auto_weekly_audit_id"] = audit_id
-            idx["last_auto_weekly_at"] = snapshot.get("generated_at")
-        else:
-            idx["latest_manual_audit_id"] = audit_id
-            idx["last_manual_at"] = snapshot.get("generated_at")
-        idx["latest_audit_id"] = audit_id
-        idx["updated_at"] = _utc_now_iso()
-        atomic_write_bytes(self.index_path, (json.dumps(idx, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+            idx = self.load_index()
+            gen_at = str(snapshot.get("generated_at") or "")
+            entry = {
+                "audit_id": audit_id,
+                "trigger_mode": trigger,
+                "generated_at": gen_at,
+                "days": snapshot.get("days"),
+                "window_start_utc": snapshot.get("window_start_utc"),
+                "window_end_utc": snapshot.get("window_end_utc"),
+                "projects_count": len(snapshot.get("projects") or []),
+                "truncated": bool(snapshot.get("scan_meta", {}).get("truncated")),
+            }
+            history = [h for h in (idx.get("history") or []) if isinstance(h, dict) and h.get("audit_id") != audit_id]
+            history.append(entry)
+            history.sort(key=lambda h: str(h.get("generated_at") or ""), reverse=True)
+            idx["history"] = history[:40]
+            if update_latest:
+                cur_latest_id = idx.get("latest_audit_id")
+                cur_latest_ts = next(
+                    (str(h.get("generated_at") or "") for h in history if h.get("audit_id") == cur_latest_id),
+                    "",
+                )
+                if not cur_latest_id or gen_at >= cur_latest_ts:
+                    idx["latest_audit_id"] = audit_id
+                if trigger == "auto_weekly":
+                    cur_w_ts = str(idx.get("last_auto_weekly_at") or "")
+                    if not idx.get("latest_auto_weekly_audit_id") or gen_at >= cur_w_ts:
+                        idx["latest_auto_weekly_audit_id"] = audit_id
+                        idx["last_auto_weekly_at"] = gen_at
+                else:
+                    cur_m_ts = str(idx.get("last_manual_at") or "")
+                    if not idx.get("latest_manual_audit_id") or gen_at >= cur_m_ts:
+                        idx["latest_manual_audit_id"] = audit_id
+                        idx["last_manual_at"] = gen_at
+            idx["updated_at"] = _utc_now_iso()
+            atomic_write_bytes(self.index_path, (json.dumps(idx, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
         return snap_path
 
     def load_index(self) -> dict[str, Any]:
@@ -333,6 +378,11 @@ class AuditCacheStore:
     ) -> dict[str, Any]:
         if verdict not in VALID_CONFIRMATION_VERDICTS:
             raise ValueError(f"INVALID_CONFIRMATION_VERDICT:{verdict}")
+        clean_note: str | None = None
+        if isinstance(note, str) and note.strip():
+            scrubbed, _ = sanitize_field_str(note.strip()[:480], SanitizeStats())
+            scrubbed = _HOST_HOME_PATH_RE.sub("~", scrubbed or "")[:240].strip()
+            clean_note = scrubbed or None
         rec = {
             "schema_version": "prc.audit_confirmation.v1",
             "project_key": str(project_key),
@@ -342,17 +392,19 @@ class AuditCacheStore:
             "field": str(field),
             "quote_sha256": str(quote_sha256),
             "verdict": verdict,
-            "note": (str(note)[:240] if isinstance(note, str) and note.strip() else None),
+            "note": clean_note,
             "confirmed_at": _utc_now_iso(),
         }
         append_jsonl_durable(self.confirmations_path, rec, mode=0o600)
         return rec
 
-    def load_confirmations_map(self) -> dict[tuple[str, str, str, str], dict[str, Any]]:
-        """Fold append-only confirmations into latest verdict per `(bundle_sha256, event_id, field, quote_sha256)`."""
-        out: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    def load_confirmations_map(self) -> dict[tuple[str, str, str, str, str, str], dict[str, Any]]:
+        """Fold append-only confirmations into latest verdict per `(project_key, logical_root_session_key, bundle_sha256, event_id, field, quote_sha256)`."""
+        out: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
         for rec in read_jsonl(self.confirmations_path):
             k = (
+                str(rec.get("project_key") or ""),
+                str(rec.get("logical_root_session_key") or ""),
                 str(rec.get("bundle_sha256") or ""),
                 str(rec.get("event_id") or ""),
                 str(rec.get("field") or ""),

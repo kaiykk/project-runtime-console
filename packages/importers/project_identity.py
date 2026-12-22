@@ -14,6 +14,8 @@ Implements PRC v2 R04 (worktree-unified by `git_common_dir`, zero host-path leak
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import hmac
 import os
@@ -56,24 +58,42 @@ _ABS_PATH_EXTRACT_RE = re.compile(
 )
 
 
+_PRC_HOME_CTX: contextvars.ContextVar[Path | None] = contextvars.ContextVar("PRC_HOME_CTX", default=None)
+
+
+@contextlib.contextmanager
+def scoped_prc_home(prc_home: Path | None):
+    """Thread-safe context override for `default_prc_home_dir()` without mutating global `os.environ`."""
+    if prc_home is None:
+        yield
+        return
+    tok = _PRC_HOME_CTX.set(Path(prc_home).expanduser())
+    try:
+        yield
+    finally:
+        _PRC_HOME_CTX.reset(tok)
+
+
 def default_prc_home_dir() -> Path:
+    ctx_home = _PRC_HOME_CTX.get()
+    if ctx_home is not None:
+        return ctx_home
     env_home = os.environ.get("PRC_HOME")
     if env_home and env_home.strip():
         return Path(env_home).expanduser()
     return Path.home() / ".prc"
 
 
-def _load_or_create_salt(prc_home: Path | None = None) -> bytes:
-    """Return a durable local 32-byte random salt under `<prc_home>/identity.salt` (0600, symlink-safe)."""
+def _load_or_create_salt(prc_home: Path | None = None, *, read_only: bool = False) -> bytes:
+    """Return a durable local 32-byte random salt under `<prc_home>/identity.salt` (0600, symlink-safe).
+
+    When the salt file already exists, reads it directly without `mkdir`/`chmod` side effects.
+    When `read_only=True` and no salt exists yet, falls back to an in-memory salt without touching disk.
+    """
     home = (prc_home or default_prc_home_dir()).expanduser()
     try:
         if home.is_symlink():
             return hashlib.sha256(b"prc_fallback_ephemeral_salt_v1").digest()
-        home.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(home, 0o700)
-        except OSError:
-            pass
         salt_path = home / "identity.salt"
         if salt_path.is_symlink():
             return hashlib.sha256(b"prc_fallback_ephemeral_salt_v1").digest()
@@ -81,6 +101,13 @@ def _load_or_create_salt(prc_home: Path | None = None) -> bytes:
             raw = salt_path.read_bytes()
             if len(raw) >= 16:
                 return raw[:64]
+        if read_only:
+            return hashlib.sha256(b"prc_fallback_ephemeral_salt_v1").digest()
+        home.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(home, 0o700)
+        except OSError:
+            pass
         new_salt = secrets.token_bytes(32)
         fd, tmp = tempfile.mkstemp(prefix=".identity.salt.", suffix=".tmp", dir=str(home))
         try:
@@ -108,10 +135,26 @@ def _load_or_create_salt(prc_home: Path | None = None) -> bytes:
         return hashlib.sha256(b"prc_fallback_ephemeral_salt_v1").digest()
 
 
-def _hmac_project_key(canonical_basis: str, *, prc_home: Path | None = None) -> str:
-    salt = _load_or_create_salt(prc_home)
+def _hmac_project_key(canonical_basis: str, *, prc_home: Path | None = None, read_only: bool = False) -> str:
+    salt = _load_or_create_salt(prc_home, read_only=read_only)
     digest = hmac.new(salt, canonical_basis.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"proj_{digest[:16]}"
+
+
+def compute_worktree_fingerprint(repo_root: Path, *, prc_home: Path | None = None, read_only: bool = True) -> str:
+    """Compute a local opaque HMAC key uniquely identifying a specific Git worktree checkout."""
+    try:
+        basis = str(Path(repo_root).expanduser().resolve())
+    except OSError:
+        basis = _normalize_path_str(str(repo_root))
+    salt = _load_or_create_salt(prc_home, read_only=read_only)
+    digest = hmac.new(salt, f"worktree::{basis}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"wt_{digest[:16]}"
+
+
+def get_salt_fingerprint(prc_home: Path | None = None, *, read_only: bool = True) -> str:
+    salt = _load_or_create_salt(prc_home, read_only=read_only)
+    return hashlib.sha256(salt).hexdigest()[:8]
 
 
 def _find_git_common_root_readonly(start_dir: Path) -> tuple[Path, str] | None:
@@ -193,6 +236,7 @@ def resolve_project_identity(
     fallback_label: str | None = None,
     explicit_override: str | None = None,
     prc_home: Path | None = None,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """Resolve stable `(project_key, project_label, project_source)` with zero host-path leakage."""
     stats = SanitizeStats()
@@ -201,7 +245,7 @@ def resolve_project_identity(
         clean_ov = sanitize_project_id(explicit_override.strip(), stats)
         if clean_ov and clean_ov.lower() not in _PROVIDER_PLACEHOLDER_LABELS:
             return {
-                "project_key": _hmac_project_key(f"override::{clean_ov.lower()}", prc_home=prc_home),
+                "project_key": _hmac_project_key(f"override::{clean_ov}", prc_home=prc_home, read_only=read_only),
                 "project_label": clean_ov,
                 "project_source": "explicit_override",
                 "is_unscoped": False,
@@ -210,14 +254,14 @@ def resolve_project_identity(
     if isinstance(raw_cwd, str) and raw_cwd.strip():
         norm_raw = _normalize_path_str(raw_cwd)
         p = Path(norm_raw).expanduser()
-        # 1) Try read-only git_common_dir unification (merges main repo + worktrees!)
+        # 1) Try read-only git_common_dir unification (merges main repo + worktrees; preserves FS case!)
         git_hit = _find_git_common_root_readonly(p) if p.exists() else None
         if git_hit is not None:
             common_dir, repo_name = git_hit
             clean_label = sanitize_project_id(repo_name, stats)
             if clean_label and clean_label.lower() not in _GENERIC_DIR_NAMES:
                 return {
-                    "project_key": _hmac_project_key(f"git_common_dir::{str(common_dir).lower()}", prc_home=prc_home),
+                    "project_key": _hmac_project_key(f"git_common_dir::{str(common_dir)}", prc_home=prc_home, read_only=read_only),
                     "project_label": clean_label,
                     "project_source": "git_common_dir",
                     "is_unscoped": False,
@@ -234,7 +278,7 @@ def resolve_project_identity(
                     clean_label = sanitize_project_id(repo_name, stats)
                     if clean_label and clean_label.lower() not in _GENERIC_DIR_NAMES:
                         return {
-                            "project_key": _hmac_project_key(f"git_common_dir::{str(common_dir).lower()}", prc_home=prc_home),
+                            "project_key": _hmac_project_key(f"git_common_dir::{str(common_dir)}", prc_home=prc_home, read_only=read_only),
                             "project_label": clean_label,
                             "project_source": "git_common_dir",
                             "is_unscoped": False,
@@ -248,7 +292,9 @@ def resolve_project_identity(
         # Reject macOS Library / scratch / config system paths that are never user projects
         parts_low = [seg.lower() for seg in parts]
         if any(seg in ("library", ".codex", ".claude", ".gemini", ".dsh", ".prc", "chat-scratch", "agy-sessions") for seg in parts_low):
-            # Special exception: Codex worktree path `.../.codex/worktrees/<hash>/<repo_name>`
+            # Special exception: deleted Codex worktree `.../.codex/worktrees/<hash>/<repo_name>`
+            # Hash the full normalized worktree path (NOT bare repo name!) and mark as weak `provider_metadata`
+            # so two distinct repos sharing a name NEVER collide or gain write authority.
             if ".codex" in parts_low and "worktrees" in parts_low:
                 wt_idx = parts_low.index("worktrees")
                 if wt_idx + 2 < len(parts):
@@ -256,9 +302,9 @@ def resolve_project_identity(
                     clean_wt = sanitize_project_id(wt_repo, stats)
                     if clean_wt and clean_wt.lower() not in _GENERIC_DIR_NAMES and not _HEX_HASH_LEAF_RE.fullmatch(clean_wt):
                         return {
-                            "project_key": _hmac_project_key(f"codex_worktree_repo::{clean_wt.lower()}", prc_home=prc_home),
+                            "project_key": _hmac_project_key(f"codex_deleted_worktree::{norm_raw}", prc_home=prc_home, read_only=read_only),
                             "project_label": clean_wt,
-                            "project_source": "cwd_dir",
+                            "project_source": "provider_metadata",
                             "is_unscoped": False,
                         }
             return {
@@ -278,9 +324,9 @@ def resolve_project_identity(
         ):
             clean_label = sanitize_project_id(leaf, stats)
             if clean_label:
-                basis_path = str(p.resolve()).lower() if p.exists() else norm_raw.lower()
+                basis_path = str(p.resolve()) if p.exists() else norm_raw
                 return {
-                    "project_key": _hmac_project_key(f"cwd_dir::{basis_path}", prc_home=prc_home),
+                    "project_key": _hmac_project_key(f"cwd_dir::{basis_path}", prc_home=prc_home, read_only=read_only),
                     "project_label": clean_label,
                     "project_source": "cwd_dir",
                     "is_unscoped": False,
@@ -290,7 +336,7 @@ def resolve_project_identity(
         clean_fb = sanitize_project_id(fallback_label.strip(), stats)
         if clean_fb and clean_fb.lower() not in _GENERIC_DIR_NAMES and clean_fb.lower() not in _PROVIDER_PLACEHOLDER_LABELS:
             return {
-                "project_key": _hmac_project_key(f"provider_metadata::{clean_fb.lower()}", prc_home=prc_home),
+                "project_key": _hmac_project_key(f"provider_metadata::{clean_fb}", prc_home=prc_home, read_only=read_only),
                 "project_label": clean_fb,
                 "project_source": "provider_metadata",
                 "is_unscoped": False,

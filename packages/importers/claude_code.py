@@ -847,6 +847,8 @@ def import_claude_code(root_jsonl: Path, subagent_paths: list[Path] | None = Non
         "project_label": root_parsed["project_label"],
         "project_source": root_parsed["project_source"],
         "source_sha256": bundle_sha,
+        "root_sha256": root_sha,
+        "child_sha256s": {str(sp.resolve()): sub_sha for sp, _, sub_sha in sorted_subs},
         "integrity": bundle_integrity,
         "events": all_events,
     }

@@ -41,6 +41,7 @@ from packages.importers.canonical import (  # noqa: E402
     sanitize_field_str,
     sanitize_identifier,
     sanitize_project_id,
+    sha256_file,
 )
 from packages.importers.claude_code import import_claude_code  # noqa: E402
 from packages.importers.codex import import_codex  # noqa: E402
@@ -56,6 +57,7 @@ from packages.importers.project_identity import (  # noqa: E402
     extract_candidate_workspace_paths,
     resolve_project_from_candidates,
     resolve_project_identity,
+    scoped_prc_home,
 )
 from packages.importers.registry import PrcRegistry, sanitize_public_source  # noqa: E402
 
@@ -520,9 +522,14 @@ def _extract_dsh_header(path: Path) -> dict[str, Any] | None:
                 c = d.get("content")
                 if isinstance(c, list):
                     for blk in c:
-                        if isinstance(blk, dict) and isinstance(blk.get("text"), str) and blk["text"].strip():
+                        if not isinstance(blk, dict):
+                            continue
+                        if is_hidden_token(blk.get("type")) or blk.get("thought") is True:
+                            continue
+                        if isinstance(blk.get("text"), str) and blk["text"].strip():
                             preview = _clean_preview(blk["text"])
-                            break
+                            if preview:
+                                break
                 elif isinstance(c, str):
                     preview = _clean_preview(c)
         elif rt in ("assistant/message", "tool/call"):
@@ -562,15 +569,22 @@ def _extract_gemini_cli_header(path: Path) -> dict[str, Any] | None:
         proj = sanitize_project_id(path.parent.parent.name, SanitizeStats()) or proj
     preview = ""
     for m in doc["messages"]:
-        if isinstance(m, dict) and (as_clean_str(m.get("type")) or "").lower() == "user":
+        if not isinstance(m, dict) or is_hidden_token(m.get("type")):
+            continue
+        if (as_clean_str(m.get("type")) or "").lower() == "user":
             c = m.get("content")
             if isinstance(c, str):
                 preview = _clean_preview(c)
             elif isinstance(c, list):
                 for blk in c:
-                    if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                    if not isinstance(blk, dict):
+                        continue
+                    if is_hidden_token(blk.get("type")) or blk.get("thought") is True:
+                        continue
+                    if isinstance(blk.get("text"), str) and blk["text"].strip():
                         preview = _clean_preview(blk["text"])
-                        break
+                        if preview:
+                            break
             if preview:
                 break
 
@@ -670,6 +684,7 @@ def discover_recent_sessions(
     pi_dir: Path | None = None,
     prc_home: Path | None = None,
     project_filter: str | None = None,
+    meta_out: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Discover recent sessions across Codex, Claude Code, Antigravity/Orca, DSH, Gemini CLI, and Pi.
 
@@ -711,10 +726,17 @@ def discover_recent_sessions(
             return
         cid = _candidate_id(provider, root_path, child_paths)
         latest_iso = datetime.fromtimestamp(latest_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        try:
+            root_sha = sha256_file(root_path.resolve())
+            child_shas = {str(cp.resolve()): sha256_file(cp.resolve()) for cp in child_paths}
+        except OSError:
+            return
         internal_map[cid] = {
             "provider": provider,
             "root_path": root_path,
             "child_paths": child_paths,
+            "root_sha256": root_sha,
+            "child_sha256s": child_shas,
             "project_id": project_id,
             "session_id": session_id,
             "allowed_root": allowed_root,
@@ -833,6 +855,7 @@ def discover_recent_sessions(
                 total_bytes=total_bytes,
             )
 
+    agy_truncated_extra = 0
     # --- 3) Antigravity / Orca (`agy-sessions/**/transcript.jsonl`) ---
     agy_dir = (antigravity_dir if antigravity_dir is not None else default_antigravity_sessions_dir()).expanduser()
     if agy_dir.exists() and agy_dir.is_dir() and not agy_dir.is_symlink():
@@ -850,6 +873,7 @@ def discover_recent_sessions(
             except OSError:
                 continue
         agy_found.sort(reverse=True)
+        agy_truncated_extra = max(0, len(agy_found) - 40)
         for _, p in agy_found[:40]:
             hdr = _extract_antigravity_header(p)
             if hdr is None:
@@ -950,9 +974,17 @@ def discover_recent_sessions(
             )
 
     public_list.sort(key=lambda x: (x.get("mtime", 0), x.get("child_count", 0)), reverse=True)
-    for item in public_list:
+    total_found = len(public_list)
+    capped = public_list[:120]
+    for item in capped:
         item.pop("mtime", None)
-    return public_list[:120], internal_map
+    kept_ids = {item["candidate_id"] for item in capped}
+    trimmed_map = {k: v for k, v in internal_map.items() if k in kept_ids}
+    if isinstance(meta_out, dict):
+        meta_out["total_found"] = total_found + agy_truncated_extra
+        meta_out["returned_count"] = len(capped)
+        meta_out["truncated"] = (total_found > len(capped)) or (agy_truncated_extra > 0)
+    return capped, trimmed_map
 
 
 def import_discovered_bundle(
@@ -968,30 +1000,60 @@ def import_discovered_bundle(
 
     if root_path.is_symlink() or not root_path.is_file() or not root_path.resolve().is_relative_to(allowed_root):
         raise PermissionError("DISCOVERED_ROOT_OUTSIDE_ALLOWED_DIR")
+    expected_root_sha = entry.get("root_sha256")
+    if isinstance(expected_root_sha, str) and expected_root_sha:
+        if sha256_file(root_path.resolve()) != expected_root_sha:
+            raise ValueError("DISCOVERED_SOURCE_DRIFTED")
+
+    expected_child_shas = entry.get("child_sha256s") if isinstance(entry.get("child_sha256s"), dict) else {}
     verified_children: list[Path] = []
     for cp in child_paths:
         if cp.is_symlink() or not cp.is_file() or not cp.resolve().is_relative_to(allowed_root):
-            continue
+            raise FileNotFoundError("DISCOVERED_CHILD_MISSING_OR_OUTSIDE_ROOT")
+        cp_real = cp.resolve()
+        exp_csha = expected_child_shas.get(str(cp_real))
+        if isinstance(exp_csha, str) and exp_csha and sha256_file(cp_real) != exp_csha:
+            raise ValueError("DISCOVERED_CHILD_DRIFTED")
         verified_children.append(cp)
 
-    if provider == "codex":
-        res = import_codex(root_path, verified_children)
-    elif provider == "claude_code":
-        res = import_claude_code(root_path, verified_children)
-    elif provider == "antigravity":
-        res = import_antigravity(root_path, verified_children)
-    elif provider == "dsh":
-        res = import_dsh(root_path, verified_children)
-    elif provider == "gemini_cli":
-        res = import_gemini_cli(root_path, verified_children)
-    elif provider == "pi":
-        res = import_pi_session(root_path, verified_children)
-    else:
-        raise ValueError(f"UNSUPPORTED_DISCOVERED_PROVIDER:{provider}")
+    with scoped_prc_home(prc_home):
+        if provider == "codex":
+            res = import_codex(root_path, verified_children)
+        elif provider == "claude_code":
+            res = import_claude_code(root_path, verified_children)
+        elif provider == "antigravity":
+            res = import_antigravity(root_path, verified_children)
+        elif provider == "dsh":
+            res = import_dsh(root_path, verified_children)
+        elif provider == "gemini_cli":
+            res = import_gemini_cli(root_path, verified_children)
+        elif provider == "pi":
+            res = import_pi_session(root_path, verified_children)
+        else:
+            raise ValueError(f"UNSUPPORTED_DISCOVERED_PROVIDER:{provider}")
 
     events = res.get("events") or []
     if events and all(isinstance(ev, dict) and ev.get("type") == "unknown_event" for ev in events):
         raise ValueError("ALL_EVENTS_UNKNOWN_FORMAT_MISMATCH")
+
+    # Post-parse SHA-256 & project_key binding against exact bytes actually parsed (defeats A->B TOCTOU on single AND parent+child bundles! P0-03)
+    expected_bundle_sha = entry.get("expected_bundle_sha256")
+    if isinstance(expected_bundle_sha, str) and expected_bundle_sha:
+        if res.get("source_sha256") != expected_bundle_sha:
+            raise ValueError("DISCOVERED_SOURCE_DRIFTED_DURING_READ")
+    if isinstance(expected_root_sha, str) and expected_root_sha:
+        parsed_root_sha = res.get("root_sha256") or (res.get("source_sha256") if not verified_children else None)
+        if parsed_root_sha != expected_root_sha:
+            raise ValueError("DISCOVERED_SOURCE_DRIFTED_DURING_READ")
+    if expected_child_shas:
+        parsed_child_shas = res.get("child_sha256s") if isinstance(res.get("child_sha256s"), dict) else {}
+        for cp_key, exp_csha in expected_child_shas.items():
+            if isinstance(exp_csha, str) and exp_csha and parsed_child_shas.get(cp_key) != exp_csha:
+                raise ValueError("DISCOVERED_CHILD_DRIFTED_DURING_READ")
+    expected_pk = entry.get("expected_project_key")
+    if isinstance(expected_pk, str) and expected_pk and expected_pk != "UNSCOPED":
+        if res.get("project_key") != expected_pk:
+            raise PermissionError("DISCOVERED_PROJECT_MISMATCH")
 
     # Respect importer's resolved `project_id` & never overwrite unscoped with provider placeholders! (P0-03)
     entry_proj = entry.get("project_id")

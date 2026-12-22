@@ -26,7 +26,11 @@ from typing import Any
 
 from packages.dreaming.ledger import atomic_write_bytes, ensure_secure_prc_dir
 from packages.importers.canonical import _find_privacy_leaks
-from packages.importers.project_identity import resolve_project_identity
+from packages.importers.project_identity import (
+    compute_worktree_fingerprint,
+    get_salt_fingerprint,
+    resolve_project_identity,
+)
 from packages.importers.registry import default_prc_home
 
 PIN_SCHEMA_VERSION = "prc.guard_pin.v1"
@@ -113,6 +117,23 @@ def _git_head_sha(repo_root: Path) -> str | None:
     return None
 
 
+def _git_root_commit_sha(repo_root: Path) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-list", "--max-parents=0", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if re.fullmatch(r"[0-9a-fA-F]{7,40}", ln.strip())]
+        if proc.returncode == 0 and lines:
+            return lines[0]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
 def _hash_pinned_repo_file(repo_real: Path, rel_path: str) -> str:
     norm = normalize_rel_path(rel_path)
     if norm is None:
@@ -167,7 +188,9 @@ def create_task_pin(
         raise ValueError("INVALID_REPO_ROOT")
     root_real = root.resolve()
 
-    ident = resolve_project_identity(raw_cwd=str(root_real), prc_home=prc_home)
+    ident = resolve_project_identity(raw_cwd=str(root_real), prc_home=prc_home, read_only=True)
+    salt_fp = get_salt_fingerprint(prc_home=prc_home, read_only=True)
+    worktree_key = compute_worktree_fingerprint(root_real, prc_home=prc_home, read_only=True)
 
     # Pin EVERY declared reference & immutable file fail-closed!
     pinned: list[dict[str, Any]] = []
@@ -222,6 +245,9 @@ def create_task_pin(
         "project_key": ident["project_key"],
         "project_label": ident.get("project_label"),
         "project_source": ident.get("project_source"),
+        "worktree_key": worktree_key,
+        "identity_salt_fp": salt_fp,
+        "repo_root_commit": _git_root_commit_sha(root_real),
         "base_commit": _git_head_sha(root_real),
         "goal_outcome": goal_outcome.strip()[:240],
         "baseline_refs": pinned,
@@ -253,7 +279,7 @@ def validate_task_pin(pin: Any) -> None:
         raise ValueError("PRIVACY_LEAK_IN_PIN")
 
 
-def save_task_pin(pin: dict[str, Any], *, prc_home: Path | None = None) -> Path:
+def save_task_pin(pin: dict[str, Any], *, prc_home: Path | None = None, exclusive: bool = False) -> Path:
     """Atomically store Task Pin out-of-band at `~/.prc/guards/<project_key>/<pin_id>.json` (0600)."""
     validate_task_pin(pin)
     base_home = prc_home if prc_home is not None else default_prc_home()
@@ -264,7 +290,23 @@ def save_task_pin(pin: dict[str, Any], *, prc_home: Path | None = None) -> Path:
     target = guard_dir / f"{pin['pin_id']}.json"
     if target.is_symlink():
         raise PermissionError("REFUSE_SYMLINK_PIN")
-    atomic_write_bytes(target, (json.dumps(pin, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+    payload = (json.dumps(pin, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if exclusive:
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(target, 0o600)
+        except Exception:
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
+            raise
+        return target
+    atomic_write_bytes(target, payload, mode=0o600)
     return target
 
 

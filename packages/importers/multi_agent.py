@@ -139,10 +139,54 @@ def read_zstd_bytes_bounded(path: Path, *, max_bytes: int = MAX_DECOMPRESSED_BYT
         return bytes(out), file_sha
 
 
+def _strip_hidden_reasoning_recursive(obj: Any, stats: SanitizeStats, depth: int = 0) -> Any:
+    """Recursively strip hidden reasoning blocks (`thought: true` or hidden token type/keys) from nested payloads (P0-06)."""
+    if depth > 16:
+        return None
+    if isinstance(obj, list):
+        out_list: list[Any] = []
+        for item in obj:
+            if isinstance(item, dict):
+                bt = as_clean_str(item.get("type")) or ""
+                if is_hidden_token(bt) or item.get("thought") is True:
+                    stats.omitted_hidden_reasoning += 1
+                    continue
+            cleaned = _strip_hidden_reasoning_recursive(item, stats, depth + 1)
+            if cleaned is not None:
+                out_list.append(cleaned)
+        return out_list
+    if isinstance(obj, dict):
+        bt = as_clean_str(obj.get("type")) or ""
+        if is_hidden_token(bt) or obj.get("thought") is True:
+            stats.omitted_hidden_reasoning += 1
+            return None
+        out_dict: dict[str, Any] = {}
+        for k, v in obj.items():
+            if is_hidden_token(k):
+                if v not in (None, "", [], {}):
+                    stats.omitted_hidden_reasoning += 1
+                continue
+            out_dict[k] = _strip_hidden_reasoning_recursive(v, stats, depth + 1)
+        return out_dict
+    return obj
+
+
 def _extract_text_blocks(content: Any, stats: SanitizeStats) -> str:
-    """Extract non-hidden visible text from string or block-list content, counting hidden reasoning blocks."""
+    """Extract non-hidden visible text from string, block-list, or nested dict content, counting hidden reasoning blocks."""
     if isinstance(content, str):
         return content
+    if isinstance(content, dict):
+        cleaned = _strip_hidden_reasoning_recursive(content, stats)
+        if not isinstance(cleaned, dict):
+            return ""
+        if isinstance(cleaned.get("text"), str) and cleaned["text"].strip():
+            return cleaned["text"]
+        for k in ("parts", "content", "output", "result"):
+            if k in cleaned and cleaned[k] is not None:
+                sub = _extract_text_blocks(cleaned[k], stats)
+                if sub:
+                    return sub
+        return ""
     if not isinstance(content, list):
         return ""
     parts: list[str] = []
@@ -153,12 +197,16 @@ def _extract_text_blocks(content: Any, stats: SanitizeStats) -> str:
         if not isinstance(blk, dict):
             continue
         bt = as_clean_str(blk.get("type")) or ""
-        if is_hidden_token(bt):
+        if is_hidden_token(bt) or blk.get("thought") is True:
             stats.omitted_hidden_reasoning += 1
             continue
         txt = blk.get("text") if isinstance(blk.get("text"), str) else blk.get("content")
         if isinstance(txt, str) and txt.strip():
             parts.append(txt)
+        elif isinstance(blk.get("parts"), list):
+            sub = _extract_text_blocks(blk["parts"], stats)
+            if sub:
+                parts.append(sub)
     return "\n".join(parts)
 
 
@@ -1034,7 +1082,14 @@ def import_gemini_cli(root_path: Path, child_paths: list[Path] | None = None) ->
                     ordinal += 1
                     res_val = tc.get("result")
                     has_res = res_val is not None
-                    res_txt = _extract_text_blocks(res_val, rec_stats) if isinstance(res_val, (str, list)) else json.dumps(res_val, ensure_ascii=False) if has_res else ""
+                    tc_stats = SanitizeStats()
+                    if isinstance(res_val, (str, list)):
+                        res_txt = _extract_text_blocks(res_val, tc_stats)
+                    elif has_res:
+                        clean_res_val = _strip_hidden_reasoning_recursive(res_val, tc_stats)
+                        res_txt = json.dumps(clean_res_val, ensure_ascii=False) if clean_res_val is not None else ""
+                    else:
+                        res_txt = ""
                     st_str = (as_clean_str(tc.get("status")) or "").lower()
                     if st_str in ("error", "failed", "cancelled") or (res_txt and _detect_error_from_text(res_txt)):
                         is_err: bool | None = True
@@ -1069,7 +1124,8 @@ def import_gemini_cli(root_path: Path, child_paths: list[Path] | None = None) ->
                         },
                         verification_status=verif_st,
                         line=m_idx,
-                        verbatim_fields=["result_text"] if res_txt else [],
+                        verbatim_fields=["result_text"] if (res_txt and tc_stats.omitted_hidden_reasoning == 0) else [],
+                        extra_stats=tc_stats,
                         source_sha256=root_sha,
                     ))
                     ordinal += 1
@@ -1245,7 +1301,7 @@ def import_pi_session(root_path: Path, child_paths: list[Path] | None = None) ->
                     if not isinstance(blk, dict):
                         continue
                     bt = as_clean_str(blk.get("type")) or ""
-                    if is_hidden_token(bt):
+                    if is_hidden_token(bt) or blk.get("thought") is True:
                         rec_stats.omitted_hidden_reasoning += 1
                         continue
                     if bt == "text" and isinstance(blk.get("text"), str) and blk["text"].strip():

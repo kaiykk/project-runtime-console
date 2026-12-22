@@ -20,6 +20,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from packages.importers.canonical import _find_privacy_leaks, canonical_json_str, is_hidden_token
+from packages.importers.project_identity import (
+    compute_worktree_fingerprint,
+    resolve_project_identity,
+)
 from packages.projection.trace import get_event_field_text, get_event_line, resolve_verbatim_anchor
 from packages.projection.work import _detect_l1_strategy_loop
 
@@ -168,11 +172,55 @@ def resolve_raw_event_provenance(matched_event: dict[str, Any]) -> str:
     return "DISALLOWED_EVENT_TYPE"
 
 
+_XML_WRAPPER_LINE_RE = re.compile(
+    r"^(?:</?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY|SYSTEM_MESSAGE|turn_aborted|environment_context|permissions instructions)[^>]*>|The current local time is:.*|---+)$",
+    re.I,
+)
+_XML_INLINE_TAG_RE = re.compile(
+    r"</?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY)[^>]*>",
+    re.I,
+)
+
+
+def extract_meaningful_verbatim_quote(
+    txt: str,
+    *,
+    matched_hints: tuple[str, ...] = (),
+    max_len: int = 160,
+) -> str:
+    """Shared SSOT verbatim quote extractor used identically by Audit (`triage.py`) and Dreaming (`engine.py`)."""
+    substantive_lines: list[str] = []
+    for raw_ln in txt.splitlines():
+        s = raw_ln.strip()
+        if not s or _XML_WRAPPER_LINE_RE.fullmatch(s):
+            continue
+        cleaned = _XML_INLINE_TAG_RE.sub("", s).strip()
+        if not cleaned:
+            continue
+        cand = cleaned if cleaned in txt else s
+        substantive_lines.append(cand)
+
+    if matched_hints:
+        for ln in substantive_lines:
+            low_ln = ln.lower()
+            if any(h in low_ln or h in ln for h in matched_hints):
+                return ln[:max_len]
+    if substantive_lines:
+        return substantive_lines[0][:max_len]
+    return txt.strip().splitlines()[0][:max_len]
+
+
+def _quote_sha_norm(quote: str) -> str:
+    # Shared SSOT 16-char normalized quote SHA across Audit (`triage.py`) and Dreaming (`engine.py`) (P1-10)
+    return hashlib.sha256(" ".join((quote or "").split()).encode("utf-8")).hexdigest()[:16]
+
+
 def validate_evolve_proposal_l1(
     *,
     evidence_cluster: list[dict[str, Any]],
     candidate_proposal: dict[str, Any],
     existing_rules: list[str] | None = None,
+    confirmed_event_keys: set[tuple[str, str, str, str, str]] | None = None,
 ) -> dict[str, Any]:
     """Unified L1 Safety, Allowlist, Verbatim-Anchor, Provenance & Hygiene gate for PR-3 Evolve."""
     target_file = candidate_proposal.get("target_file")
@@ -241,7 +289,19 @@ def validate_evolve_proposal_l1(
 
         eff_prov = resolve_raw_event_provenance(matched_ev)
         if eff_prov not in allowed_provenances:
-            return {"should_propose": False, "reject_code": "QUARANTINE_NON_USER_DIRECTIVE"}
+            ev_pk = str(e.get("project_key") or "").strip()
+            ev_bsha = str(e.get("source_sha256") or "").strip()
+            ev_id_m = str(matched_ev.get("event_id") or "")
+            if (
+                confirmed_event_keys
+                and matched_ev.get("type") == "user_input"
+                and ev_pk
+                and ev_bsha
+                and (ev_pk, ev_bsha, ev_id_m, anchor_res["field"], _quote_sha_norm(quote)) in confirmed_event_keys
+            ):
+                eff_prov = "VERIFIED_HUMAN"
+            else:
+                return {"should_propose": False, "reject_code": "QUARANTINE_NON_USER_DIRECTIVE"}
         if eff_prov == "VERIFIED_HUMAN" and any(p.search(full_field_val) for p in _RELAY_PATTERNS):
             return {"should_propose": False, "reject_code": "QUARANTINE_NON_USER_DIRECTIVE"}
 
@@ -292,11 +352,18 @@ def extract_friction_signals_from_run(
     project_id: str | None,
     events: list[dict[str, Any]],
     captured_at: str | None = None,
+    project_key: str | None = None,
+    project_source: str | None = None,
+    source_sha256: str | None = None,
+    confirmed_event_keys: set[tuple[str, str, str, str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Phase 2 (Gather): Extract verbatim-anchored friction signals strictly bound to raw provenance."""
     ts_str = captured_at or _utc_iso()
     signals: list[dict[str, Any]] = []
     seen_local: set[tuple[str, str]] = set()
+    eff_project_key = str(project_key or "").strip() or None
+    eff_project_source = str(project_source or "").strip() or None
+    eff_source_sha = str(source_sha256 or "").strip() or None
 
     def _add(
         cluster_key: str,
@@ -317,7 +384,16 @@ def extract_friction_signals_from_run(
             return
         prov = resolve_raw_event_provenance(ev)
         if prov not in ("VERIFIED_HUMAN", "DETERMINISTIC_TOOL_ERROR"):
-            return
+            if (
+                confirmed_event_keys
+                and ev.get("type") == "user_input"
+                and eff_project_key
+                and eff_source_sha
+                and (eff_project_key, eff_source_sha, ev_id, field, _quote_sha_norm(quote)) in confirmed_event_keys
+            ):
+                prov = "VERIFIED_HUMAN"
+            else:
+                return
         full_val = get_event_field_text(ev, field) or quote
         # Scan ENTIRE raw field text BEFORE accepting truncated quote! (PR3-R1-P1-03)
         if _find_privacy_leaks(full_val):
@@ -334,9 +410,12 @@ def extract_friction_signals_from_run(
         seen_local.add(dedup)
         signals.append({
             "source_id": source_id,
+            "source_sha256": eff_source_sha,
             "session_id": eff_sid,
             "run_id": run_id,
             "project_id": project_id,
+            "project_key": eff_project_key,
+            "project_source": eff_project_source,
             "event_id": ev_id,
             "cluster_key": cluster_key,
             "target_file": target_file,
@@ -353,6 +432,10 @@ def extract_friction_signals_from_run(
     # 1) Deterministic tool_end path-guessing errors (`no_such_file`)
     for ev in events:
         if not isinstance(ev, dict) or is_hidden_token(ev.get("type")):
+            continue
+        # Never extract repo rules from UNRESOLVED/unconfirmed foreign subagent transcripts! (P0-02)
+        ev_lin = ev.get("lineage")
+        if isinstance(ev_lin, dict) and str(ev_lin.get("link_strength") or "").upper() == "UNRESOLVED":
             continue
         ev_type = ev.get("type")
         pl = ev.get("payload") if isinstance(ev.get("payload"), dict) else ev
@@ -376,14 +459,19 @@ def extract_friction_signals_from_run(
             low = txt.lower()
             for ckey, tgt, det, dlines, hints in _HUMAN_CORRECTION_HINTS:
                 if any(h in low or h in txt for h in hints):
-                    q = txt.strip().splitlines()[0][:140]
+                    q = extract_meaningful_verbatim_quote(txt, matched_hints=tuple(hints), max_len=160)
                     _add(f"human:{ckey}", tgt, det, dlines, ev, "text", q)
                     break
 
-    # 2) Deterministic repeated strategy loop (same agent >=3 identical failures)
-    loop = _detect_l1_strategy_loop(events)
+    # 2) Deterministic repeated strategy loop (same agent >=3 identical failures; exclude UNRESOLVED foreign subagents! P0-02)
+    trusted_events = [
+        ev for ev in events
+        if isinstance(ev, dict)
+        and not (isinstance(ev.get("lineage"), dict) and str(ev["lineage"].get("link_strength") or "").upper() == "UNRESOLVED")
+    ]
+    loop = _detect_l1_strategy_loop(trusted_events)
     if loop is not None and loop.get("anchor_line") and loop.get("anchor_quote"):
-        ev_loop = next((e for e in events if isinstance(e, dict) and get_event_line(e) == loop["anchor_line"]), None)
+        ev_loop = next((e for e in trusted_events if isinstance(e, dict) and get_event_line(e) == loop["anchor_line"]), None)
         if ev_loop is not None:
             _add(
                 "det:repeated_strategy_loop",
@@ -518,6 +606,8 @@ def run_dreaming_cycle(
     now: datetime | None = None,
     manual_trigger: bool = True,
     fail_before_commit_hook: Callable[[], None] | None = None,
+    valid_source_ids: set[str] | None = None,
+    confirmed_event_keys: set[tuple[str, str, str, str, str]] | None = None,
 ) -> dict[str, Any]:
     """Execute 4-phase offline Dreaming (`Orient -> Gather -> Consolidate+Eval -> Audit`).
 
@@ -541,14 +631,31 @@ def run_dreaming_cycle(
             now_iso=now_iso,
             manual_trigger=manual_trigger,
             fail_before_commit_hook=fail_before_commit_hook,
+            valid_source_ids=valid_source_ids,
+            confirmed_event_keys=confirmed_event_keys,
         )
 
 
-def _source_state_fingerprint(run: dict[str, Any]) -> dict[str, Any]:
+def _source_state_fingerprint(
+    run: dict[str, Any],
+    confirmed_event_keys: set[tuple[str, str, str, str, str]] | None = None,
+) -> dict[str, Any]:
     evs = run.get("events") or []
     last_eid = str(evs[-1].get("event_id") or "") if (evs and isinstance(evs[-1], dict)) else ""
     digest = hashlib.sha256(canonical_json_str([e.get("event_id") or idx for idx, e in enumerate(evs) if isinstance(e, dict)]).encode("utf-8")).hexdigest()[:16]
-    return {"event_count": len(evs), "last_event_id": last_eid, "events_digest": digest}
+    fp: dict[str, Any] = {"event_count": len(evs), "last_event_id": last_eid, "events_digest": digest}
+    if confirmed_event_keys:
+        r_pk = str(run.get("project_key") or "").strip()
+        r_sha = str(run.get("source_sha256") or "").strip()
+        if r_pk and r_sha:
+            matched_conf = sorted(
+                (eid, fld, qsha)
+                for (cpk, csha, eid, fld, qsha) in confirmed_event_keys
+                if cpk == r_pk and csha == r_sha
+            )
+            if matched_conf:
+                fp["confirmed_digest"] = hashlib.sha256(canonical_json_str(matched_conf).encode("utf-8")).hexdigest()[:16]
+    return fp
 
 
 def _run_dreaming_cycle_locked(
@@ -565,6 +672,8 @@ def _run_dreaming_cycle_locked(
     now_iso: str,
     manual_trigger: bool,
     fail_before_commit_hook: Callable[[], None] | None,
+    valid_source_ids: set[str] | None = None,
+    confirmed_event_keys: set[tuple[str, str, str, str, str]] | None = None,
 ) -> dict[str, Any]:
     # Phase 1 · Orient: load watermark, proposals (for crash-recovery dedupe), buffer (prune >30d TTL), active rules, ignore history
     if store.watermark_path.exists() and not store.watermark_path.is_symlink():
@@ -590,9 +699,9 @@ def _run_dreaming_cycle_locked(
         sid_src = str(r.get("source_id") or "").strip()
         if not sid_src:
             continue
-        fp = _source_state_fingerprint(r)
+        fp = _source_state_fingerprint(r, confirmed_event_keys=confirmed_event_keys)
         if sid_src in processed_states:
-            # Re-process cleanly if a previously seen source gained new appended events! (PR3-R1-P1-02)
+            # Re-process cleanly if a previously seen source gained new appended events OR new user confirmations! (PR3-R1-P1-02 / P1-10)
             if processed_states[sid_src] != fp:
                 unprocessed_runs.append(r)
         elif sid_src not in legacy_processed:
@@ -618,6 +727,7 @@ def _run_dreaming_cycle_locked(
     cutoff = cur_now - timedelta(days=BUFFER_TTL_DAYS)
     existing_buf_raw = read_jsonl(store.buffer_path)
     buf_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    quarantined_buf_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     pruned_ttl = 0
     for item in existing_buf_raw:
         cap_dt = _parse_iso(item.get("captured_at"))
@@ -627,23 +737,31 @@ def _run_dreaming_cycle_locked(
         k = (str(item.get("source_id") or ""), str(item.get("event_id") or ""))
         # Crash recovery: skip buffer items already committed into durable proposals.json (PR3-R1-P0-03)
         if k[0] and k[1] and k not in committed_prop_ev_keys:
-            buf_by_key[k] = item
+            if valid_source_ids is not None and k[0] not in valid_source_ids:
+                # Hold aside strictly in memory (zero temp file overwrite/restore race! P0-07)
+                quarantined_buf_by_key[k] = item
+            else:
+                buf_by_key[k] = item
 
-    # Phase 2 · Gather: extract signals from unprocessed runs, apply TTL filter on NEW signals too, and deduplicate! (PR3-R1-P1-02)
+    # Phase 2 · Gather: extract signals from unprocessed runs, apply TTL filter on NEW signals too, and deduplicate!
     newly_gathered = 0
     newly_processed_fps: dict[str, dict[str, Any]] = {}
     for run in unprocessed_runs:
         sid_src = str(run.get("source_id") or "").strip()
         if not sid_src:
             continue
-        newly_processed_fps[sid_src] = _source_state_fingerprint(run)
+        newly_processed_fps[sid_src] = _source_state_fingerprint(run, confirmed_event_keys=confirmed_event_keys)
         sigs = extract_friction_signals_from_run(
             source_id=sid_src,
             session_id=str(run.get("session_id") or sid_src),
             run_id=str(run.get("run_id") or sid_src),
             project_id=run.get("project_id"),
+            project_key=run.get("project_key"),
+            project_source=run.get("project_source"),
+            source_sha256=run.get("source_sha256"),
             events=run.get("events") or [],
             captured_at=run.get("captured_at") or now_iso,
+            confirmed_event_keys=confirmed_event_keys,
         )
         for sig in sigs:
             cap_dt = _parse_iso(sig.get("captured_at"))
@@ -655,30 +773,43 @@ def _run_dreaming_cycle_locked(
                 buf_by_key[k] = sig
                 newly_gathered += 1
 
-    # Phase 3 · Consolidate + L1 Eval Gate
-    clusters: dict[str, list[dict[str, Any]]] = {}
+    # Phase 3 · Consolidate + L1 Eval Gate (partitioned strictly by project scope to prevent cross-repo merging! P0-02)
+    target_repo_pk: str | None = None
+    target_repo_source: str | None = None
+    target_wt_key: str | None = None
+    if repo_root is not None:
+        r_ident = resolve_project_identity(raw_cwd=str(repo_root), prc_home=store._raw_prc_home, read_only=True)
+        target_repo_pk = str(r_ident.get("project_key") or "UNSCOPED")
+        target_repo_source = str(r_ident.get("project_source") or "unscoped")
+        target_wt_key = compute_worktree_fingerprint(repo_root, prc_home=store._raw_prc_home, read_only=True)
+
+    clusters: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for sig in buf_by_key.values():
         ck = str(sig.get("cluster_key") or "unknown")
-        clusters.setdefault(ck, []).append(sig)
+        pscope = str(sig.get("project_key") or sig.get("project_id") or "UNSCOPED")
+        clusters.setdefault((pscope, ck), []).append(sig)
 
     existing_rules = list(existing_rules_override) if existing_rules_override is not None else _read_existing_instruction_lines(repo_root)
     eff_rules = store.load_effective_rules()
     for r_entry in eff_rules.values():
         if r_entry.get("status") == "ACTIVE":
+            if target_repo_pk and r_entry.get("target_project_key") and r_entry.get("target_project_key") != target_repo_pk:
+                continue
             existing_rules.extend(r_entry.get("rule_lines") or [])
 
     ignored_hashes = {rec.get("proposal_hash") for rec in read_jsonl(store.ignore_path) if isinstance(rec.get("proposal_hash"), str)}
 
-    # Optional Stage-2 semantic synthesizer ONLY for clusters meeting >=2 distinct sessions
-    qualifying_keys: list[str] = []
+    qualifying_keys: list[tuple[str, str]] = []
     sem_inputs: list[dict[str, Any]] = []
-    for ck in sorted(clusters.keys()):
-        items = clusters[ck]
+    for scope_ck in sorted(clusters.keys()):
+        pscope, ck = scope_ck
+        items = clusters[scope_ck]
         sess_set = {str(x.get("session_id") or "") for x in items if x.get("session_id")}
         if len(sess_set) >= 2:
-            qualifying_keys.append(ck)
+            qualifying_keys.append(scope_ck)
             sem_inputs.append({
                 "cluster_id": ck,
+                "project_scope": pscope,
                 "target_file": items[0].get("target_file") or "AGENTS.md",
                 "quotes": [str(x.get("quote") or "")[:200] for x in items[:6]],
             })
@@ -702,11 +833,37 @@ def _run_dreaming_cycle_locked(
     rejected_candidates: list[dict[str, Any]] = []
     consumed_buffer_keys: set[tuple[str, str]] = set()
 
-    for ck in qualifying_keys:
-        items = sorted(clusters[ck], key=lambda x: (str(x.get("session_id") or ""), str(x.get("event_id") or "")))
+    for scope_ck in qualifying_keys:
+        pscope, ck = scope_ck
+        items = sorted(clusters[scope_ck], key=lambda x: (str(x.get("session_id") or ""), str(x.get("event_id") or "")))
+        item_pks = {str(x.get("project_key")) for x in items if isinstance(x.get("project_key"), str) and x.get("project_key") and x.get("project_key") != "UNSCOPED"}
+        item_psrcs = {str(x.get("project_source") or "") for x in items}
+        cluster_pk = next(iter(item_pks)) if len(item_pks) == 1 else None
+        if target_repo_pk == "UNSCOPED" and cluster_pk:
+            rejected_candidates.append({
+                "cluster_key": ck,
+                "target_file": str(items[0].get("target_file") or "AGENTS.md"),
+                "reject_code": "CROSS_REPO_SCOPE_MISMATCH",
+            })
+            continue
+        if target_repo_pk and target_repo_pk != "UNSCOPED":
+            # For concrete Git repos, strictly require matching `cluster_pk == target_repo_pk` (block UNSCOPED/missing keys too! P0-02)
+            if target_repo_source == "git_common_dir" and cluster_pk != target_repo_pk:
+                rejected_candidates.append({
+                    "cluster_key": ck,
+                    "target_file": str(items[0].get("target_file") or "AGENTS.md"),
+                    "reject_code": "CROSS_REPO_SCOPE_MISMATCH",
+                })
+                continue
+            if cluster_pk and cluster_pk != target_repo_pk and item_psrcs != {"explicit_override"}:
+                rejected_candidates.append({
+                    "cluster_key": ck,
+                    "target_file": str(items[0].get("target_file") or "AGENTS.md"),
+                    "reject_code": "CROSS_REPO_SCOPE_MISMATCH",
+                })
+                continue
         sem_row = sem_map.get(ck) if isinstance(sem_map.get(ck), dict) else None
         if strict_semantic and semantic_synthesizer is not None and allow_remote_cli:
-            # Fail loudly under strict_semantic if synthesizer omitted cluster or required fields! (PR3-R2-P1-07)
             if (
                 sem_row is None
                 or not isinstance(sem_row.get("target_file"), str)
@@ -723,6 +880,8 @@ def _run_dreaming_cycle_locked(
         evidence_cluster_for_gate = [
             {
                 "session_id": x["session_id"],
+                "project_key": x.get("project_key"),
+                "source_sha256": x.get("source_sha256"),
                 "line": x["line"],
                 "field": x["field"],
                 "quote": x["quote"],
@@ -734,6 +893,7 @@ def _run_dreaming_cycle_locked(
             evidence_cluster=evidence_cluster_for_gate,
             candidate_proposal={"target_file": target_file, "diff_lines": diff_lines},
             existing_rules=existing_rules,
+            confirmed_event_keys=confirmed_event_keys,
         )
         if not gate_res["should_propose"]:
             rejected_candidates.append({
@@ -758,7 +918,13 @@ def _run_dreaming_cycle_locked(
             }
             for x in items
         ]
-        prop_hash = compute_proposal_hash(target_file, list(diff_lines), evidence_refs)
+        prop_hash = compute_proposal_hash(
+            target_file,
+            list(diff_lines),
+            evidence_refs,
+            target_project_key=target_repo_pk,
+            target_worktree_key=target_wt_key,
+        )
         if prop_hash in ignored_hashes:
             rejected_candidates.append({"cluster_key": ck, "target_file": target_file, "reject_code": "PREVIOUSLY_IGNORED"})
             for x in items:
@@ -766,7 +932,7 @@ def _run_dreaming_cycle_locked(
             continue
 
         projects = {x.get("project_id") for x in items if isinstance(x.get("project_id"), str) and x.get("project_id")}
-        emitted_proposals.append({
+        prop_obj: dict[str, Any] = {
             "schema_version": "prc.evolve_proposal.v1",
             "proposal_hash": prop_hash,
             "cluster_key": ck,
@@ -775,6 +941,7 @@ def _run_dreaming_cycle_locked(
             "detector": detector,
             "detector_registered": detector in DETECTOR_REGISTRY,
             "project_id": next(iter(projects)) if len(projects) == 1 else None,
+            "project_key": target_repo_pk or cluster_pk,
             "distinct_sessions": len({x["session_id"] for x in items}),
             "evidence_refs": evidence_refs,
             "eval_badge": {
@@ -785,12 +952,20 @@ def _run_dreaming_cycle_locked(
             },
             "status": "PENDING",
             "created_at": now_iso,
-        })
+        }
+        if target_repo_pk:
+            prop_obj["target_project_key"] = target_repo_pk
+        if target_wt_key:
+            prop_obj["target_worktree_key"] = target_wt_key
+        emitted_proposals.append(prop_obj)
         for x in items:
             consumed_buffer_keys.add((x["source_id"], x["event_id"]))
 
-    # Keep ONLY sub-threshold / unconsumed signals in `candidates_buffer.jsonl`
-    remaining_buf = [sig for k, sig in sorted(buf_by_key.items()) if k not in consumed_buffer_keys]
+    combined_remaining: dict[tuple[str, str], dict[str, Any]] = dict(quarantined_buf_by_key)
+    for k, sig in buf_by_key.items():
+        if k not in consumed_buffer_keys:
+            combined_remaining[k] = sig
+    remaining_buf = [sig for _, sig in sorted(combined_remaining.items())]
 
     # Phase 4 · Audit all ledger rules against post-apply sessions (use real event `ts`, NEVER import `captured_at`! PR3-R2-P1-04)
     audit_sessions = list(post_apply_sessions) if post_apply_sessions is not None else [
@@ -798,6 +973,7 @@ def _run_dreaming_cycle_locked(
             "session_id": r.get("session_id") or r.get("source_id"),
             "ts": r.get("ts"),
             "project_id": r.get("project_id"),
+            "project_key": r.get("project_key"),
             "applicable": r.get("applicable", True),
             "rule_loaded": r.get("rule_loaded"),
             "logs_missing": r.get("logs_missing", False),
@@ -831,7 +1007,8 @@ def _run_dreaming_cycle_locked(
     }
     atomic_write_bytes(store.proposals_path, (json.dumps(props_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
 
-    union_buf = [sig for _, sig in sorted(buf_by_key.items())]
+    union_all = {**quarantined_buf_by_key, **buf_by_key}
+    union_buf = [sig for _, sig in sorted(union_all.items())]
     union_bytes = "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in union_buf).encode("utf-8")
     atomic_write_bytes(store.buffer_path, union_bytes, mode=0o600)
 

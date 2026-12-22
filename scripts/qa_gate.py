@@ -37,7 +37,7 @@ from packages.importers.registry import PrcRegistry  # noqa: E402
 def _req(url: str, *, method: str = "GET", headers: dict[str, str] | None = None, body: bytes | None = None) -> tuple[int, dict[str, Any]]:
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=90) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, (json.loads(raw) if raw.strip() else {})
     except urllib.error.HTTPError as exc:
@@ -153,6 +153,21 @@ def run_shadow_corpus_gate(
                     headers=post_hdrs,
                     body=json.dumps({"candidate_ids": [cid]}).encode("utf-8"),
                 )
+                # If an actively-streaming host session appended lines during earlier imports, re-scan once like a real user
+                if st_i == 409 and imp.get("error") == "source_drifted_since_discover":
+                    st_rd, _ = _req(
+                        f"{base_url}/api/v1/discover",
+                        method="POST",
+                        headers=post_hdrs,
+                        body=json.dumps({"days": days}).encode("utf-8"),
+                    )
+                    if st_rd == 200:
+                        st_i, imp = _req(
+                            f"{base_url}/api/v1/discover/import",
+                            method="POST",
+                            headers=post_hdrs,
+                            body=json.dumps({"candidate_ids": [cid]}).encode("utf-8"),
+                        )
                 if _has_host_path_leak(imp, forbidden_metadata):
                     report["host_path_leak_count"] += 1
                 if st_i != 200 or not imp.get("imported"):

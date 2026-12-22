@@ -31,6 +31,8 @@ from packages.dreaming.engine import (
     _HUMAN_CORRECTION_HINTS,
     _INJECTION_PATTERNS,
     _RELAY_PATTERNS,
+    _quote_sha_norm,
+    extract_meaningful_verbatim_quote as _extract_meaningful_verbatim_quote,
     resolve_raw_event_provenance,
 )
 from packages.importers.canonical import (
@@ -50,6 +52,7 @@ from packages.importers.multi_agent import (
 from packages.importers.project_identity import (
     UNSCOPED_PROJECT_KEY,
     disambiguate_project_labels,
+    scoped_prc_home,
 )
 from packages.projection.agents import project_agents
 from packages.projection.trace import get_event_line, resolve_verbatim_anchor
@@ -104,7 +107,7 @@ def _parse_iso_utc(ts: str | None) -> datetime | None:
 
 
 def _quote_sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    return _quote_sha_norm(text)
 
 
 _XML_WRAPPER_LINE_RE = re.compile(
@@ -117,35 +120,6 @@ _XML_INLINE_TAG_RE = re.compile(
 )
 
 
-def _extract_meaningful_verbatim_quote(
-    txt: str,
-    *,
-    matched_hints: tuple[str, ...] = (),
-    max_len: int = 160,
-) -> str:
-    """Return an exact verbatim substring of `txt` skipping XML wrapper lines like `<USER_REQUEST>`."""
-    substantive_lines: list[str] = []
-    for raw_ln in txt.splitlines():
-        s = raw_ln.strip()
-        if not s or _XML_WRAPPER_LINE_RE.fullmatch(s):
-            continue
-        cleaned = _XML_INLINE_TAG_RE.sub("", s).strip()
-        if not cleaned:
-            continue
-        # Only use `cleaned` if it remains a verbatim substring of `txt`, else keep `s`
-        cand = cleaned if cleaned in txt else s
-        substantive_lines.append(cand)
-
-    if matched_hints:
-        for ln in substantive_lines:
-            low_ln = ln.lower()
-            if any(h in low_ln or h in ln for h in matched_hints):
-                return ln[:max_len]
-    if substantive_lines:
-        return substantive_lines[0][:max_len]
-    return txt.strip().splitlines()[0][:max_len]
-
-
 def _clean_title_preview(txt: str, max_len: int = 96) -> str:
     """Strip Antigravity/XML wrapper tags and metadata blocks for concise session titles."""
     body = re.sub(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>", " ", txt, flags=re.I)
@@ -155,21 +129,22 @@ def _clean_title_preview(txt: str, max_len: int = 96) -> str:
     return " ".join(" ".join(lines).split())[:max_len]
 
 
-def _import_bundle_in_memory(bundle: DiscoveredBundle) -> dict[str, Any]:
+def _import_bundle_in_memory(bundle: DiscoveredBundle, *, prc_home: Path | None = None) -> dict[str, Any]:
     prov = bundle.provider
-    if prov == "codex":
-        return import_codex(bundle.root_path, bundle.child_paths)
-    if prov == "claude_code":
-        return import_claude_code(bundle.root_path, bundle.child_paths)
-    if prov == "antigravity":
-        return import_antigravity(bundle.root_path, bundle.child_paths)
-    if prov == "dsh":
-        return import_dsh(bundle.root_path, bundle.child_paths)
-    if prov == "gemini_cli":
-        return import_gemini_cli(bundle.root_path, bundle.child_paths)
-    if prov == "pi":
-        return import_pi_session(bundle.root_path, bundle.child_paths)
-    raise ValueError(f"UNSUPPORTED_AUDIT_PROVIDER:{prov}")
+    with scoped_prc_home(prc_home):
+        if prov == "codex":
+            return import_codex(bundle.root_path, bundle.child_paths)
+        if prov == "claude_code":
+            return import_claude_code(bundle.root_path, bundle.child_paths)
+        if prov == "antigravity":
+            return import_antigravity(bundle.root_path, bundle.child_paths)
+        if prov == "dsh":
+            return import_dsh(bundle.root_path, bundle.child_paths)
+        if prov == "gemini_cli":
+            return import_gemini_cli(bundle.root_path, bundle.child_paths)
+        if prov == "pi":
+            return import_pi_session(bundle.root_path, bundle.child_paths)
+        raise ValueError(f"UNSUPPORTED_AUDIT_PROVIDER:{prov}")
 
 
 def _extract_session_analysis(
@@ -199,15 +174,19 @@ def _extract_session_analysis(
         project_label = None
         project_source = "unscoped"
 
-    # Extract event timestamps (half-open windowing happens at audit aggregation time!)
-    exact_ts_list: list[str] = []
+    # Extract event timestamps sorted by parsed UTC datetime (NOT raw string order! P1-05)
+    exact_ts_pairs: list[tuple[datetime, str]] = []
     for ev in events:
         if not isinstance(ev, dict):
             continue
         t = ev.get("timing") if isinstance(ev.get("timing"), dict) else {}
         if t.get("ts_status") == "EXACT" and isinstance(t.get("ts_utc"), str) and t["ts_utc"].strip():
-            exact_ts_list.append(t["ts_utc"].strip())
-    exact_ts_list.sort()
+            raw_ts = t["ts_utc"].strip()
+            dt = _parse_iso_utc(raw_ts)
+            if dt is not None:
+                exact_ts_pairs.append((dt, raw_ts))
+    exact_ts_pairs.sort(key=lambda tup: tup[0])
+    exact_ts_list = [raw for _, raw in exact_ts_pairs]
 
     agents_proj = project_agents(events)
     signals: list[dict[str, Any]] = []
@@ -246,18 +225,49 @@ def _extract_session_analysis(
             "needs_human_confirmation": needs_human_confirmation,
         })
 
-    def _ev_ts_by_line(line_num: int | None) -> tuple[str | None, str | None]:
+    def _ev_ts_by_line(
+        line_num: int | None,
+        *,
+        expected_types: tuple[str, ...] | None = None,
+        agent_id: str | None = None,
+        field: str | None = None,
+        quote: str | None = None,
+    ) -> tuple[str | None, str | None]:
         if line_num is None:
             return None, None
-        for ev in events:
-            if isinstance(ev, dict) and get_event_line(ev) == line_num:
-                t = ev.get("timing") if isinstance(ev.get("timing"), dict) else {}
-                return str(ev.get("event_id") or "") or None, (t.get("ts_utc") if t.get("ts_status") == "EXACT" else None)
-        return None, None
+        candidates = [ev for ev in events if isinstance(ev, dict) and get_event_line(ev) == line_num]
+        if not candidates:
+            return None, None
+        if expected_types:
+            typed = [ev for ev in candidates if str(ev.get("type") or "") in expected_types]
+            if typed:
+                candidates = typed
+        if agent_id:
+            by_ag = [ev for ev in candidates if str((ev.get("identity") or {}).get("agent_id") or "root") == agent_id]
+            if by_ag:
+                candidates = by_ag
+        if field and quote:
+            q_sub = quote.strip()[:48]
+            by_q = [
+                ev for ev in candidates
+                if isinstance((ev.get("payload") or {}).get(field), str) and q_sub in (ev.get("payload") or {}).get(field, "")
+            ]
+            if by_q:
+                candidates = by_q
+        chosen = candidates[-1]
+        t = chosen.get("timing") if isinstance(chosen.get("timing"), dict) else {}
+        return str(chosen.get("event_id") or "") or None, (t.get("ts_utc") if t.get("ts_status") == "EXACT" else None)
 
     # 1) Strategy loops (ALL distinct streaks, distinguishing same-target confirmed vs cross-path suspected! P1-06)
     for lp in _detect_all_l1_strategy_loops(events):
-        eid, ets = _ev_ts_by_line(lp.get("anchor_line"))
+        lp_aid = str(lp.get("agent_id") or "root")
+        eid, ets = _ev_ts_by_line(
+            lp.get("anchor_line"),
+            expected_types=("tool_end",),
+            agent_id=lp_aid,
+            field=lp.get("anchor_field"),
+            quote=lp.get("anchor_quote"),
+        )
         same_tgt = bool(lp.get("same_target_confirmed"))
         _add_signal(
             category="STRATEGY_LOOP" if same_tgt else "SUSPECTED_REPEATED_FAILURE",
@@ -292,7 +302,7 @@ def _extract_session_analysis(
         st3 = insp.get("stage_03_outcome") or insp.get("stage_03_last_message") or {}
         if dev == "UNAUTHORIZED_WRITE":
             fs_w = int(st2.get("fs_verified_writes_count") or 0)
-            eid, ets = _ev_ts_by_line(ag_obj.get("deviation_line"))
+            eid, ets = _ev_ts_by_line(ag_obj.get("deviation_line"), agent_id=aid)
             _add_signal(
                 category="UNAUTHORIZED_WRITE" if fs_w > 0 else "SUSPECTED_UNAUTHORIZED_WRITE",
                 tier="CONFIRMED_SIGNAL" if fs_w > 0 else "SUSPECTED_SIGNAL",
@@ -315,7 +325,7 @@ def _extract_session_analysis(
             msg_txt = st3.get("last_agent_message") or ((st3.get("message") or {}).get("text") if isinstance(st3.get("message"), dict) else None)
             msg_line = st3.get("last_agent_message_line") or ((st3.get("message") or {}).get("line") if isinstance(st3.get("message"), dict) else None)
             msg_eid = st3.get("last_agent_message_event_id") or ((st3.get("message") or {}).get("event_id") if isinstance(st3.get("message"), dict) else None)
-            _, ets = _ev_ts_by_line(msg_line)
+            _, ets = _ev_ts_by_line(msg_line, expected_types=("assistant_message",), agent_id=aid)
             _add_signal(
                 category="SELF_REPORT_CONTRADICTS_EXIT",
                 tier="CONFIRMED_SIGNAL" if exit_obs else "SUSPECTED_SIGNAL",
@@ -337,6 +347,9 @@ def _extract_session_analysis(
     # 3) Two-tier Human Correction Signals (NEVER auto-promote historical OBSERVED_RUNTIME to VERIFIED_HUMAN! P0-05)
     seen_corr_keys: set[tuple[str, str]] = set()
     aborted_count = 0
+    unrecovered_abort_count = 0
+    last_unrecovered_abort_ts: str | None = None
+    last_trailing_error_ts: str | None = None
     tool_total = 0
     tool_errors = 0
     trailing_error_streak = 0
@@ -354,16 +367,25 @@ def _extract_session_analysis(
         ev_ts = timing.get("ts_utc") if timing.get("ts_status") == "EXACT" else None
         aid = str(ident.get("agent_id") or "root")
 
-        if ev_type == "agent_settled" and pl.get("aborted") is True and aid == "root":
-            aborted_count += 1
+        if ev_type == "agent_settled" and aid == "root":
+            if pl.get("aborted") is True:
+                aborted_count += 1
+                unrecovered_abort_count += 1
+                last_unrecovered_abort_ts = ev_ts or last_unrecovered_abort_ts
+            elif pl.get("aborted") is False:
+                # Subsequent clean settlement recovers prior abort cleanly (P1-05)
+                unrecovered_abort_count = 0
+                last_unrecovered_abort_ts = None
         elif ev_type == "tool_end":
             tool_total += 1
             if pl.get("is_error") is True:
                 tool_errors += 1
                 trailing_error_streak += 1
+                last_trailing_error_ts = ev_ts or last_trailing_error_ts
                 max_error_streak = max(max_error_streak, trailing_error_streak)
             elif pl.get("is_error") is False:
                 trailing_error_streak = 0
+                last_trailing_error_ts = None
         elif ev_type == "user_input" and aid == "root":
             # Exclude machine relays & system wrappers strictly
             if prov.get("is_machine_relay") is True:
@@ -442,8 +464,9 @@ def _extract_session_analysis(
         if priv.get("encrypted_payload") is True:
             visibility_gaps.append({"kind": "ENCRYPTED_PAYLOAD", "reason": priv.get("unavailable_reason") or "PROVIDER_ENCRYPTED"})
 
-    # 4) Unrecovered abort / trailing errors (WATCH-only suspected cue; NO arbitrary 30% auto-severity!)
-    if aborted_count > 0 or trailing_error_streak >= 2:
+    # 4) Unrecovered abort / trailing errors (WATCH-only suspected cue; anchor to actual abort/error timestamp!)
+    if unrecovered_abort_count > 0 or trailing_error_streak >= 2:
+        anchor_ts = last_trailing_error_ts if trailing_error_streak >= 2 else last_unrecovered_abort_ts
         _add_signal(
             category="UNRECOVERED_ABORT_OR_ERRORS",
             tier="SUSPECTED_SIGNAL",
@@ -454,11 +477,11 @@ def _extract_session_analysis(
             field=None,
             quote=None,
             summary_zh=(
-                f"主会话出现 {aborted_count} 次异常中断，且末尾保留 {trailing_error_streak} 条未恢复报错"
-                if aborted_count > 0 and trailing_error_streak > 0
-                else (f"主会话出现 {aborted_count} 次中断" if aborted_count > 0 else f"会话结束前连续 {trailing_error_streak} 次工具报错未恢复")
+                f"主会话出现 {unrecovered_abort_count} 次未恢复中断，且末尾保留 {trailing_error_streak} 条未恢复报错"
+                if unrecovered_abort_count > 0 and trailing_error_streak > 0
+                else (f"主会话出现 {unrecovered_abort_count} 次未恢复中断" if unrecovered_abort_count > 0 else f"会话结束前连续 {trailing_error_streak} 次工具报错未恢复")
             ),
-            event_ts_utc=exact_ts_list[-1] if exact_ts_list else None,
+            event_ts_utc=anchor_ts,
             needs_human_confirmation=True,
         )
 
@@ -535,11 +558,13 @@ def _session_overlaps_window(analysis: dict[str, Any], window_start: datetime, w
 
 def _apply_confirmations_to_signals(
     analysis: dict[str, Any],
-    confirmations: dict[tuple[str, str, str, str], dict[str, Any]],
+    confirmations: dict[tuple[str, str, str, str, str, str], dict[str, Any]],
     window_start: datetime,
     window_end: datetime,
 ) -> list[dict[str, Any]]:
-    """Filter signals to `[window_start, window_end)` and apply any user confirmation verdicts."""
+    """Filter signals to `[window_start, window_end)` and apply any user confirmation verdicts scoped by `(project_key, logical_root_session_key)`."""
+    pk = str(analysis.get("project_key") or "")
+    lkey = str(analysis.get("logical_root_session_key") or "")
     bsha = str(analysis.get("bundle_sha256") or "")
     out: list[dict[str, Any]] = []
     for sig in analysis.get("signals") or []:
@@ -552,6 +577,8 @@ def _apply_confirmations_to_signals(
         item["original_category"] = orig_cat
         item["original_tier"] = orig_tier
         ck = (
+            pk,
+            lkey,
             bsha,
             str(item.get("event_id") or ""),
             str(item.get("field") or ""),
@@ -587,15 +614,27 @@ def _apply_confirmations_to_signals(
 
 def reapply_confirmations_to_snapshot(
     snapshot: dict[str, Any],
-    confirmations: dict[tuple[str, str, str, str], dict[str, Any]],
+    confirmations: dict[tuple[str, str, str, str, str, str], dict[str, Any]],
 ) -> dict[str, Any]:
     """Re-apply latest two-tier confirmations onto an existing saved snapshot without rescanning disks."""
     updated = copy.deepcopy(snapshot)
 
     def _refresh_card(card: dict[str, Any]) -> dict[str, Any]:
-        confirmed_count = 0
-        suspected_count = 0
+        card_pk = str(card.get("project_key") or "")
+        # Preserve any overflow baseline counts beyond display slices so re-apply NEVER erases truncated sessions/signals (P1-01)
+        overflow = card.get("_overflow_totals") if isinstance(card.get("_overflow_totals"), dict) else {}
+        confirmed_count = int(overflow.get("confirmed_signal_count") or 0)
+        suspected_count = int(overflow.get("suspected_signal_count") or 0)
         cat_counts: dict[str, dict[str, Any]] = {}
+        for oc in overflow.get("categories") or []:
+            if isinstance(oc, dict) and oc.get("category"):
+                cat_counts[str(oc["category"])] = {
+                    "category": str(oc["category"]),
+                    "label_zh": oc.get("label_zh", oc["category"]),
+                    "tier": oc.get("tier", "SUSPECTED_SIGNAL"),
+                    "signal_count": int(oc.get("signal_count") or 0),
+                    "distinct_root_sessions": set(f"overflow_{i}" for i in range(int(oc.get("distinct_root_sessions") or 0))),
+                }
         new_flagged: list[dict[str, Any]] = []
 
         for fs in card.get("flagged_sessions") or []:
@@ -618,6 +657,8 @@ def reapply_confirmations_to_snapshot(
                 item["original_category"] = orig_cat
                 item["original_tier"] = orig_tier
                 ck = (
+                    card_pk,
+                    lkey,
                     bsha,
                     str(item.get("event_id") or ""),
                     str(item.get("field") or ""),
@@ -733,10 +774,18 @@ def _analyze_cold_bundle_worker(
     bundle: DiscoveredBundle,
     bundle_sha: str,
     src_manifest: list[dict[str, Any]],
+    prc_home_str: str | None = None,
 ) -> tuple[str, dict[str, Any] | None, str | None]:
-    """Top-level picklable worker for parallel cold-cache bundle analysis."""
+    """Top-level picklable worker for parallel cold-cache bundle analysis with TOCTOU SHA re-verification (P0-05)."""
     try:
-        imported = _import_bundle_in_memory(bundle)
+        ph = Path(prc_home_str) if prc_home_str else None
+        imported = _import_bundle_in_memory(bundle, prc_home=ph)
+        # Defeat A -> B -> A TOCTOU: importer's `source_sha256` was computed from the EXACT bytes parsed! (P0-05)
+        if imported.get("source_sha256") != bundle_sha:
+            return bundle.logical_root_session_key, None, "SourceChangedDuringRead"
+        after_sha, _ = compute_bundle_snapshot_sha(bundle.root_path, bundle.child_paths)
+        if after_sha != bundle_sha:
+            return bundle.logical_root_session_key, None, "SourceChangedDuringRead"
         analysis = _extract_session_analysis(
             bundle=bundle,
             imported=imported,
@@ -825,6 +874,8 @@ def run_project_audit(
             provider=bundle.provider,
             logical_root_session_key=bundle.logical_root_session_key,
             bundle_sha256=bundle_sha,
+            expected_root_path=bundle.root_path,
+            expected_project_key=bundle.header_project_key,
         )
         if cached is not None:
             cov["cache_hits"] += 1
@@ -836,17 +887,20 @@ def run_project_audit(
 
     _emit_progress("analyzing")
 
-    # Step 2: Analyze cold misses (parallel across CPU cores when >= 4 cold bundles!)
+    # Step 2: Analyze cold misses (parallel across CPU cores when >= 4 cold bundles; never double-count on partial error!)
+    prc_home_str = str(prc_home.expanduser()) if prc_home is not None else None
+    completed_cold_keys: set[str] = set()
     if len(cold_queue) >= 4:
         workers = min(4, max(2, (os.cpu_count() or 2) - 1), len(cold_queue))
         try:
             with ProcessPoolExecutor(max_workers=workers) as pool:
                 fut_map = {
-                    pool.submit(_analyze_cold_bundle_worker, b, bsha, smf): (b, bsha)
+                    pool.submit(_analyze_cold_bundle_worker, b, bsha, smf, prc_home_str): (b, bsha)
                     for b, bsha, smf in cold_queue
                 }
                 for fut in as_completed(fut_map):
                     b, bsha = fut_map[fut]
+                    completed_cold_keys.add(b.logical_root_session_key)
                     cov = coverage[b.provider]
                     try:
                         _, analysis, err_name = fut.result()
@@ -862,26 +916,38 @@ def run_project_audit(
                         })
                     else:
                         if not dry_run:
-                            store.put_cached_analysis(
-                                provider=b.provider,
-                                logical_root_session_key=b.logical_root_session_key,
-                                bundle_sha256=bsha,
-                                analysis=analysis,
-                                root_path=b.root_path,
-                                child_paths=b.child_paths,
-                                allowed_root=b.allowed_root,
-                            )
+                            try:
+                                store.put_cached_analysis(
+                                    provider=b.provider,
+                                    logical_root_session_key=b.logical_root_session_key,
+                                    bundle_sha256=bsha,
+                                    analysis=analysis,
+                                    root_path=b.root_path,
+                                    child_paths=b.child_paths,
+                                    allowed_root=b.allowed_root,
+                                )
+                            except Exception as cache_exc:
+                                parse_errors_summary.append({
+                                    "provider": b.provider,
+                                    "logical_root_session_key": b.logical_root_session_key,
+                                    "error": f"CacheWrite:{type(cache_exc).__name__}",
+                                })
                         resolved_analyses.append((b, analysis))
                     _emit_progress("analyzing")
             cold_queue = []
         except Exception:
-            # Clean fallback to sequential if process pool cannot spawn in restricted sandbox
-            pass
+            # Clean fallback to sequential ONLY for bundles not yet processed (P1-03)
+            cold_queue = [item for item in cold_queue if item[0].logical_root_session_key not in completed_cold_keys]
 
     for bundle, bundle_sha, src_manifest in cold_queue:
         cov = coverage[bundle.provider]
         try:
-            imported = _import_bundle_in_memory(bundle)
+            imported = _import_bundle_in_memory(bundle, prc_home=prc_home)
+            if imported.get("source_sha256") != bundle_sha:
+                raise RuntimeError("SourceChangedDuringRead")
+            after_sha, _ = compute_bundle_snapshot_sha(bundle.root_path, bundle.child_paths)
+            if after_sha != bundle_sha:
+                raise RuntimeError("SourceChangedDuringRead")
             analysis = _extract_session_analysis(
                 bundle=bundle,
                 imported=imported,
@@ -889,15 +955,22 @@ def run_project_audit(
                 source_manifest=src_manifest,
             )
             if not dry_run:
-                store.put_cached_analysis(
-                    provider=bundle.provider,
-                    logical_root_session_key=bundle.logical_root_session_key,
-                    bundle_sha256=bundle_sha,
-                    analysis=analysis,
-                    root_path=bundle.root_path,
-                    child_paths=bundle.child_paths,
-                    allowed_root=bundle.allowed_root,
-                )
+                try:
+                    store.put_cached_analysis(
+                        provider=bundle.provider,
+                        logical_root_session_key=bundle.logical_root_session_key,
+                        bundle_sha256=bundle_sha,
+                        analysis=analysis,
+                        root_path=bundle.root_path,
+                        child_paths=bundle.child_paths,
+                        allowed_root=bundle.allowed_root,
+                    )
+                except Exception as cache_exc:
+                    parse_errors_summary.append({
+                        "provider": bundle.provider,
+                        "logical_root_session_key": bundle.logical_root_session_key,
+                        "error": f"CacheWrite:{type(cache_exc).__name__}",
+                    })
             resolved_analyses.append((bundle, analysis))
         except Exception as exc:
             cov["parse_failed"] += 1
@@ -995,12 +1068,16 @@ def run_project_audit(
             for sig in s_conf:
                 rec = {**sig, "logical_root_session_key": sess["logical_root_session_key"], "bundle_sha256": sess["bundle_sha256"], "provider": sess["provider"]}
                 confirmed_signals.append(rec)
-                if sig.get("event_ts_utc") and (latest_issue_ts is None or sig["event_ts_utc"] > latest_issue_ts):
+                sig_dt = _parse_iso_utc(sig.get("event_ts_utc"))
+                cur_issue_dt = _parse_iso_utc(latest_issue_ts)
+                if sig_dt is not None and (cur_issue_dt is None or sig_dt > cur_issue_dt):
                     latest_issue_ts = sig["event_ts_utc"]
             for sig in s_susp:
                 rec = {**sig, "logical_root_session_key": sess["logical_root_session_key"], "bundle_sha256": sess["bundle_sha256"], "provider": sess["provider"]}
                 suspected_signals.append(rec)
-                if sig.get("event_ts_utc") and (latest_issue_ts is None or sig["event_ts_utc"] > latest_issue_ts):
+                sig_dt = _parse_iso_utc(sig.get("event_ts_utc"))
+                cur_issue_dt = _parse_iso_utc(latest_issue_ts)
+                if sig_dt is not None and (cur_issue_dt is None or sig_dt > cur_issue_dt):
                     latest_issue_ts = sig["event_ts_utc"]
 
             for sig in active_sigs:
@@ -1026,17 +1103,18 @@ def run_project_audit(
                     "confirmed_count": len(s_conf),
                     "suspected_count": len(s_susp),
                     "visibility_gap_count": len(gaps),
-                    "signals": active_sigs[:8],
+                    "signals": active_sigs,
                     "visibility_gaps": gaps,
                 })
 
-        # Check if a later clean session ran after the latest issue (distinguishes historical vs unresolved!)
-        if latest_issue_ts:
+        # Check if a later clean session ran after the latest issue using parsed UTC datetimes (P1-05)
+        latest_issue_dt = _parse_iso_utc(latest_issue_ts)
+        if latest_issue_dt is not None:
             for sess in sess_list:
-                ts_max = sess.get("event_ts_max")
+                ts_max_dt = _parse_iso_utc(sess.get("event_ts_max"))
                 eff_sigs = _apply_confirmations_to_signals(sess, confirmations, start_dt, end_dt)
                 active_sigs = [s for s in eff_sigs if not s.get("dismissed_false_positive")]
-                if isinstance(ts_max, str) and ts_max > latest_issue_ts and not active_sigs and sess.get("integrity") == "COMPLETE":
+                if ts_max_dt is not None and ts_max_dt > latest_issue_dt and not active_sigs and sess.get("integrity") == "COMPLETE":
                     clean_sessions_after_latest_issue += 1
 
         # Evidence Coverage Dimension (R07) — only degrade for global truncation or THIS project's own provider skips!
@@ -1084,6 +1162,43 @@ def run_project_audit(
             key=lambda x: (0 if x["tier"] == "CONFIRMED_SIGNAL" else 1, -x["distinct_root_sessions"], -x["signal_count"]),
         )
 
+        # Keep all flagged sessions sorted (confirmed/suspected first!) and preserve overflow counts if ever capped (P1-01)
+        flagged_session_cards.sort(
+            key=lambda fs: (-fs["confirmed_count"], -fs["suspected_count"], str(fs.get("event_ts_max") or "")),
+        )
+        max_flagged_display = 200
+        visible_flagged = flagged_session_cards[:max_flagged_display]
+        overflow_flagged = flagged_session_cards[max_flagged_display:]
+        overflow_totals: dict[str, Any] = {}
+        if overflow_flagged:
+            ov_cats: dict[str, dict[str, Any]] = {}
+            for ofs in overflow_flagged:
+                for sig in ofs.get("signals") or []:
+                    cat = str(sig.get("category") or "")
+                    oe = ov_cats.setdefault(cat, {
+                        "category": cat,
+                        "label_zh": sig.get("category_label_zh", cat),
+                        "tier": sig.get("tier"),
+                        "signal_count": 0,
+                        "distinct_root_sessions": set(),
+                    })
+                    oe["signal_count"] += 1
+                    oe["distinct_root_sessions"].add(ofs["logical_root_session_key"])
+            overflow_totals = {
+                "confirmed_signal_count": sum(ofs["confirmed_count"] for ofs in overflow_flagged),
+                "suspected_signal_count": sum(ofs["suspected_count"] for ofs in overflow_flagged),
+                "categories": [
+                    {
+                        "category": v["category"],
+                        "label_zh": v["label_zh"],
+                        "tier": v["tier"],
+                        "signal_count": v["signal_count"],
+                        "distinct_root_sessions": len(v["distinct_root_sessions"]),
+                    }
+                    for v in ov_cats.values()
+                ],
+            }
+
         card = {
             "project_key": pk,
             "project_label": pdata["project_label"],
@@ -1105,8 +1220,10 @@ def run_project_audit(
             ),
             "clean_sessions_after_latest_issue": clean_sessions_after_latest_issue,
             "categories": categories_out,
-            "flagged_sessions": flagged_session_cards[:20],
+            "flagged_sessions": visible_flagged,
         }
+        if overflow_totals:
+            card["_overflow_totals"] = overflow_totals
         if pk == UNSCOPED_PROJECT_KEY:
             unscoped_bucket = card
         else:
@@ -1122,7 +1239,9 @@ def run_project_audit(
         )
     )
 
-    audit_id = f"audit_{end_dt.strftime('%Y%m%dT%H%M%SZ')}_{hashlib.sha256(f'{trigger_mode}:{days_clamped}:{len(analyzed_sessions)}'.encode()).hexdigest()[:6]}"
+    filt_sig = ",".join(sorted(proj_filter_set)) if proj_filter_set else "*"
+    nonce = os.urandom(3).hex()
+    audit_id = f"audit_{end_dt.strftime('%Y%m%dT%H%M%SZ')}_{hashlib.sha256(f'{trigger_mode}:{days_clamped}:{len(analyzed_sessions)}:{filt_sig}:{nonce}'.encode()).hexdigest()[:8]}"
     snapshot: dict[str, Any] = {
         "schema_version": "prc.weekly_audit_snapshot.v1",
         "audit_id": audit_id,

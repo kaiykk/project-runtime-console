@@ -12,6 +12,8 @@ Architecture:
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -19,6 +21,7 @@ import re
 import sqlite3
 import stat
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +44,10 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 _SAFE_PUBLIC_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,180}$")
 
+_REGISTRY_LOCKS_GUARD = threading.Lock()
+_REGISTRY_THREAD_LOCKS: dict[Path, threading.RLock] = {}
+_REGISTRY_LOCAL_DEPTH = threading.local()
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sources (
     source_id TEXT PRIMARY KEY,
@@ -49,6 +56,8 @@ CREATE TABLE IF NOT EXISTS sources (
     provider_version TEXT,
     ingest_mode TEXT NOT NULL,
     project_id TEXT,
+    project_key TEXT,
+    project_source TEXT,
     source_sha256 TEXT,
     events_sha256 TEXT,
     integrity TEXT NOT NULL,
@@ -201,6 +210,40 @@ class PrcRegistry:
         _assert_no_symlink_in_subtree(self.prc_home, self.runs_dir)
         self._ensure_secure_dir(self.runs_dir)
 
+    @contextlib.contextmanager
+    def registry_lock(self):
+        """Cross-process + cross-thread exclusive (same-thread re-entrant) advisory lock (P0-07)."""
+        self._ensure_dirs()
+        lock_path = self.prc_home / ".registry.lock"
+        if lock_path.is_symlink():
+            raise RegistryCorruptError("Refusing symlink registry lock file")
+        with _REGISTRY_LOCKS_GUARD:
+            tlock = _REGISTRY_THREAD_LOCKS.setdefault(lock_path, threading.RLock())
+        depths = getattr(_REGISTRY_LOCAL_DEPTH, "depths", None)
+        if depths is None:
+            depths = {}
+            _REGISTRY_LOCAL_DEPTH.depths = depths
+        with tlock:
+            cur_depth = depths.get(lock_path, 0)
+            if cur_depth > 0:
+                depths[lock_path] = cur_depth + 1
+                try:
+                    yield
+                finally:
+                    depths[lock_path] -= 1
+                return
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                depths[lock_path] = 1
+                try:
+                    yield
+                finally:
+                    depths.pop(lock_path, None)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
     def _connect(self, *, create: bool) -> sqlite3.Connection:
         self._assert_root_not_symlink()
         if self.db_path.is_symlink():
@@ -226,6 +269,11 @@ class PrcRegistry:
                         conn.execute("PRAGMA journal_mode = WAL")
                     conn.execute("PRAGMA synchronous = FULL")
                     conn.executescript(_SCHEMA_SQL)
+                    existing_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(sources)").fetchall()}
+                    if "project_key" not in existing_cols:
+                        conn.execute("ALTER TABLE sources ADD COLUMN project_key TEXT")
+                    if "project_source" not in existing_cols:
+                        conn.execute("ALTER TABLE sources ADD COLUMN project_source TEXT")
                     st_db = os.lstat(self.db_path)
                     if (st_db.st_mode & 0o077) != 0:
                         os.chmod(self.db_path, st_db.st_mode & 0o600)
@@ -325,9 +373,11 @@ class PrcRegistry:
         project_key: str | None = None,
         project_label: str | None = None,
         project_source: str | None = None,
+        root_sha256: str | None = None,
+        child_sha256s: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Validate full event sequence, write immutable versioned JSONL, and commit pointer via SQLite BEGIN IMMEDIATE."""
-        del project_key, project_label, project_source  # persisted inside canonical session_start payload; schema-compatible
+        del project_label, root_sha256, child_sha256s  # display label / snapshot metadata only
         if not events:
             raise ValueError("Refusing to store 0 events for an imported source.")
 
@@ -346,6 +396,18 @@ class PrcRegistry:
             if eid:
                 seen_canon[eid] = canon
             deduped.append(ev)
+
+        eff_project_key = str(project_key).strip() if isinstance(project_key, str) and project_key.strip() else None
+        eff_project_source = str(project_source).strip() if isinstance(project_source, str) and project_source.strip() else None
+        if eff_project_key is None or eff_project_source is None:
+            for ev in deduped:
+                if ev.get("type") == "session_start" and isinstance(ev.get("payload"), dict):
+                    pl = ev["payload"]
+                    if eff_project_key is None and isinstance(pl.get("project_key"), str) and pl["project_key"].strip():
+                        eff_project_key = pl["project_key"].strip()
+                    if eff_project_source is None and isinstance(pl.get("project_source"), str) and pl["project_source"].strip():
+                        eff_project_source = pl["project_source"].strip()
+                    break
 
         # Full stream-level validation gate (Draft 2020-12 + JCS digests + monotonic ordinals + source bindings + privacy)
         seq_errs = validate_event_sequence(deduped, require_jsonschema=True)
@@ -367,128 +429,116 @@ class PrcRegistry:
         _assert_no_symlink_in_subtree(self.runs_dir, version_path)
 
         staged_tmp: str | None = None
-        conn = self._connect(create=True)
-        try:
-            # Fast read-only dedup pre-check before touching staging disk
-            pre_row = conn.execute("SELECT * FROM sources WHERE source_id = ?", (source_id,)).fetchone()
-            if pre_row is not None and pre_row["source_sha256"] == source_sha256:
-                if self._binary_file_matches(str(pre_row["events_path"] or ""), pre_row["events_sha256"]):
-                    return {**_row_to_dict(pre_row), "deduplicated": True}
-
-            fd, staged_tmp = tempfile.mkstemp(prefix=f"events_{events_sha[:8]}_", suffix=".tmp", dir=str(run_dir))
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(serialized_bytes)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(staged_tmp, 0o600)
-
-            stats = SanitizeStats()
-            updated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            clean_run_id = sanitize_identifier(run_id, stats) or source_id
-            clean_proj = sanitize_project_id(project_id, stats)
-
-            conn.execute("BEGIN IMMEDIATE")
-            we_created_final = False
-            in_tx = True
+        with self.registry_lock():
+            conn = self._connect(create=True)
             try:
-                # Re-check under serialized BEGIN IMMEDIATE lock so concurrent identical imports deduplicate atomically!
-                row = conn.execute("SELECT * FROM sources WHERE source_id = ?", (source_id,)).fetchone()
-                if row is not None and row["source_sha256"] == source_sha256:
-                    if self._binary_file_matches(str(row["events_path"] or ""), row["events_sha256"]):
-                        conn.execute("ROLLBACK")
-                        in_tx = False
-                        return {**_row_to_dict(row), "deduplicated": True}
+                # Fast read-only dedup pre-check before touching staging disk
+                pre_row = conn.execute("SELECT * FROM sources WHERE source_id = ?", (source_id,)).fetchone()
+                if (
+                    pre_row is not None
+                    and pre_row["source_sha256"] == source_sha256
+                    and (eff_project_key is None or pre_row["project_key"] == eff_project_key)
+                ):
+                    if self._binary_file_matches(str(pre_row["events_path"] or ""), pre_row["events_sha256"]):
+                        return {**_row_to_dict(pre_row), "deduplicated": True}
 
-                # Promote staged file ONLY inside the serialized BEGIN IMMEDIATE boundary!
-                _assert_no_symlink_in_subtree(self.runs_dir, version_path)
-                if not (version_path.exists() and not version_path.is_symlink() and sha256_file(version_path) == events_sha):
-                    os.replace(staged_tmp, version_path)
-                    staged_tmp = None
-                    we_created_final = True
+                fd, staged_tmp = tempfile.mkstemp(prefix=f"events_{events_sha[:8]}_", suffix=".tmp", dir=str(run_dir))
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(serialized_bytes)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(staged_tmp, 0o600)
 
-                final_resolved = str(version_path.resolve())
-                conn.execute(
-                    """
-                    INSERT INTO sources (
-                        source_id, run_id, provider, provider_version, ingest_mode, project_id,
-                        source_sha256, events_sha256, integrity, event_count, retention_days,
-                        events_path, run_dir, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(source_id) DO UPDATE SET
-                        run_id=excluded.run_id,
-                        provider=excluded.provider,
-                        provider_version=excluded.provider_version,
-                        ingest_mode=excluded.ingest_mode,
-                        project_id=excluded.project_id,
-                        source_sha256=excluded.source_sha256,
-                        events_sha256=excluded.events_sha256,
-                        integrity=excluded.integrity,
-                        event_count=excluded.event_count,
-                        retention_days=excluded.retention_days,
-                        events_path=excluded.events_path,
-                        run_dir=excluded.run_dir,
-                        updated_at=excluded.updated_at
-                    """,
-                    (
-                        source_id,
-                        clean_run_id,
-                        provider if provider in VALID_PROVIDERS else "unknown",
-                        None,
-                        "manual_import",
-                        clean_proj,
-                        source_sha256,
-                        events_sha,
-                        integrity if integrity in VALID_INTEGRITIES else "PARTIAL",
-                        len(deduped),
-                        ret_days,
-                        final_resolved,
-                        str(run_dir.resolve()),
-                        updated_at,
-                    ),
-                )
+                stats = SanitizeStats()
+                updated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                clean_run_id = sanitize_identifier(run_id, stats) or source_id
+                clean_proj = sanitize_project_id(project_id, stats)
+
+                conn.execute("BEGIN IMMEDIATE")
+                we_created_final = False
+                in_tx = True
                 try:
-                    conn.execute("COMMIT")
-                    in_tx = False
-                except Exception:
-                    if getattr(conn, "in_transaction", False):
-                        try:
+                    # Re-check under serialized BEGIN IMMEDIATE lock so concurrent identical imports deduplicate atomically!
+                    row = conn.execute("SELECT * FROM sources WHERE source_id = ?", (source_id,)).fetchone()
+                    if (
+                        row is not None
+                        and row["source_sha256"] == source_sha256
+                        and (eff_project_key is None or row["project_key"] == eff_project_key)
+                    ):
+                        if self._binary_file_matches(str(row["events_path"] or ""), row["events_sha256"]):
                             conn.execute("ROLLBACK")
-                        except Exception:
-                            pass
-                    in_tx = False
-                    if we_created_final:
-                        # ONLY unlink inside a verified active BEGIN IMMEDIATE transaction (zero race! R5-P0-07)
-                        try:
-                            conn.execute("BEGIN IMMEDIATE")
-                            try:
-                                if getattr(conn, "in_transaction", False):
-                                    ref = conn.execute("SELECT 1 FROM sources WHERE events_path = ? LIMIT 1", (final_resolved,)).fetchone()
-                                    if ref is None:
-                                        version_path.unlink(missing_ok=True)
-                            finally:
-                                if getattr(conn, "in_transaction", False):
-                                    conn.execute("ROLLBACK")
-                        except Exception:
-                            pass
-                    raise
-            except Exception:
-                if in_tx:
-                    # Check REAL SQLite `conn.in_transaction`! If SQLite auto-rolled back (e.g. RAISE(ROLLBACK)),
-                    # we MUST re-acquire BEGIN IMMEDIATE before checking zero references and unlinking! (R5-P0-07)
-                    if we_created_final:
+                            in_tx = False
+                            return {**_row_to_dict(row), "deduplicated": True}
+
+                    # Promote staged file ONLY inside the serialized BEGIN IMMEDIATE boundary!
+                    _assert_no_symlink_in_subtree(self.runs_dir, version_path)
+                    if not (version_path.exists() and not version_path.is_symlink() and sha256_file(version_path) == events_sha):
+                        os.replace(staged_tmp, version_path)
+                        staged_tmp = None
+                        we_created_final = True
+
+                    final_resolved = str(version_path.resolve())
+                    conn.execute(
+                        """
+                        INSERT INTO sources (
+                            source_id, run_id, provider, provider_version, ingest_mode, project_id,
+                            project_key, project_source,
+                            source_sha256, events_sha256, integrity, event_count, retention_days,
+                            events_path, run_dir, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(source_id) DO UPDATE SET
+                            run_id=excluded.run_id,
+                            provider=excluded.provider,
+                            provider_version=excluded.provider_version,
+                            ingest_mode=excluded.ingest_mode,
+                            project_id=excluded.project_id,
+                            project_key=excluded.project_key,
+                            project_source=excluded.project_source,
+                            source_sha256=excluded.source_sha256,
+                            events_sha256=excluded.events_sha256,
+                            integrity=excluded.integrity,
+                            event_count=excluded.event_count,
+                            retention_days=excluded.retention_days,
+                            events_path=excluded.events_path,
+                            run_dir=excluded.run_dir,
+                            updated_at=excluded.updated_at
+                        """,
+                        (
+                            source_id,
+                            clean_run_id,
+                            provider if provider in VALID_PROVIDERS else "unknown",
+                            None,
+                            "manual_import",
+                            clean_proj,
+                            eff_project_key,
+                            eff_project_source,
+                            source_sha256,
+                            events_sha,
+                            integrity if integrity in VALID_INTEGRITIES else "PARTIAL",
+                            len(deduped),
+                            ret_days,
+                            final_resolved,
+                            str(run_dir.resolve()),
+                            updated_at,
+                        ),
+                    )
+                    try:
+                        conn.execute("COMMIT")
+                        in_tx = False
+                    except Exception:
                         if getattr(conn, "in_transaction", False):
                             try:
-                                ref = conn.execute("SELECT 1 FROM sources WHERE events_path = ? LIMIT 1", (str(version_path.resolve()),)).fetchone()
-                                if ref is None:
-                                    version_path.unlink(missing_ok=True)
-                            except OSError:
+                                conn.execute("ROLLBACK")
+                            except Exception:
                                 pass
-                        else:
+                        in_tx = False
+                        if we_created_final:
+                            # ONLY unlink inside a verified active BEGIN IMMEDIATE transaction (zero race! R5-P0-07)
                             try:
                                 conn.execute("BEGIN IMMEDIATE")
                                 try:
                                     if getattr(conn, "in_transaction", False):
-                                        ref = conn.execute("SELECT 1 FROM sources WHERE events_path = ? LIMIT 1", (str(version_path.resolve()),)).fetchone()
+                                        ref = conn.execute("SELECT 1 FROM sources WHERE events_path = ? LIMIT 1", (final_resolved,)).fetchone()
                                         if ref is None:
                                             version_path.unlink(missing_ok=True)
                                 finally:
@@ -496,34 +546,62 @@ class PrcRegistry:
                                         conn.execute("ROLLBACK")
                             except Exception:
                                 pass
-                    if getattr(conn, "in_transaction", False):
-                        try:
-                            conn.execute("ROLLBACK")
-                        except Exception:
-                            pass
-                raise
+                        raise
+                except Exception:
+                    if in_tx:
+                        # Check REAL SQLite `conn.in_transaction`! If SQLite auto-rolled back (e.g. RAISE(ROLLBACK)),
+                        # we MUST re-acquire BEGIN IMMEDIATE before checking zero references and unlinking! (R5-P0-07)
+                        if we_created_final:
+                            if getattr(conn, "in_transaction", False):
+                                try:
+                                    ref = conn.execute("SELECT 1 FROM sources WHERE events_path = ? LIMIT 1", (str(version_path.resolve()),)).fetchone()
+                                    if ref is None:
+                                        version_path.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                            else:
+                                try:
+                                    conn.execute("BEGIN IMMEDIATE")
+                                    try:
+                                        if getattr(conn, "in_transaction", False):
+                                            ref = conn.execute("SELECT 1 FROM sources WHERE events_path = ? LIMIT 1", (str(version_path.resolve()),)).fetchone()
+                                            if ref is None:
+                                                version_path.unlink(missing_ok=True)
+                                    finally:
+                                        if getattr(conn, "in_transaction", False):
+                                            conn.execute("ROLLBACK")
+                                except Exception:
+                                    pass
+                        if getattr(conn, "in_transaction", False):
+                            try:
+                                conn.execute("ROLLBACK")
+                            except Exception:
+                                pass
+                    raise
 
-            return {
-                "source_id": source_id,
-                "run_id": clean_run_id,
-                "provider": provider if provider in VALID_PROVIDERS else "unknown",
-                "provider_version": None,
-                "ingest_mode": "manual_import",
-                "project_id": clean_proj,
-                "source_sha256": source_sha256,
-                "events_sha256": events_sha,
-                "integrity": integrity if integrity in VALID_INTEGRITIES else "PARTIAL",
-                "event_count": len(deduped),
-                "retention_days": ret_days,
-                "events_path": str(version_path.resolve()),
-                "run_dir": str(run_dir.resolve()),
-                "updated_at": updated_at,
-                "deduplicated": False,
-            }
-        finally:
-            if staged_tmp is not None:
-                try:
-                    os.unlink(staged_tmp)
-                except OSError:
-                    pass
-            conn.close()
+                return {
+                    "source_id": source_id,
+                    "run_id": clean_run_id,
+                    "provider": provider if provider in VALID_PROVIDERS else "unknown",
+                    "provider_version": None,
+                    "ingest_mode": "manual_import",
+                    "project_id": clean_proj,
+                    "project_key": eff_project_key,
+                    "project_source": eff_project_source,
+                    "source_sha256": source_sha256,
+                    "events_sha256": events_sha,
+                    "integrity": integrity if integrity in VALID_INTEGRITIES else "PARTIAL",
+                    "event_count": len(deduped),
+                    "retention_days": ret_days,
+                    "events_path": str(version_path.resolve()),
+                    "run_dir": str(run_dir.resolve()),
+                    "updated_at": updated_at,
+                    "deduplicated": False,
+                }
+            finally:
+                if staged_tmp is not None:
+                    try:
+                        os.unlink(staged_tmp)
+                    except OSError:
+                        pass
+                conn.close()
