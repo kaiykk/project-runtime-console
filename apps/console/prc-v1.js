@@ -2834,7 +2834,11 @@
     const libInfo = ev.library || { index_label: '~/.prc/rules/INDEX.md', total_active_rules: 0 };
 
     const auditStatusMeta = (r) => {
-      if (r.status === 'REVERTED') return { cls: '', dot: '', label: r.revert_reason === 'recurred_ineffective' ? '已撤回（复发失效）' : '已撤销' };
+      if (r.status === 'REVERTED') {
+        if (r.revert_reason === 'recurred_ineffective') return { cls: '', dot: '', label: '已撤回（复发失效）' };
+        if (r.revert_reason === 'superseded') return { cls: '', dot: '', label: '已淘汰（重复合并）' };
+        return { cls: '', dot: '', label: '已撤销' };
+      }
       const st = r.audit?.status || 'WATCHING';
       if (st === 'RECURRED') return { cls: 'fail', dot: 'fail', label: '复发 · 建议撤回' };
       if (st === 'NO_RECURRENCE_OBSERVED') return { cls: 'ok', dot: 'ok', label: '未见复发' };
@@ -2908,7 +2912,10 @@
 
         <div class="dream-bar">
           <div><strong>${esc(cycleNote)}</strong></div>
-          <button type="button" class="btn" id="runDreamBtn">${selProj ? `为「${esc(selProj.project_label)}」整理新经验` : '运行离线整理（Dreaming）'}</button>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button type="button" class="btn" id="runDreamBtn">${selProj ? `为「${esc(selProj.project_label)}」整理新经验` : '运行离线整理（Dreaming）'}</button>
+            <button type="button" class="btn" id="runReflectorBtn" title="可选：调用本机只读 AI CLI 深度归纳跨会话纠偏，产出仍 100% 经过 L1 安全门禁与人工拍板">✨ AI 深度提炼</button>
+          </div>
         </div>
 
         ${unimportedAuditConfirmed.length ? `
@@ -2976,7 +2983,56 @@
             </div>
           `
         ) : (
-          rules.length ? `
+          `
+          ${(() => {
+            const gc = ev.gc || { status: 'CLEAN', candidates: [], candidates_count: 0 };
+            const cands = Array.isArray(gc.candidates) ? gc.candidates : [];
+            if (!cands.length) {
+              return rules.length
+                ? `<div class="evolve-gc-clean" id="evolveGcCleanStrip"><span>✨ 规则库很清爽 · 0 条重复规则 · 0 条复发失效</span></div>`
+                : '';
+            }
+            return `
+              <section class="evolve-gc-card" id="evolveGcCard">
+                <div class="evolve-gc-head">
+                  <strong>🧹 规则库瘦身建议（发现 ${safeInt(cands.length, '0')} 项可清理）</strong>
+                  <span class="muted" style="font-size:12px;">全部需你点一下才执行，每一步都保留 Safe Undo 备份</span>
+                </div>
+                <div class="evolve-gc-list">
+                  ${cands.map((c) => {
+                    if (c.kind === 'DUPLICATE_RULE_PAIR') {
+                      return `
+                        <div class="evolve-gc-row" data-gc-id="${esc(c.gc_id)}">
+                          <div class="evolve-gc-info">
+                            <div><span class="pill amber" style="font-size:10.5px;padding:0 6px;margin-right:6px;">重复规则</span><strong>建议保留：</strong>${esc(excerpt(c.keep_rule_text, 90))}</div>
+                            <div class="muted" style="font-size:12px;margin-top:3px;"><strong>建议淘汰冗余：</strong>${esc(excerpt(c.retire_rule_text, 90))}</div>
+                            <div class="muted" style="font-size:12px;margin-top:2px;">${esc(c.summary_zh)}</div>
+                          </div>
+                          <button type="button" class="btn" data-gc-action="retire_rule" data-gc-rule-id="${esc(c.retire_rule_id)}" data-gc-reason="superseded" ${c.can_auto_execute ? '' : 'disabled'}>淘汰冗余规则</button>
+                        </div>`;
+                    }
+                    if (c.kind === 'INEFFECTIVE_RECURRED_RULE') {
+                      return `
+                        <div class="evolve-gc-row" data-gc-id="${esc(c.gc_id)}">
+                          <div class="evolve-gc-info">
+                            <div><span class="pill fail" style="font-size:10.5px;padding:0 6px;margin-right:6px;">复发失效</span>${esc(excerpt(c.retire_rule_text, 95))}</div>
+                            <div class="muted" style="font-size:12px;margin-top:2px;">${esc(c.summary_zh)}</div>
+                          </div>
+                          <button type="button" class="btn-primary" style="padding:5px 12px;font-size:12px;" data-gc-action="retire_rule" data-gc-rule-id="${esc(c.retire_rule_id)}" data-gc-reason="recurred_ineffective" ${c.can_auto_execute ? '' : 'disabled'}>安全撤回</button>
+                        </div>`;
+                    }
+                    return `
+                      <div class="evolve-gc-row" data-gc-id="${esc(c.gc_id)}">
+                        <div class="evolve-gc-info">
+                          <div><span class="pill blue" style="font-size:10.5px;padding:0 6px;margin-right:6px;">旧缓冲清理</span>${esc(c.summary_zh)}</div>
+                        </div>
+                        <button type="button" class="btn" data-gc-action="prune_buffer">清空旧缓冲</button>
+                      </div>`;
+                  }).join('')}
+                </div>
+              </section>`;
+          })()}
+          ${rules.length ? `
             <div class="sheet">
               <ul class="c-list" id="evolveLedgerList">
                 ${rules.map((r) => {
@@ -3000,6 +3056,7 @@
               <strong>规则库里还没有已采纳的经验</strong>
               <div class="muted" style="margin-top:6px;font-size:13.5px;">采纳后会自动存入 <code class="mono">~/.prc/rules/INDEX.md</code>（可选同步到项目 <code class="mono">AGENTS.md</code>），并在后续对话里自动追踪是否还会复发。</div>
             </div>
+          `}
           `
         )}
         <p class="c-hint">点任意一条可在右侧抽屉查看原始对话证据并拍板，支持直接跳回对应对话并无损返回。</p>
@@ -3095,15 +3152,20 @@
       };
     });
 
-    $('runDreamBtn').onclick = async () => {
-      const btn = $('runDreamBtn');
-      btn.disabled = true;
-      btn.textContent = '整理中…';
+    const triggerDream = async ({ useReflector = false } = {}) => {
+      const btn = useReflector ? $('runReflectorBtn') : $('runDreamBtn');
+      const other = useReflector ? $('runDreamBtn') : $('runReflectorBtn');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = useReflector ? 'AI 深度提炼中…' : '整理中…';
+      }
+      if (other) other.disabled = true;
       try {
         const useLibMode = Boolean(selProj && !selProj.bound);
         const res = await apiPost('/api/v1/evolve/dream', {
           project_key: selPk || null,
           storage_mode: useLibMode ? 'prc_library' : 'repo_file',
+          use_reflector: useReflector,
         });
         state.lastDreamCycle = res.cycle;
         if (res.evolve) {
@@ -3112,23 +3174,65 @@
         } else {
           await loadEvolve().catch(() => {});
         }
+        if ((state.evolve?.pending_proposals || []).length > 0) {
+          state.nav.evolve.tab = 'pending';
+        }
         renderSurface();
         const proc = res.cycle?.processed_sources || 0;
         const emitted = res.cycle?.emitted_proposals_count || 0;
         const bufRem = res.cycle?.buffered_signals_remaining || 0;
+        const rStat = String(res.cycle?.reflector_status || '');
+        const rTag = useReflector
+          ? (rStat === 'APPLIED' ? '（已启用 AI Reflector 归纳）' : (rStat.startsWith('FALLBACK') ? '（本机 AI 未就绪，已安全回退离线归纳）' : ''))
+          : '';
         if (proc === 0 && emitted === 0) {
-          showToast(`本次没有新增待整理的会话（此前导入的都已整理过，跨周期缓冲保留 ${safeInt(bufRem, '0')} 条）`, 'ok');
+          showToast(`本次没有新增待整理的会话${rTag}（跨周期缓冲保留 ${safeInt(bufRem, '0')} 条）`, 'ok');
         } else if (emitted > 0) {
-          showToast(`整理完成：扫描 ${safeInt(proc, '0')} 份会话，提炼出 ${safeInt(emitted, '0')} 条待拍板经验`, 'ok');
+          showToast(`整理完成${rTag}：扫描 ${safeInt(proc, '0')} 份会话，提炼出 ${safeInt(emitted, '0')} 条待拍板经验`, 'ok');
         } else {
-          showToast(`整理完成：扫描 ${safeInt(proc, '0')} 份会话，单次线索已暂存缓冲（${safeInt(bufRem, '0')} 条），同类踩坑出现第 2 次会自动合并成规则`, 'ok');
+          showToast(`整理完成${rTag}：扫描 ${safeInt(proc, '0')} 份会话，单次线索已暂存缓冲（${safeInt(bufRem, '0')} 条），同类踩坑出现第 2 次会自动合并成规则`, 'ok');
         }
       } catch (err) {
-        showToast(`离线整理失败：${err.message}`, 'err');
-        btn.disabled = false;
-        btn.textContent = selProj ? `为「${selProj.project_label}」整理新经验` : '运行离线整理（Dreaming）';
+        showToast(`${useReflector ? 'AI 深度提炼' : '离线整理'}失败：${err.message}`, 'err');
+        renderSurface();
       }
     };
+
+    $('runDreamBtn').onclick = () => triggerDream({ useReflector: false });
+    if ($('runReflectorBtn')) {
+      $('runReflectorBtn').onclick = () => triggerDream({ useReflector: true });
+    }
+
+    root.querySelectorAll('[data-gc-action]').forEach((btn) => {
+      btn.onclick = async () => {
+        const action = btn.dataset.gcAction;
+        btn.disabled = true;
+        btn.textContent = '执行中…';
+        try {
+          const payload = { action, project_key: selPk || null };
+          if (action === 'retire_rule') {
+            payload.rule_id = btn.dataset.gcRuleId;
+            payload.reason = btn.dataset.gcReason || 'superseded';
+          }
+          const res = await apiPost('/api/v1/evolve/gc/execute', payload);
+          if (res.evolve) {
+            state.evolve = res.evolve;
+            updatePendingBadge(state.evolve.pending_proposals?.length || 0);
+          } else {
+            await loadEvolve().catch(() => {});
+          }
+          renderSurface();
+          if (action === 'prune_buffer') {
+            showToast(`已安全清理 ${safeInt(res.removed_buffer_count, '0')} 条陈旧/已覆盖缓冲线索`, 'ok');
+          } else {
+            showToast(`已安全淘汰冗余/失效规则（${res.rule_id || ''}），已自动更新本机规则库`, 'ok');
+          }
+        } catch (err) {
+          showToast(`规则库瘦身执行失败：${err.message}`, 'err');
+          renderSurface();
+        }
+      };
+    });
 
     root.querySelectorAll('[data-etab]').forEach((btn) => {
       btn.onclick = () => {

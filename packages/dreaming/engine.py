@@ -465,11 +465,44 @@ def extract_friction_signals_from_run(
             if not isinstance(txt, str) or not txt.strip():
                 continue
             low = txt.lower()
+            matched_preset = False
             for ckey, tgt, det, dlines, hints in _HUMAN_CORRECTION_HINTS:
                 if any(h in low or h in txt for h in hints):
                     q = extract_meaningful_verbatim_quote(txt, matched_hints=tuple(hints), max_len=160)
                     _add(f"human:{ckey}", tgt, det, dlines, ev, "text", q)
+                    matched_preset = True
                     break
+            if not matched_preset and confirmed_event_keys and eff_project_key and eff_source_sha:
+                ev_id_cur = str(ev.get("event_id") or "")
+                cand_qshas = {
+                    qsha
+                    for (cpk, csha, ceid, cfld, qsha) in confirmed_event_keys
+                    if cpk == eff_project_key and csha == eff_source_sha and ceid == ev_id_cur and cfld == "text"
+                }
+                if cand_qshas:
+                    matched_q: str | None = None
+                    default_q = extract_meaningful_verbatim_quote(txt, max_len=160)
+                    if _quote_sha_norm(default_q) in cand_qshas:
+                        matched_q = default_q
+                    else:
+                        for raw_ln in txt.splitlines():
+                            s_ln = raw_ln.strip()
+                            if not s_ln:
+                                continue
+                            s_trim = s_ln[:160]
+                            if _quote_sha_norm(s_trim) in cand_qshas and s_trim in txt:
+                                matched_q = s_trim
+                                break
+                    if matched_q:
+                        _add(
+                            "human:confirmed_general",
+                            "AGENTS.md",
+                            "unregistered:user_confirmed_general",
+                            ("+ 关键步骤动手前必须先对齐用户已核实的偏好与边界，禁止直接按默认假设推进。",),
+                            ev,
+                            "text",
+                            matched_q,
+                        )
 
     # 2) Deterministic repeated strategy loop (same agent >=3 identical failures; exclude UNRESOLVED foreign subagents! P0-02)
     trusted_events = [
@@ -822,19 +855,20 @@ def _run_dreaming_cycle_locked(
                 "quotes": [str(x.get("quote") or "")[:200] for x in items[:6]],
             })
 
-    sem_map: dict[str, dict[str, Any]] = {}
+    from .reflector import synthesize_deterministic_reflection
+
+    sem_map: dict[str, dict[str, Any]] = synthesize_deterministic_reflection(sem_inputs) if qualifying_keys else {}
     semantic_status = "OFFLINE_DETERMINISTIC"
     if qualifying_keys and semantic_synthesizer is not None and allow_remote_cli:
         try:
             res = semantic_synthesizer(sem_inputs)
             if not isinstance(res, dict):
                 raise RuntimeError("SEMANTIC_SYNTHESIZER_NON_DICT")
-            sem_map = res
+            sem_map.update(res)
             semantic_status = "APPLIED"
         except Exception as exc:
             if strict_semantic:
                 raise
-            sem_map = {}
             semantic_status = f"FALLBACK_DETERMINISTIC:{type(exc).__name__}"
 
     emitted_proposals: list[dict[str, Any]] = []
