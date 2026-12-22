@@ -42,7 +42,7 @@
       selectedWorktreeId: '',
       selectedLogRefId: '',
       intervalSec: 5,
-      notifyEnabled: true,
+      notifyEnabled: false,
       handoffOpen: false,
       handoffNodeId: null,
       prevSelected: null,
@@ -50,6 +50,7 @@
       newPinModalOpen: false,
       newPinError: '',
       logPickerOpen: false,
+      settingsModalOpen: false,
       busy: false,
     },
     lastDreamCycle: null,
@@ -77,8 +78,8 @@
         binding_id: null,
         snapshot_version: 0,
         finding_instance_id: null,
-        selected_node_id: 'git_delta',
-        expanded_ids: { git_delta: true, stage_2: true },
+        selected_node_id: null,
+        expanded_ids: {},
         hidden_ids: [],
         dismissed_instance_ids: [],
         scroll_top: 0,
@@ -3577,6 +3578,9 @@
       state.guard.snapshot = res.snapshot || null;
       state.guard.snapshotVersion = Number(res.snapshot?.snapshot_version || 0);
       state.guard.observerState = res.snapshot?.observer_state || 'WATCHING';
+      state.nav.guard.selected_node_id = null;
+      state.nav.guard.finding_instance_id = null;
+      state.nav.guard.expanded_ids = {};
       syncGuardTopDot();
       ensureGuardPolling();
       const modeTip = res.mode === 'hybrid_git_and_log'
@@ -3913,23 +3917,145 @@
     ]));
   }
 
+  function renderGuardSettingsModal() {
+    const bg = $('guardSettingsModal');
+    if (!bg) return;
+    bg.textContent = '';
+    if (!state.guard.settingsModalOpen) {
+      bg.classList.add('hidden');
+      return;
+    }
+    bg.classList.remove('hidden');
+
+    const notifyChk = gEl('input', {
+      id: 'guardNotifyToggle', type: 'checkbox', checked: state.guard.notifyEnabled,
+      onChange: (e) => { state.guard.notifyEnabled = Boolean(e.target.checked); },
+    });
+    const intSel = gEl('select', {
+      id: 'guardIntervalSelect', className: 'guard-input',
+      onChange: (e) => { state.guard.intervalSec = Number(e.target.value || 5); },
+    }, [5, 10, 30].map((s) => gEl('option', {
+      value: String(s),
+      text: `每 ${s} 秒自动检查一次`,
+      selected: Number(state.guard.intervalSec) === s,
+    })));
+
+    const bodyNodes = [
+      gEl('label', { className: 'guard-chk' }, [notifyChk, '发现严重问题或打转时发送 macOS 桌面通知']),
+      gEl('div', { className: 'guard-field' }, [
+        gEl('label', { for: 'guardIntervalSelect', text: '自动刷新频率' }),
+        intSel,
+      ]),
+    ];
+
+    if (state.guard.pins.length > 1) {
+      const pinSel = gEl('select', {
+        id: 'guardPinSelect', className: 'guard-input',
+        onChange: (e) => { state.guard.selectedPinId = e.target.value; },
+      }, state.guard.pins.map((p) => gEl('option', {
+        value: p.pin_id,
+        text: `${p.goal_outcome || p.pin_id} (${p.pin_id})`,
+        selected: p.pin_id === state.guard.selectedPinId,
+      })));
+      bodyNodes.push(gEl('div', { className: 'guard-field' }, [
+        gEl('label', { for: 'guardPinSelect', text: '切换已保存的任务规则（可选）' }),
+        pinSel,
+      ]));
+    }
+
+    bodyNodes.push(gEl('div', {
+      style: 'padding-top:8px;border-top:1px solid var(--hairline-soft);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;',
+    }, [
+      gEl('span', { className: 'muted', text: '需要限制 Agent 不能修改某些目录？' }),
+      gEl('button', {
+        id: 'openNewPinBtn', type: 'button', className: 'btn', text: '高级：设置目录红线…',
+        onClick: async () => {
+          state.guard.settingsModalOpen = false;
+          renderGuardSettingsModal();
+          await refreshGuardWorktrees();
+          state.guard.newPinError = '';
+          state.guard.newPinModalOpen = true;
+          renderGuardNewPinModal();
+        },
+      }),
+    ]));
+
+    bg.appendChild(gEl('div', { className: 'guard-modal guard-modal-sm' }, [
+      gEl('div', { className: 'guard-modal-head' }, [
+        gEl('strong', { id: 'guardSettingsTitle', text: '监控设置与高级规则' }),
+        gEl('button', {
+          type: 'button', className: 'btn', text: '关闭 ✕',
+          onClick: () => { state.guard.settingsModalOpen = false; renderGuardSettingsModal(); },
+        }),
+      ]),
+      gEl('div', { className: 'guard-modal-body' }, bodyNodes),
+      gEl('div', { className: 'guard-modal-foot' }, [
+        gEl('button', {
+          type: 'button', className: 'btn btn-primary', text: '完成',
+          onClick: () => { state.guard.settingsModalOpen = false; renderGuard($('surfaceRoot')); },
+        }),
+      ]),
+    ]));
+  }
+
+  function stepKindIcon(kind, status) {
+    if (status === 'running') return '⏳';
+    if (kind === 'alert') return '⚠️';
+    if (kind === 'edit') return '✏️';
+    if (kind === 'command') return status === 'error' ? '❌' : '💻';
+    if (kind === 'subagent') return '🤖';
+    if (kind === 'read_group' || kind === 'read') return '📖';
+    return '🔹';
+  }
+
+  function buildTechDetailsEl(snap, activePinMeta, finding) {
+    const sc = snap?.source_coverage || {};
+    const lines = [];
+    if (finding) {
+      lines.push(`rule_code: ${finding.code} (${finding.severity})`);
+      lines.push(`lifecycle: ${finding.lifecycle} · #${finding.occurrence_seq || 1}`);
+      if (finding.file_path) lines.push(`file_path: ${finding.file_path}`);
+      if (finding.line) lines.push(`line: L${finding.line}`);
+      for (const ref of (finding.evidence_refs || []).slice(0, 3)) {
+        lines.push(`evidence [${ref.evidence_type}]: ${ref.line ? 'L' + ref.line + ' ' : ''}${ref.field || ''} -> ${(ref.quote || '').slice(0, 90)}`);
+      }
+    }
+    if (activePinMeta) {
+      lines.push(`pin_id: ${activePinMeta.pin_id}`);
+      lines.push(`base_commit: ${activePinMeta.base_commit || '-'}${sc.base_commit_fallback ? ' (fallback)' : ''}`);
+      lines.push(`immutable: ${sc.checked_immutable_count || 0}/${sc.total_immutable_count || (activePinMeta.immutable_refs || []).length}`);
+      lines.push(`allowed: ${(activePinMeta.allowed_globs || []).join(', ') || '*'}`);
+      lines.push(`forbidden: ${(activePinMeta.forbidden_globs || []).join(', ') || 'none'}`);
+    }
+    lines.push(`coverage: git=${sc.git || '-'} · log=${sc.log || '-'} · obs=${snap?.observer_state || '-'}`);
+    const det = gEl('details', { className: 'tech-details' }, [
+      gEl('summary', { text: '技术详情（可选）' }),
+      gEl('div', { className: 'guard-code', text: lines.join('\n') }),
+    ]);
+    return det;
+  }
+
   function renderGuard(root, opts = {}) {
     root.textContent = '';
     syncGuardTopDot();
     renderGuardNewPinModal();
     renderGuardLogPickerModal();
+    renderGuardSettingsModal();
 
     const page = gEl('main', { id: 'guardPage', className: 'guard-page' });
     root.appendChild(page);
 
     if (!state.guard.pins.length) {
       page.appendChild(gEl('section', { id: 'guardEmptyState', className: 'guard-empty' }, [
-        gEl('span', { className: 'pill blue', text: '只读实时防跑偏监控 · 零表单一键直连' }),
-        gEl('h2', { style: 'margin:4px 0 0;font-size:18px;', text: '直接选择正在运行的任务，开始实时监控' }),
-        gEl('p', { style: 'margin:0;color:var(--body);max-width:520px;', text: '点一下即可从本机 6 个 Agent 工具（Antigravity / Codex / Claude Code / DSH / Gemini / Pi）里选中正在跑的任务，零配置开启实时进度流程图与防打转告警。' }),
+        gEl('span', { className: 'pill blue', text: '零配置实时监控 · 全大白话看懂 AI 进展' }),
+        gEl('h2', { style: 'margin:4px 0 0;font-size:19px;', text: '选择一个正在运行的任务，开始实时追踪' }),
+        gEl('p', {
+          style: 'margin:0;color:var(--body);max-width:500px;line-height:1.6;',
+          text: '点一下即可连接到你正在跑的 AI 对话：每发一轮消息都会自动续写到任务执行树上，清楚总结干了什么、改了什么文件、有没有报错打转。',
+        }),
         gEl('button', {
           id: 'guardQuickPickBtn', type: 'button', className: 'btn btn-primary',
-          style: 'padding:9px 18px;font-size:13.5px;',
+          style: 'padding:9px 20px;font-size:13.5px;',
           text: state.guard.busy ? '正在连接任务…' : '🔍 选择正在运行的任务',
           disabled: state.guard.busy,
           onClick: runGuardDiscoverLogs,
@@ -3937,7 +4063,7 @@
         gEl('div', { className: 'guard-empty-links' }, [
           gEl('button', {
             id: 'openNewPinBtn', type: 'button', className: 'guard-link-btn',
-            text: '高级：自定义目录红线与 10 项基线规则',
+            text: '高级：手动配置目录红线与不可变文件',
             onClick: async () => {
               await refreshGuardWorktrees();
               state.guard.newPinError = '';
@@ -3961,197 +4087,146 @@
       skipped_diff_files_count: 0,
     };
     const obs = snap?.observer_state || state.guard.observerState || 'IDLE';
-    const verdict = snap?.rule_verdict || 'INDETERMINATE';
-    const execEv = snap?.execution_evidence || 'NONE';
     const findings = Array.isArray(snap?.findings) ? snap.findings : [];
+    const activeAll = findings.filter((f) => f.lifecycle !== 'RECOVERED_EVIDENCE');
     const h = evaluateGuardHealth(snap);
+    const activePinMeta = snap?.pin || state.guard.pins.find((p) => p.pin_id === state.guard.selectedPinId) || state.guard.pins[0];
+    const turns = Array.isArray(snap?.stages) ? snap.stages : [];
+    const isGitOnly = !snap || sc.log === 'NOT_ATTACHED' || sc.log === 'UNAVAILABLE' || !turns.length;
 
-    const hiddenSet = new Set(state.nav.guard.hidden_ids || []);
     const dismissedSet = new Set(state.nav.guard.dismissed_instance_ids || []);
     const expandedMap = state.nav.guard.expanded_ids || {};
+    const activeVisible = activeAll.filter((f) => !dismissedSet.has(f.finding_instance_id));
 
-    // Control Bar
-    const pinSel = gEl('select', {
-      id: 'guardPinSelect', className: 'guard-select', 'aria-label': '选择任务基线',
-      onChange: (e) => { state.guard.selectedPinId = e.target.value; },
-    }, state.guard.pins.map((p) => gEl('option', {
-      value: p.pin_id,
-      text: `Pin: ${p.pin_id}`,
-      selected: p.pin_id === state.guard.selectedPinId,
-    })));
-
-    const wtSel = gEl('select', {
-      id: 'guardWorktreeSelect', className: 'guard-select', 'aria-label': '选择工作树',
-      onChange: (e) => { state.guard.selectedWorktreeId = e.target.value; },
-    }, state.guard.worktrees.length
-      ? state.guard.worktrees.map((w) => gEl('option', {
-          value: w.worktree_id,
-          text: `Worktree: ${w.label}`,
-          selected: w.worktree_id === state.guard.selectedWorktreeId,
-        }))
-      : [gEl('option', { value: '', text: 'Worktree: 默认主仓' })]);
-
-    const logOpts = [gEl('option', { value: '', text: '未连接日志（仅 Git 护栏）', selected: !state.guard.selectedLogRefId })];
-    for (const lg of state.guard.logs) {
-      logOpts.push(gEl('option', {
-        value: lg.log_ref_id,
-        text: lg.label,
-        selected: lg.log_ref_id === state.guard.selectedLogRefId,
-      }));
+    // Default selection: latest turn (when log attached) or git_delta (when Git-only)
+    if (!state.nav.guard.selected_node_id) {
+      if (!isGitOnly && turns.length) {
+        state.nav.guard.selected_node_id = turns[turns.length - 1].id;
+      } else {
+        state.nav.guard.selected_node_id = 'git_delta';
+      }
     }
-    const logSel = gEl('select', {
-      id: 'guardLogSelect', className: 'guard-select', 'aria-label': '已显式绑定的会话日志',
-      onChange: (e) => { state.guard.selectedLogRefId = e.target.value; },
-    }, logOpts);
 
-    const intSel = gEl('select', {
-      id: 'guardIntervalSelect', className: 'guard-select guard-interval', 'aria-label': '巡检间隔',
-      onChange: (e) => { state.guard.intervalSec = Number(e.target.value || 5); },
-    }, [5, 10, 30].map((s) => gEl('option', {
-      value: String(s),
-      text: `每 ${s} 秒`,
-      selected: Number(state.guard.intervalSec) === s,
-    })));
+    // ---------- 1) Minimal Plain-Chinese Top Bar ----------
+    const projName = snap?.task_project || activePinMeta?.project_label || snap?.worktree_label || '当前任务';
+    const provText = snap?.task_provider && snap.task_provider !== 'git'
+      ? providerDisplayName(snap.task_provider)
+      : (sc.git === 'AVAILABLE' ? '仅本地代码目录' : 'AI 对话');
+    const topVerb = obs === 'WATCHING' ? '正在监控' : (obs === 'STOPPED' ? '已暂停监控' : '已连接');
 
-    const notifyChk = gEl('input', {
-      id: 'guardNotifyToggle', type: 'checkbox', checked: state.guard.notifyEnabled,
-      onChange: (e) => { state.guard.notifyEnabled = Boolean(e.target.checked); },
-    });
+    let dotCls = 'guard-active-dot muted';
+    let chipCls = 'guard-status-chip muted';
+    let chipText = '已暂停';
+    let chipClick = null;
 
-    page.appendChild(gEl('section', { id: 'guardControlBar', className: 'guard-ctrl' }, [
-      gEl('div', { className: 'guard-ctrl-group' }, [
-        gEl('button', {
-          id: 'guardDiscoverLogBtn', type: 'button', className: 'btn btn-primary', text: '🔍 选择/切换任务…',
-          onClick: runGuardDiscoverLogs,
-        }),
-        pinSel,
-        wtSel,
-        logSel,
+    if (h.hasP0) {
+      const p0Cnt = activeAll.filter((f) => f.severity === 'P0').length;
+      const firstP0 = activeAll.find((f) => f.severity === 'P0');
+      dotCls = 'guard-active-dot fail';
+      chipCls = 'guard-status-chip fail';
+      chipText = `发现 ${p0Cnt} 项严重问题：${firstP0?.plain_title || '需要处理'}`;
+      chipClick = () => {
+        state.guard.handoffOpen = false;
+        state.nav.guard.selected_node_id = 'fence_' + firstP0.guardrail;
+        state.nav.guard.finding_instance_id = firstP0.finding_instance_id;
+        renderGuard($('surfaceRoot'));
+      };
+    } else if (h.hasP1) {
+      const p1Cnt = activeAll.filter((f) => f.severity === 'P1').length;
+      const firstP1 = activeAll.find((f) => f.severity === 'P1');
+      dotCls = 'guard-active-dot amber';
+      chipCls = 'guard-status-chip amber';
+      chipText = `发现 ${p1Cnt} 条提醒：${firstP1?.plain_title || '建议查看'}`;
+      chipClick = () => {
+        state.guard.handoffOpen = false;
+        state.nav.guard.selected_node_id = 'fence_' + firstP1.guardrail;
+        state.nav.guard.finding_instance_id = firstP1.finding_instance_id;
+        renderGuard($('surfaceRoot'));
+      };
+    } else if (obs === 'WATCHING') {
+      if (sc.git === 'UNAVAILABLE' || sc.log === 'UNAVAILABLE') {
+        dotCls = 'guard-active-dot amber';
+        chipCls = 'guard-status-chip amber';
+        chipText = '部分数据源不可用';
+      } else if (sc.git === 'NOT_BOUND') {
+        dotCls = 'guard-active-dot';
+        chipCls = 'guard-status-chip ok';
+        chipText = '运行正常（仅对话监控）';
+      } else {
+        dotCls = 'guard-active-dot';
+        chipCls = 'guard-status-chip ok';
+        chipText = '运行正常';
+      }
+    } else if (obs === 'IDLE' && !snap) {
+      chipText = '点击「开始监控」开始';
+    }
+
+    const statusChipEl = gEl('span', chipClick ? gInteractive({ className: chipCls, text: chipText }, chipClick) : { className: chipCls, text: chipText });
+
+    page.appendChild(gEl('section', { id: 'guardControlBar', className: 'guard-topbar' }, [
+      gEl('div', { className: 'guard-topbar-left' }, [
+        gEl('span', { className: dotCls }),
+        gEl('span', { className: 'guard-topbar-title', text: `${topVerb}：${projName}（${provText}）` }),
+        statusChipEl,
       ]),
-      gEl('div', { className: 'guard-ctrl-group' }, [
-        intSel,
-        gEl('label', { className: 'guard-chk' }, [notifyChk, 'macOS 通知']),
+      gEl('div', { className: 'guard-topbar-actions' }, [
         gEl('button', {
-          id: 'guardCheckOnceBtn', type: 'button', className: 'btn',
-          text: state.guard.busy ? '检查中…' : '立即检查',
-          disabled: state.guard.busy,
-          onClick: runGuardCheckOnce,
+          id: 'guardDiscoverLogBtn', type: 'button', className: 'btn',
+          text: '切换任务',
+          onClick: runGuardDiscoverLogs,
         }),
         gEl('button', {
           id: 'guardWatchToggleBtn', type: 'button',
-          className: obs === 'WATCHING' ? 'btn btn-danger' : 'btn btn-primary',
-          text: obs === 'WATCHING' ? '停止监控' : '开始实时监控',
+          className: obs === 'WATCHING' ? 'btn' : 'btn btn-primary',
+          text: obs === 'WATCHING' ? '暂停监控' : '开始监控',
           disabled: state.guard.busy,
           onClick: toggleGuardWatch,
         }),
         gEl('button', {
-          id: 'openNewPinBtn', type: 'button', className: 'btn', text: '⚙ 高级规则',
-          onClick: async () => {
-            await refreshGuardWorktrees();
-            state.guard.newPinError = '';
-            state.guard.newPinModalOpen = true;
-            renderGuardNewPinModal();
-          },
+          id: 'guardSettingsBtn', type: 'button', className: 'btn',
+          text: '⚙ 设置',
+          onClick: () => { state.guard.settingsModalOpen = true; renderGuardSettingsModal(); },
         }),
       ]),
     ]));
 
-    // 4-Dimensional Status Strip (Zero False-Green)
-    const obsLabel = { IDLE: '待机', CHECKING: '检查中', WATCHING: '监控中', STOPPED: '已停止', DISCONNECTED: '已断开' }[obs] || obs;
-    const gitCovMap = { AVAILABLE: ['ok', 'Git：可用'], NOT_BOUND: ['muted', 'Git：未绑定（仅日志监控）'], DEGRADED: ['amber', 'Git：部分降级'], UNAVAILABLE: ['fail', 'Git：不可用'] }[sc.git] || ['muted', 'Git：未知'];
-    const logCovMap = { NOT_ATTACHED: ['muted', '日志：未连接'], AVAILABLE: ['ok', '日志：已连接'], PARTIAL: ['amber', '日志：部分覆盖'], STALE: ['amber', '日志：已陈旧'], UNAVAILABLE: ['fail', '日志：不可用'] }[sc.log] || ['muted', String(sc.log)];
-    const verdictMap = {
-      NO_ANOMALY_OBSERVED: [h.isCleanGreen ? 'ok' : 'amber', h.isCleanGreen ? '规则：本次未发现异常' : '规则：未见告警（观察/覆盖未全绿）'],
-      P0_VIOLATION: ['fail', '规则：命中 P0 严重违规'],
-      P1_DRIFT: ['amber', '规则：命中 P1 跑偏'],
-      INDETERMINATE: ['muted', '规则：无法判断'],
-    }[verdict] || ['muted', verdict];
-    const execMap = {
-      NONE: ['muted', '执行证据：无'],
-      ACTIVITY_OBSERVED: ['blue', '执行证据：已观测活动'],
-      TERMINAL_ENDED: ['ok', '执行证据：会话已结束'],
-      TERMINAL_ABORTED: ['amber', '执行证据：会话已中止'],
-      TERMINAL_UNKNOWN: ['amber', '执行证据：终态未知'],
-    }[execEv] || ['muted', execEv];
-
-    const dims = [
-      gEl('span', { className: 'pill ' + (obs === 'WATCHING' ? 'blue' : 'muted'), text: `观察器：${obsLabel}` }),
-      gEl('span', { className: 'pill ' + gitCovMap[0], text: gitCovMap[1] }),
-      gEl('span', { className: 'pill ' + logCovMap[0], text: logCovMap[1] }),
-      gEl('span', { className: 'pill ' + verdictMap[0], text: verdictMap[1] }),
-      gEl('span', { className: 'pill ' + execMap[0], text: execMap[1] }),
-    ];
-    if (sc.log_worktree_correlation === 'UNVERIFIED') {
-      dims.push(gEl('span', { className: 'pill amber', text: '日志-工作树关联未验证' }));
-    }
-
-    page.appendChild(gEl('section', { id: 'guardCoverage', className: 'guard-cov' }, [
-      gEl('div', { className: 'guard-cov-dims' }, dims),
-      gEl('span', { className: 'guard-cov-lbl', text: '只读观察 · 与 Evolve 写入隔离' }),
-    ]));
-
-    // Left Canvas + Right Inspector
+    // ---------- 2) Left Canvas: Expandable Live Task Execution Tree ----------
     const canvas = gEl('section', { id: 'guardCanvas', className: 'guard-canvas' });
     const inspector = gEl('aside', { id: 'guardInspector', className: 'guard-inspector' });
 
-    // 1) In-Flow Non-Overlapping Alert Region
+    // Alert Strip (plain Chinese, calm, non-overlapping)
     const alertRegion = gEl('div', { id: 'guardAlertRegion' });
     if (snap?.log_error_note) {
-      alertRegion.appendChild(gEl('div', { className: 'guard-alert-banner degraded', style: 'margin-bottom:7px;' }, [
-        gEl('div', { className: 'guard-alert-head' }, [
-          gEl('strong', { style: 'color:var(--amber);', text: '⚠ 日志来源降级 · Git 护栏独立持续发布' }),
-          gEl('button', { type: 'button', className: 'btn', text: '重新选择日志…', onClick: runGuardDiscoverLogs }),
+      alertRegion.appendChild(gEl('div', { className: 'guard-alert-banner degraded' }, [
+        gEl('div', { className: 'guard-alert-text' }, [
+          gEl('strong', { text: '对话日志暂时断开' }),
+          gEl('span', { text: snap.log_error_note }),
         ]),
-        gEl('div', { text: snap.log_error_note }),
+        gEl('div', { className: 'guard-alert-actions' }, [
+          gEl('button', { type: 'button', className: 'btn', text: '重新选择任务', onClick: runGuardDiscoverLogs }),
+        ]),
       ]));
     }
-    const activeVisible = findings.filter((f) => f.lifecycle !== 'RECOVERED_EVIDENCE' && !dismissedSet.has(f.finding_instance_id));
-    const recoveredList = findings.filter((f) => f.lifecycle === 'RECOVERED_EVIDENCE');
     if (activeVisible.length > 0) {
       const p0 = activeVisible.find((f) => f.severity === 'P0');
-      const p1 = activeVisible.find((f) => f.severity === 'P1');
-      const lead = p0 || p1;
-      const notifyText = snap?.desktop_notified ? '已发送 macOS 通知' : (state.guard.notifyEnabled ? '桌面通知未发送' : '通知未开启');
-      const acts = [];
-      if (p0) {
-        acts.push(gEl('button', {
-          type: 'button', className: 'btn btn-primary', text: '1. 查看 P0 证据',
-          onClick: () => {
-            state.guard.handoffOpen = false;
-            state.nav.guard.selected_node_id = 'fence_' + p0.guardrail;
-            state.nav.guard.finding_instance_id = p0.finding_instance_id;
-            renderGuard($('surfaceRoot'));
-          },
-        }));
-      }
-      if (p1) {
-        acts.push(gEl('button', {
-          type: 'button', className: p0 ? 'btn' : 'btn btn-primary', text: `${p0 ? '2. ' : '1. '}查看 P1 告警`,
-          onClick: () => {
-            state.guard.handoffOpen = false;
-            state.nav.guard.selected_node_id = 'fence_' + p1.guardrail;
-            state.nav.guard.finding_instance_id = p1.finding_instance_id;
-            renderGuard($('surfaceRoot'));
-          },
-        }));
-      }
-      acts.push(gEl('button', {
-        type: 'button', className: 'btn', text: '整理续聊交接草稿',
-        onClick: () => openGuardHandoff('fence_' + lead.guardrail),
-      }));
-
-      const bannerTitle = activeVisible.length > 1
-        ? (p0 ? `同时捕获 ${activeVisible.length} 项告警（P0 已置顶）` : `同时捕获 ${activeVisible.length} 项 P1 预警`)
-        : lead.title;
-      const bannerNodes = [
-        gEl('div', { className: 'guard-alert-head' }, [
-          gEl('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' }, [
-            gEl('span', { className: 'pill ' + (p0 ? 'fail' : 'amber'), text: p0 ? 'P0 优先' : 'P1 预警' }),
-            gEl('strong', { text: bannerTitle }),
-            gEl('span', { className: 'pill muted', text: notifyText }),
-          ]),
+      const lead = p0 || activeVisible[0];
+      alertRegion.appendChild(gEl('div', { className: 'guard-alert-banner' + (p0 ? '' : ' p1') }, [
+        gEl('div', { className: 'guard-alert-text' }, [
+          gEl('strong', { text: (p0 ? '🔴 严重问题：' : '🟡 运行提醒：') + (lead.plain_title || lead.title) }),
+          gEl('span', { style: 'color:var(--body);', text: lead.plain_what || lead.summary || '' }),
+        ]),
+        gEl('div', { className: 'guard-alert-actions' }, [
           gEl('button', {
-            type: 'button', className: 'guard-mini-btn', text: `忽略此告警 (#${lead.occurrence_seq || 1}) ✕`,
+            type: 'button', className: p0 ? 'btn btn-primary' : 'btn', text: '查看怎么处理 →',
+            onClick: () => {
+              state.guard.handoffOpen = false;
+              state.nav.guard.selected_node_id = 'fence_' + lead.guardrail;
+              state.nav.guard.finding_instance_id = lead.finding_instance_id;
+              renderGuard($('surfaceRoot'));
+            },
+          }),
+          gEl('button', {
+            type: 'button', className: 'guard-mini-btn', text: '忽略',
             onClick: () => {
               dismissedSet.add(lead.finding_instance_id);
               state.nav.guard.dismissed_instance_ids = Array.from(dismissedSet);
@@ -4159,125 +4234,91 @@
             },
           }),
         ]),
-      ];
-      if (lead.summary && lead.summary !== bannerTitle) {
-        bannerNodes.push(gEl('div', { text: lead.summary }));
-      }
-      bannerNodes.push(gEl('div', { className: 'guard-alert-actions' }, acts));
-      alertRegion.appendChild(gEl('div', { className: 'guard-alert-banner ' + (p0 ? '' : 'p1') }, bannerNodes));
-    } else if (recoveredList.length > 0) {
-      const recNodes = [
-        gEl('div', { className: 'guard-alert-head' }, [
-          gEl('span', { className: 'pill ok', text: '同目标恢复留痕' }),
-          gEl('strong', { text: recoveredList[0].title }),
-        ]),
-      ];
-      if (recoveredList[0].summary && recoveredList[0].summary !== recoveredList[0].title) {
-        recNodes.push(gEl('div', { text: recoveredList[0].summary }));
-      }
-      alertRegion.appendChild(gEl('div', { className: 'guard-alert-banner recovered' }, recNodes));
+      ]));
     }
     if (alertRegion.childNodes.length > 0) canvas.appendChild(alertRegion);
 
-    // 2) Layer A · Bounded Upper Progress Flow (Git-Only vs Log-Attached DERIVED)
-    const isGitOnly = !snap || sc.log === 'NOT_ATTACHED' || sc.log === 'UNAVAILABLE' || !(snap.stages || []).length;
-    const restoreBtn = hiddenSet.size > 0
-      ? gEl('button', {
-          id: 'guardRestoreHidden', type: 'button', className: 'guard-mini-btn blue',
-          text: `↺ 恢复已隐藏节点 (${hiddenSet.size})`,
-          onClick: () => { state.nav.guard.hidden_ids = []; renderGuard($('surfaceRoot')); },
-        })
-      : gEl('span', { id: 'guardRestoreHidden', className: 'hidden' });
+    // Tree Header
+    const allExpanded = !isGitOnly && turns.length > 0 && turns.every((t) => expandedMap[t.id] !== false && (expandedMap[t.id] === true || t.is_latest));
+    const treeHeaderActions = [];
+    if (!isGitOnly && turns.length > 0) {
+      treeHeaderActions.push(gEl('button', {
+        type: 'button', className: 'guard-mini-btn',
+        text: allExpanded ? '全部收起' : '全部展开',
+        onClick: () => {
+          const next = !allExpanded;
+          for (const t of turns) expandedMap[t.id] = next;
+          state.nav.guard.expanded_ids = expandedMap;
+          renderGuard($('surfaceRoot'));
+        },
+      }));
+    }
+    treeHeaderActions.push(gEl('button', {
+      id: 'guardCheckOnceBtn', type: 'button', className: 'guard-mini-btn',
+      text: state.guard.busy ? '刷新中…' : '立即刷新',
+      disabled: state.guard.busy,
+      onClick: runGuardCheckOnce,
+    }));
 
     canvas.appendChild(gEl('div', { className: 'guard-section-bar' }, [
-      gEl('span', { text: isGitOnly ? '工作树检查流 (Git-Only)' : '日志派生阶段流 (DERIVED)' }),
-      restoreBtn,
+      gEl('div', { className: 'guard-section-title' }, [
+        gEl('span', { text: isGitOnly ? '代码改动监视' : '任务执行树' }),
+        gEl('span', {
+          className: 'pill ' + (obs === 'WATCHING' ? 'blue' : 'muted'),
+          text: isGitOnly
+            ? `连接后变动 ${(snap?.changed_files || []).length} 个文件`
+            : `共 ${turns.length} 轮对话 · ${obs === 'WATCHING' ? '实时同步中' : '已暂停同步'}`,
+        }),
+      ]),
+      gEl('div', { className: 'guard-section-actions' }, treeHeaderActions),
     ]));
 
-    const flow = gEl('div', { id: 'guardStageFlow', className: 'guard-flow' });
-    const activePinMeta = snap?.pin || state.guard.pins.find((p) => p.pin_id === state.guard.selectedPinId) || state.guard.pins[0];
+    // Tree Container (`#guardStageFlow`)
+    const treeEl = gEl('div', { id: 'guardStageFlow', className: 'guard-tree' });
     const findingByPath = new Map();
-    for (const f of findings) {
-      if (f.file_path && f.lifecycle !== 'RECOVERED_EVIDENCE') findingByPath.set(f.file_path, f);
+    for (const f of activeAll) {
+      if (f.file_path) findingByPath.set(f.file_path, f);
     }
 
-    // Node 0: Task Pin
-    flow.appendChild(gEl('div', { className: 'guard-col', style: 'max-width:195px;' }, [
-      gEl('div', gInteractive({
-        className: 'guard-node ok' + (state.nav.guard.selected_node_id === 'pin' ? ' sel' : ''),
-      }, () => {
-        state.guard.handoffOpen = false;
-        state.nav.guard.selected_node_id = 'pin';
-        state.nav.guard.finding_instance_id = null;
-        renderGuard($('surfaceRoot'));
-      }), [
-        gEl('div', { className: 'guard-eyebrow', style: 'color:var(--ok);', text: '0 · 任务基线 (Pin)' }),
-        gEl('div', { className: 'guard-title', text: activePinMeta.pin_id }),
-        gEl('div', { className: 'guard-sub', text: `不可变 ${sc.checked_immutable_count || 0}/${sc.total_immutable_count || (activePinMeta.immutable_refs || []).length} · 禁区 ${(activePinMeta.forbidden_globs || []).length}` }),
-        gEl('div', { className: 'guard-node-foot' }, [
-          gEl('span', { className: 'mono', style: 'color:var(--muted);', text: `base ${(activePinMeta.base_commit || '-').slice(0, 7)}` }),
-          gEl('button', { type: 'button', className: 'guard-mini-btn blue', text: '交接草稿', onClick: (e) => { e.stopPropagation(); openGuardHandoff('pin'); } }),
-        ]),
-      ]),
-    ]));
-
     if (isGitOnly) {
-      const initList = snap?.initial_dirty || [];
       const changedList = snap?.changed_files || [];
-      const hasGitP0 = findings.some((f) => (f.guardrail === 'scope' || f.guardrail === 'baseline') && f.lifecycle !== 'RECOVERED_EVIDENCE');
-      const visibleFiles = changedList.filter((item) => !hiddenSet.has('file_' + item.path) || findingByPath.has(item.path));
-      const hiddenCount = changedList.length - visibleFiles.length;
-      const deltaExp = Boolean(expandedMap.git_delta);
+      const initList = snap?.initial_dirty || [];
+      const hasGitP0 = activeAll.some((f) => f.guardrail === 'scope' || f.guardrail === 'baseline');
+      const deltaExp = expandedMap.git_delta !== false;
 
-      flow.appendChild(gEl('div', { className: 'guard-arrow', text: '→' }));
-      flow.appendChild(gEl('div', { className: 'guard-col' }, [
-        gEl('div', gInteractive({
-          className: 'guard-node muted' + (state.nav.guard.selected_node_id === 'git_init' ? ' sel' : ''),
-        }, () => {
-          state.guard.handoffOpen = false;
-          state.nav.guard.selected_node_id = 'git_init';
-          state.nav.guard.finding_instance_id = null;
-          renderGuard($('surfaceRoot'));
-        }), [
-          gEl('div', { className: 'guard-eyebrow', style: 'color:var(--muted);', text: '1 · 首次采样存量' }),
-          gEl('div', { className: 'guard-title', text: `存量文件 ${initList.length} 个（已存指纹）` }),
-          gEl('div', { className: 'guard-sub', text: initList.length ? initList.slice(0, 3).map((x) => `${x.path} (${x.sha})`).join(', ') : '连接时工作树干净' }),
-        ]),
-      ]));
-
-      flow.appendChild(gEl('div', { className: 'guard-arrow', text: '→' }));
-      const deltaCol = gEl('div', { className: 'guard-col' }, [
-        gEl('div', gInteractive({
-          className: `guard-node ${hasGitP0 ? 'fail' : 'blue'}${state.nav.guard.selected_node_id === 'git_delta' ? ' sel' : ''}`,
-        }, () => {
+      const deltaCard = gEl('div', {
+        className: `guard-turn${hasGitP0 ? ' alert-p0' : ' latest'}${state.nav.guard.selected_node_id === 'git_delta' ? ' sel' : ''}`,
+      }, [
+        gEl('div', gInteractive({ className: 'guard-turn-head' }, () => {
           state.guard.handoffOpen = false;
           state.nav.guard.selected_node_id = 'git_delta';
           state.nav.guard.finding_instance_id = null;
           renderGuard($('surfaceRoot'));
         }), [
-          gEl('div', { className: 'guard-eyebrow', style: `color:${hasGitP0 ? 'var(--fail)' : 'var(--blue)'};` }, [
-            '2 · 最近观测变化',
-            hiddenCount > 0 ? gEl('span', { className: 'pill muted', text: `已隐藏 ${hiddenCount}` }) : null,
-          ]),
-          gEl('div', { className: 'guard-title', text: snap ? `连接后新增变动 ${changedList.length} 个` : '尚未采样（点击「立即检查」或「开始实时监控」）' }),
-          gEl('div', { className: 'guard-sub', text: hasGitP0 ? '含 P0 越界改动（见下方护栏）' : '均位于允许范围内或尚无改动' }),
-          gEl('div', { className: 'guard-node-foot' }, [
-            changedList.length > 0
-              ? gEl('button', {
-                  type: 'button', className: 'guard-mini-btn',
-                  text: deltaExp ? `▾ 收起 (${visibleFiles.length})` : `▸ 展开 ${visibleFiles.length} 个`,
-                  onClick: (e) => { e.stopPropagation(); expandedMap.git_delta = !deltaExp; state.nav.guard.expanded_ids = expandedMap; renderGuard($('surfaceRoot')); },
-                })
-              : gEl('span', { className: 'guard-cov-lbl', text: '0 变动' }),
-            gEl('button', { type: 'button', className: 'guard-mini-btn blue', text: '交接草稿', onClick: (e) => { e.stopPropagation(); openGuardHandoff('git_delta'); } }),
+          gEl('span', { className: 'guard-turn-num', text: '改' }),
+          gEl('div', { className: 'guard-turn-main' }, [
+            gEl('div', { className: 'guard-turn-title-row' }, [
+              gEl('span', { className: 'guard-turn-title', text: snap ? `监控开始后新增改动 ${changedList.length} 个文件` : '点击上方「开始监控」开始检测改动' }),
+              changedList.length > 0
+                ? gEl('button', {
+                    type: 'button', className: 'guard-turn-toggle',
+                    text: deltaExp ? '▾ 收起' : `▸ 展开 (${changedList.length})`,
+                    onClick: (e) => { e.stopPropagation(); expandedMap.git_delta = !deltaExp; state.nav.guard.expanded_ids = expandedMap; renderGuard($('surfaceRoot')); },
+                  })
+                : null,
+            ]),
+            gEl('div', { className: 'guard-turn-summary', text: hasGitP0 ? '检测到改到了受保护的文件，请点击标红文件查看处理建议。' : (changedList.length ? '目前所有改动都在允许范围内。' : '当前代码目录还没有新的改动。') }),
           ]),
         ]),
       ]);
-      if (deltaExp && visibleFiles.length > 0) {
-        const sub = gEl('div', { className: 'guard-subtree' + (hasGitP0 ? ' fail' : '') });
-        for (const item of visibleFiles) {
+
+      if (deltaExp && changedList.length > 0) {
+        const stepsWrap = gEl('div', { className: 'guard-steps' });
+        for (const item of changedList) {
           const badF = findingByPath.get(item.path);
-          sub.appendChild(gEl('div', gInteractive({ className: 'guard-child' + (badF ? ' fail' : '') }, () => {
+          stepsWrap.appendChild(gEl('div', gInteractive({
+            className: 'guard-step' + (badF ? ' err' : ''),
+          }, () => {
             state.guard.handoffOpen = false;
             if (badF) {
               state.nav.guard.selected_node_id = 'fence_' + badF.guardrail;
@@ -4288,320 +4329,447 @@
             }
             renderGuard($('surfaceRoot'));
           }), [
-            gEl('div', { className: 'guard-child-text' }, [
-              gEl('div', { className: 'mono', style: badF ? 'color:var(--fail);font-weight:700;' : 'font-weight:600;', text: item.path }),
-              gEl('div', { className: 'guard-child-meta', text: badF ? `${badF.severity} · ${badF.code}` : item.state }),
+            gEl('div', { className: 'guard-step-left' }, [
+              gEl('span', { className: 'guard-step-icon', text: badF ? '⚠️' : '✏️' }),
+              gEl('div', { className: 'guard-step-body' }, [
+                gEl('div', { className: 'guard-step-title mono', text: item.path }),
+                gEl('div', { className: 'guard-step-sub', text: badF ? (badF.plain_title || '越界修改') : (item.state === 'NEW_SINCE_ATTACH' ? '监控后新增改动' : '监控前已有改动，刚被再次修改') }),
+              ]),
             ]),
-            badF
-              ? gEl('span', { className: 'pill fail', text: badF.severity })
-              : gEl('button', {
-                  type: 'button', className: 'guard-mini-btn', text: '隐藏',
-                  onClick: (e) => { e.stopPropagation(); hiddenSet.add('file_' + item.path); state.nav.guard.hidden_ids = Array.from(hiddenSet); renderGuard($('surfaceRoot')); },
-                }),
+            badF ? gEl('span', { className: 'pill fail', text: '越界' }) : gEl('span', { className: 'pill ok', text: '正常' }),
           ]));
         }
-        deltaCol.appendChild(sub);
+        deltaCard.appendChild(stepsWrap);
       }
-      flow.appendChild(deltaCol);
+      treeEl.appendChild(deltaCard);
+
+      if (initList.length > 0) {
+        treeEl.appendChild(gEl('div', { className: 'guard-turn' }, [
+          gEl('div', { className: 'guard-turn-head' }, [
+            gEl('span', { className: 'guard-turn-num', text: '旧' }),
+            gEl('div', { className: 'guard-turn-main' }, [
+              gEl('div', { className: 'guard-turn-title', text: `开始监控前已有的未提交文件（${initList.length} 个）` }),
+              gEl('div', { className: 'guard-turn-summary', text: initList.slice(0, 4).map((x) => x.path).join('、') + (initList.length > 4 ? ' 等' : '') }),
+            ]),
+          ]),
+        ]));
+      }
+
+      treeEl.appendChild(gEl('div', { className: 'guard-live-tail' }, [
+        gEl('span', { text: '提示：当前只盯本地代码目录。' }),
+        gEl('button', { type: 'button', className: 'guard-mini-btn blue', text: '关联正在运行的 AI 对话 →', onClick: runGuardDiscoverLogs }),
+      ]));
     } else {
-      for (const st of (snap.stages || [])) {
-        flow.appendChild(gEl('div', { className: 'guard-arrow', text: '→' }));
-        const allCh = st.children || [];
-        const visibleCh = allCh.filter((c) => !hiddenSet.has(c.id) || c.severity === 'P0');
-        const hiddenCount = allCh.length - visibleCh.length;
-        const hiddenHasP1 = allCh.some((c) => hiddenSet.has(c.id) && c.severity === 'P1');
-        const isExp = Boolean(expandedMap[st.id]);
-        const hasP0 = allCh.some((c) => c.severity === 'P0');
-        const hasP1 = allCh.some((c) => c.severity === 'P1') || Boolean(st.alert_badge);
+      for (const turn of turns) {
+        const steps = Array.isArray(turn.children) ? turn.children : [];
+        // Auto-expand latest turn unless user explicitly collapsed it
+        const isExp = expandedMap[turn.id] !== undefined ? Boolean(expandedMap[turn.id]) : Boolean(turn.is_latest);
+        const isSel = state.nav.guard.selected_node_id === turn.id;
+        let turnCls = 'guard-turn';
+        if (turn.status === 'alert_p0') turnCls += ' alert-p0';
+        else if (turn.status === 'alert_p1') turnCls += ' alert-p1';
+        else if (turn.is_latest) turnCls += ' latest';
+        if (isSel) turnCls += ' sel';
 
-        const cardNodes = [];
-        if (st.alert_badge) cardNodes.push(gEl('span', { className: 'guard-badge-top ' + (hasP0 ? '' : 'amber'), text: st.alert_badge }));
-        cardNodes.push(gEl('div', { className: 'guard-eyebrow' }, [
-          gEl('span', { className: 'pill blue', text: st.badge || 'DERIVED' }),
-          hiddenCount > 0 ? gEl('span', { className: 'pill ' + (hiddenHasP1 ? 'amber' : 'muted'), text: `已隐藏 ${hiddenCount}${hiddenHasP1 ? ' · 含 P1' : ''}` }) : null,
-        ]));
-        cardNodes.push(gEl('div', { className: 'guard-title', text: st.label }));
-        cardNodes.push(gEl('div', { className: 'guard-sub', text: st.sub }));
-        cardNodes.push(gEl('div', { className: 'guard-node-foot' }, [
-          allCh.length > 0
-            ? gEl('button', {
-                type: 'button', className: 'guard-mini-btn',
-                text: isExp ? `▾ 收起 (${visibleCh.length})` : `▸ 展开 ${visibleCh.length} 步`,
-                onClick: (e) => { e.stopPropagation(); expandedMap[st.id] = !isExp; state.nav.guard.expanded_ids = expandedMap; renderGuard($('surfaceRoot')); },
-              })
-            : gEl('span', { className: 'guard-cov-lbl', text: '0 子步骤' }),
-          gEl('button', { type: 'button', className: 'guard-mini-btn blue', text: '交接草稿', onClick: (e) => { e.stopPropagation(); openGuardHandoff(st.id); } }),
-        ]));
+        const badges = [];
+        if (turn.is_latest && obs === 'WATCHING') {
+          badges.push(gEl('span', { className: 'pill blue', text: turn.status === 'running' ? '进行中' : '最新' }));
+        }
+        if (turn.alert_badge) {
+          badges.push(gEl('span', { className: 'pill ' + (turn.status === 'alert_p0' ? 'fail' : 'amber'), text: turn.alert_badge }));
+        }
+        const edCnt = (turn.stats?.edited_files || []).length;
+        const cmdFail = Number(turn.stats?.commands_failed || 0);
+        if (edCnt > 0) badges.push(gEl('span', { className: 'pill', text: `改 ${edCnt} 文件` }));
+        if (cmdFail > 0) badges.push(gEl('span', { className: 'pill fail', text: `${cmdFail} 报错` }));
+        if (steps.length > 0) {
+          badges.push(gEl('button', {
+            type: 'button', className: 'guard-turn-toggle',
+            text: isExp ? `▾ 收起 (${steps.length})` : `▸ 展开 ${steps.length} 步`,
+            onClick: (e) => {
+              e.stopPropagation();
+              expandedMap[turn.id] = !isExp;
+              state.nav.guard.expanded_ids = expandedMap;
+              renderGuard($('surfaceRoot'));
+            },
+          }));
+        }
 
-        const col = gEl('div', { className: 'guard-col' }, [
-          gEl('div', gInteractive({
-            className: `guard-node ${hasP0 ? 'fail' : hasP1 ? 'amber' : 'blue'}${state.nav.guard.selected_node_id === st.id ? ' sel' : ''}`,
-          }, () => {
+        const turnMainChildren = [
+          gEl('div', { className: 'guard-turn-title-row' }, [
+            gEl('span', { className: 'guard-turn-title', text: turn.user_title || `第 ${turn.turn_index} 轮对话` }),
+            gEl('div', { className: 'guard-turn-badges' }, badges),
+          ]),
+          gEl('div', { className: 'guard-turn-summary', text: turn.summary_zh || '' }),
+        ];
+        if (turn.assistant_preview) {
+          turnMainChildren.push(gEl('div', { className: 'guard-turn-reply', text: `回复摘要：${turn.assistant_preview}` }));
+        }
+
+        const turnCard = gEl('div', { className: turnCls, 'data-turn-id': turn.id }, [
+          gEl('div', gInteractive({ className: 'guard-turn-head' }, () => {
             state.guard.handoffOpen = false;
-            state.nav.guard.selected_node_id = st.id;
+            state.nav.guard.selected_node_id = turn.id;
             state.nav.guard.finding_instance_id = null;
             renderGuard($('surfaceRoot'));
-          }), cardNodes),
+          }), [
+            gEl('span', { className: 'guard-turn-num', text: String(turn.turn_index || '') }),
+            gEl('div', { className: 'guard-turn-main' }, turnMainChildren),
+          ]),
         ]);
-        if (isExp && visibleCh.length > 0) {
-          const sub = gEl('div', { className: 'guard-subtree' + (hasP0 ? ' fail' : '') });
-          for (const ch of visibleCh) {
-            sub.appendChild(gEl('div', gInteractive({
-              className: `guard-child${ch.severity ? ' fail' : ''}${state.nav.guard.selected_node_id === ch.id ? ' sel' : ''}`,
-            }, () => {
+
+        if (isExp && steps.length > 0) {
+          const stepsWrap = gEl('div', { className: 'guard-steps' });
+          for (const stp of steps) {
+            const stpSel = state.nav.guard.selected_node_id === stp.id;
+            const stpCls = 'guard-step'
+              + (stp.status === 'error' || stp.severity === 'P0' ? ' err' : (stp.status === 'warn' || stp.severity === 'P1' ? ' warn' : ''))
+              + (stpSel ? ' sel' : '');
+            let stpPill = null;
+            if (stp.status === 'running') stpPill = gEl('span', { className: 'pill blue', text: '执行中' });
+            else if (stp.severity === 'P0') stpPill = gEl('span', { className: 'pill fail', text: '严重问题' });
+            else if (stp.severity === 'P1') stpPill = gEl('span', { className: 'pill amber', text: '提醒' });
+            else if (stp.status === 'error') stpPill = gEl('span', { className: 'pill fail', text: '报错' });
+            else if (stp.kind === 'command') stpPill = gEl('span', { className: 'pill ok', text: '通过' });
+
+            stepsWrap.appendChild(gEl('div', gInteractive({ className: stpCls }, () => {
               state.guard.handoffOpen = false;
-              state.nav.guard.selected_node_id = ch.id;
-              state.nav.guard.finding_instance_id = ch.finding_instance_id || null;
+              state.nav.guard.selected_node_id = stp.id;
+              state.nav.guard.finding_instance_id = stp.finding_instance_id || null;
               renderGuard($('surfaceRoot'));
             }), [
-              gEl('div', { className: 'guard-child-text' }, [
-                gEl('div', { style: ch.severity === 'P0' ? 'color:var(--fail);font-weight:700;' : 'font-weight:600;', text: ch.text }),
-                gEl('div', { className: 'guard-child-meta', text: ch.meta }),
+              gEl('div', { className: 'guard-step-left' }, [
+                gEl('span', { className: 'guard-step-icon', text: stepKindIcon(stp.kind, stp.status) }),
+                gEl('div', { className: 'guard-step-body' }, [
+                  gEl('div', { className: 'guard-step-title', text: stp.title || stp.text || '' }),
+                  stp.detail && stp.detail !== stp.title
+                    ? gEl('div', { className: 'guard-step-sub', text: stp.detail })
+                    : null,
+                ]),
               ]),
-              ch.severity === 'P0'
-                ? gEl('span', { className: 'pill fail', text: 'P0' })
-                : gEl('button', {
-                    type: 'button', className: 'guard-mini-btn', text: '隐藏',
-                    onClick: (e) => { e.stopPropagation(); hiddenSet.add(ch.id); state.nav.guard.hidden_ids = Array.from(hiddenSet); renderGuard($('surfaceRoot')); },
-                  }),
+              stpPill,
             ]));
           }
-          col.appendChild(sub);
+          turnCard.appendChild(stepsWrap);
         }
-        flow.appendChild(col);
+        treeEl.appendChild(turnCard);
+      }
+
+      if (obs === 'WATCHING') {
+        treeEl.appendChild(gEl('div', { className: 'guard-live-tail' }, [
+          gEl('span', { className: 'guard-active-dot' }),
+          gEl('span', { text: '正在实时监听本对话：你发出的下一轮消息和 Agent 执行步骤会自动续写到这里。' }),
+        ]));
       }
     }
-    canvas.appendChild(flow);
+    canvas.appendChild(treeEl);
 
-    // 3) Layer B · Fixed 3 Guardrail Cards (8 Checker Rules)
-    const activeByG = (g) => findings.filter((f) => f.guardrail === g && f.lifecycle !== 'RECOVERED_EVIDENCE');
-    const recByG = (g) => findings.filter((f) => f.guardrail === g && f.lifecycle === 'RECOVERED_EVIDENCE');
+    // Compact Bottom 3-Guardrail Strip (`#guardFenceGrid`, 100% plain Chinese!)
+    const activeByG = (g) => activeAll.filter((f) => f.guardrail === g);
     const g1Active = activeByG('baseline');
     const g2Active = activeByG('scope');
     const g3Active = activeByG('behavior');
-    const g3Rec = recByG('behavior');
     const gGitUnbound = sc.git === 'NOT_BOUND';
-    const g1Degraded = !snap || (!gGitUnbound && (sc.git !== 'AVAILABLE' || Boolean(sc.base_commit_fallback) || Number(sc.skipped_diff_files_count || 0) > 0));
     const g3LogMissing = sc.log === 'NOT_ATTACHED' || sc.log === 'UNAVAILABLE';
-    const g3LogStale = sc.log === 'PARTIAL' || sc.log === 'STALE';
-    const g3P0 = g3Active.some((f) => f.severity === 'P0');
 
-    const fenceCards = [
+    const fenceChips = [
       {
         id: 'fence_baseline', domId: 'fenceBaseline',
-        tone: g1Active.length ? 'fail' : gGitUnbound ? 'muted' : g1Degraded ? 'amber' : 'ok',
-        badge: g1Active.length ? ['fail', `P0 ×${g1Active.length}`] : gGitUnbound ? null : g1Degraded ? ['amber', snap ? '降级' : '待检'] : null,
-        eyebrow: '护栏 1 · 基线与测试保护',
-        title: g1Active.length ? g1Active[0].code : gGitUnbound ? '未绑定仓库工作树（仅日志监控）' : `不可变 ${sc.checked_immutable_count || 0}/${sc.total_immutable_count || (activePinMeta.immutable_refs || []).length} 一致`,
-        sub: g1Active.length ? g1Active[0].title : gGitUnbound ? '该任务属于其他仓库，当前仅启用护栏 3 实时行为监控' : g1Degraded ? '存在基准回退/跳过或尚未采样，覆盖不完整' : '规则：不可变基线 SHA + 测试删减/跳过 · 未发现异常',
+        tone: g1Active.length ? 'fail' : gGitUnbound ? '' : (snap && sc.git === 'AVAILABLE' ? 'ok' : 'amber'),
+        label: '🛡️ 基准与测试',
+        badge: g1Active.length ? ['fail', `${g1Active.length} 异常`] : gGitUnbound ? ['muted', '未绑定仓'] : ['ok', '正常'],
+        sub: g1Active.length
+          ? (g1Active[0].plain_title || '基准或测试有异常')
+          : gGitUnbound
+            ? '非当前仓库，仅监控对话行为'
+            : `保护 ${sc.checked_immutable_count || 0}/${sc.total_immutable_count || (activePinMeta.immutable_refs || []).length} 基准文件与测试`,
         list: g1Active,
       },
       {
         id: 'fence_scope', domId: 'fenceScope',
-        tone: g2Active.length ? 'fail' : gGitUnbound ? 'muted' : (!snap || sc.git !== 'AVAILABLE') ? 'amber' : 'ok',
-        badge: g2Active.length ? ['fail', `P0 越界 ×${g2Active.length}`] : null,
-        eyebrow: '护栏 2 · 修改范围红墙',
-        title: g2Active.length ? `越界：${g2Active[0].file_path || g2Active[0].code}` : gGitUnbound ? '未绑定仓库工作树' : (snap ? '0 越界改动（禁区与白名单内）' : '尚未检查工作树改动'),
-        sub: g2Active.length ? '点击查看只读 diff 与条件回退提示' : gGitUnbound ? '仅当任务匹配当前控制台仓库时启用目录红墙' : `禁区：${(activePinMeta.forbidden_globs || []).join(', ') || '未配置（点「⚙ 高级规则」按需加锁）'}`,
+        tone: g2Active.length ? 'fail' : gGitUnbound ? '' : (snap && sc.git === 'AVAILABLE' ? 'ok' : 'amber'),
+        label: '🚧 目录红线',
+        badge: g2Active.length ? ['fail', `${g2Active.length} 越界`] : gGitUnbound ? ['muted', '未绑定仓'] : ['ok', '未越界'],
+        sub: g2Active.length
+          ? (g2Active[0].plain_title || '改到了禁区文件')
+          : gGitUnbound
+            ? '仅在当前仓库任务下生效'
+            : ((activePinMeta.forbidden_globs || []).length ? `已锁定 ${(activePinMeta.forbidden_globs || []).join('、')}` : '未设置额外禁区（可在设置里添加）'),
         list: g2Active,
       },
       {
         id: 'fence_behavior', domId: 'fenceBehavior',
-        tone: g3LogMissing ? 'muted' : g3P0 ? 'fail' : (g3Active.length || g3LogStale) ? 'amber' : 'ok',
-        badge: g3P0 ? ['fail', 'P0 自述矛盾'] : g3Active.length ? ['amber', `P1 ×${g3Active.length}`] : g3LogStale ? ['amber', '日志滞后'] : g3Rec.length ? ['ok', '同目标恢复'] : null,
-        eyebrow: '护栏 3 · 行为与验证（5 规则）',
-        title: g3LogMissing ? '未连接日志 · 无法判断' : g3Active.length ? g3Active[0].code : g3Rec.length ? '历史 P1 已观测到同目标恢复' : '本次未发现循环或自述矛盾',
-        sub: g3LogMissing ? (sc.log === 'UNAVAILABLE' ? '原绑定日志不可用，行为规则暂停' : '显式选择日志后启用 5 项行为规则') : '覆盖：自述矛盾(P0) · 策略循环 · 轮次封顶 · 重复/乒乓',
-        list: g3Active.length ? g3Active : g3Rec,
+        tone: g3LogMissing ? '' : g3Active.some((f) => f.severity === 'P0') ? 'fail' : g3Active.length ? 'amber' : 'ok',
+        label: '🧭 行为防跑偏',
+        badge: g3LogMissing ? ['muted', '未连对话'] : g3Active.length ? [g3Active.some((f) => f.severity === 'P0') ? 'fail' : 'amber', `${g3Active.length} 提醒`] : ['ok', '平稳'],
+        sub: g3LogMissing
+          ? '选择正在运行的对话后自动开启'
+          : g3Active.length
+            ? (g3Active[0].plain_title || '发现跑偏提醒')
+            : '无死循环、无来回打转、无口头误报通过',
+        list: g3Active,
       },
     ];
 
     const fenceGrid = gEl('div', { id: 'guardFenceGrid', className: 'guard-fence-grid' });
-    for (const c of fenceCards) {
-      const nodes = [];
-      if (c.badge) nodes.push(gEl('span', { className: 'guard-badge-top ' + (c.badge[0] === 'fail' ? '' : c.badge[0]), text: c.badge[1] }));
-      nodes.push(gEl('div', { className: 'guard-eyebrow', text: c.eyebrow }));
-      nodes.push(gEl('div', { className: 'guard-title', text: c.title }));
-      nodes.push(gEl('div', { className: 'guard-sub', text: c.sub }));
+    for (const c of fenceChips) {
       fenceGrid.appendChild(gEl('div', gInteractive({
         id: c.domId,
-        className: `guard-node ${c.tone}${state.nav.guard.selected_node_id === c.id ? ' sel' : ''}`,
+        className: `guard-fence-chip ${c.tone}${state.nav.guard.selected_node_id === c.id ? ' sel' : ''}`,
       }, () => {
         state.guard.handoffOpen = false;
         state.nav.guard.selected_node_id = c.id;
         state.nav.guard.finding_instance_id = c.list.length ? c.list[0].finding_instance_id : null;
         renderGuard($('surfaceRoot'));
-      }), nodes));
+      }), [
+        gEl('div', { className: 'guard-fence-chip-top' }, [
+          gEl('span', { text: c.label }),
+          gEl('span', { className: 'pill ' + c.badge[0], text: c.badge[1] }),
+        ]),
+        gEl('div', { className: 'guard-fence-chip-sub', text: c.sub }),
+      ]));
     }
-    canvas.appendChild(gEl('div', { className: 'guard-fence-band' }, [
-      gEl('div', { className: 'guard-section-bar' }, [gEl('span', { text: '任务级 3 道固定护栏（覆盖全部 8 条确定性规则）' })]),
-      fenceGrid,
-    ]));
+    canvas.appendChild(fenceGrid);
 
-    // 4) Right Inspector (Handoff Draft OR Multi-Finding Evidence OR Node Summary)
-    const activeAll = findings.filter((f) => f.lifecycle !== 'RECOVERED_EVIDENCE');
-    if (state.guard.handoffOpen) {
-      const nodeInfo = describeGuardNode(snap, state.guard.handoffNodeId);
-      const covNotes = [];
-      if (sc.git !== 'AVAILABLE') covNotes.push(`Git状态=${sc.git}`);
-      if (sc.log !== 'AVAILABLE') covNotes.push(`日志状态=${sc.log}`);
-      if (sc.log_worktree_correlation === 'UNVERIFIED') covNotes.push('日志-工作树关联未验证');
-      if (sc.base_commit_fallback) covNotes.push('base_commit 已回退至 HEAD');
-      if (Number(sc.skipped_diff_files_count || 0) > 0) covNotes.push(`跳过 diff 文件 ${sc.skipped_diff_files_count} 个`);
+    // ---------- 3) Right Inspector: Plain-Chinese Answers Only ----------
+    const selId = state.nav.guard.selected_node_id;
+    let selTurn = null;
+    let selStep = null;
+    for (const t of turns) {
+      if (t.id === selId) { selTurn = t; break; }
+      for (const s of (t.children || [])) {
+        if (s.id === selId) { selTurn = t; selStep = s; break; }
+      }
+      if (selStep) break;
+    }
 
-      const promptText = [
-        `继续任务：${activePinMeta.goal_outcome}`,
-        `- 所选节点：${nodeInfo.title}（${nodeInfo.detail}）`,
-        `- 已锁定基线：${activePinMeta.pin_id} (base ${(activePinMeta.base_commit || '-').slice(0, 7)})`,
-        `- 允许目录：${(activePinMeta.allowed_globs || []).join(', ') || '未限制'}`,
-        `- 禁止目录：${(activePinMeta.forbidden_globs || []).join(', ') || '无'}`,
-        covNotes.length ? `- 覆盖度缺口提示：${covNotes.join('；')}` : '- 覆盖度：Git 与日志均可用且无降级',
-        activeAll.length
-          ? `- 当前未决异常：\n${activeAll.map((f) => `  * [${f.severity} ${f.code} #${f.occurrence_seq || 1}] ${f.summary}`).join('\n')}`
-          : '- 当前状态：本次检查未发现异常。',
-        '- 请先运行 git status / git diff 核对现场后再继续改动。',
-      ].join('\n');
+    let gFilter = null;
+    if (selId === 'fence_baseline') gFilter = 'baseline';
+    else if (selId === 'fence_scope') gFilter = 'scope';
+    else if (selId === 'fence_behavior') gFilter = 'behavior';
 
-      inspector.appendChild(gEl('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:6px;' }, [
-        gEl('span', { className: 'pill blue', text: `续聊交接草稿 · ${state.guard.handoffNodeId}` }),
-        gEl('button', {
-          type: 'button', className: 'btn', text: '← 返回原证据',
+    const groupFindings = gFilter ? findings.filter((f) => f.guardrail === gFilter) : [];
+    let matchedFinding = state.nav.guard.finding_instance_id
+      ? findings.find((f) => f.finding_instance_id === state.nav.guard.finding_instance_id)
+      : null;
+    if (!matchedFinding && groupFindings.length > 0) matchedFinding = groupFindings[0];
+
+    if (matchedFinding) {
+      // Case A: Plain-Chinese Alert / Problem View
+      const isP0 = matchedFinding.severity === 'P0';
+      const isRec = matchedFinding.lifecycle === 'RECOVERED_EVIDENCE';
+
+      if (groupFindings.length > 1) {
+        const tabs = gEl('div', { style: 'display:flex;gap:5px;flex-wrap:wrap;' });
+        groupFindings.forEach((gf, idx) => {
+          tabs.appendChild(gEl('button', {
+            type: 'button',
+            className: 'guard-mini-btn' + (gf.finding_instance_id === matchedFinding.finding_instance_id ? ' blue' : ''),
+            text: `问题 ${idx + 1}`,
+            onClick: () => { state.nav.guard.finding_instance_id = gf.finding_instance_id; renderGuard($('surfaceRoot')); },
+          }));
+        });
+        inspector.appendChild(tabs);
+      }
+
+      inspector.appendChild(gEl('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;' }, [
+        gEl('span', { className: 'pill ' + (isRec ? 'ok' : isP0 ? 'fail' : 'amber'), text: isRec ? '已恢复' : (isP0 ? '严重问题' : '运行提醒') }),
+        turns.length ? gEl('button', {
+          type: 'button', className: 'guard-mini-btn', text: '← 回到最新一轮',
           onClick: () => {
-            state.guard.handoffOpen = false;
-            if (state.guard.prevSelected) state.nav.guard.selected_node_id = state.guard.prevSelected;
-            state.nav.guard.finding_instance_id = state.guard.prevFindingId;
+            state.nav.guard.selected_node_id = turns[turns.length - 1].id;
+            state.nav.guard.finding_instance_id = null;
             renderGuard($('surfaceRoot'));
           },
+        }) : null,
+      ]));
+
+      inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, [
+        gEl('div', { className: 'guard-insp-label', text: '出了啥问题' }),
+        gEl('div', { style: 'font-weight:700;font-size:14px;color:var(--ink);', text: matchedFinding.plain_title || matchedFinding.title }),
+        gEl('div', { className: isP0 ? 'guard-insp-fail-box' : 'guard-insp-warn-box', text: matchedFinding.plain_what || matchedFinding.summary || '' }),
+        matchedFinding.file_path
+          ? gEl('div', { className: 'guard-file-chips' }, [gEl('span', { className: 'guard-file-chip', text: `涉及文件：${matchedFinding.file_path}` })])
+          : null,
+      ]));
+
+      const corrPrompt = matchedFinding.correction_prompt || '请先暂停当前操作，汇报现在改了哪些文件、遇到了什么卡点，等我确认后再继续。';
+      const copyPromptBtn = gEl('button', { type: 'button', className: 'btn btn-primary', text: '一键复制纠偏指令（发给 Agent）' });
+      copyPromptBtn.addEventListener('click', () => copyGuardTextHonest(corrPrompt, copyPromptBtn));
+
+      const fixNodes = [
+        gEl('div', { className: 'guard-insp-label', text: '我该怎么叫停或纠正' }),
+        gEl('div', { style: 'color:var(--body);line-height:1.5;', text: matchedFinding.plain_action || '复制下面这段话直接发给正在跑的 Agent：' }),
+        gEl('div', { className: 'guard-insp-prompt', text: corrPrompt }),
+        gEl('div', { style: 'display:flex;gap:7px;flex-wrap:wrap;' }, [
+          copyPromptBtn,
+          !isRec ? gEl('button', {
+            type: 'button', className: 'btn', text: '忽略这条提醒',
+            onClick: () => {
+              dismissedSet.add(matchedFinding.finding_instance_id);
+              state.nav.guard.dismissed_instance_ids = Array.from(dismissedSet);
+              if (turns.length) {
+                state.nav.guard.selected_node_id = turns[turns.length - 1].id;
+                state.nav.guard.finding_instance_id = null;
+              }
+              renderGuard($('surfaceRoot'));
+            },
+          }) : null,
+        ]),
+      ];
+
+      if (matchedFinding.diff_cmd) {
+        fixNodes.push(gEl('div', { style: 'font-weight:600;margin-top:4px;', text: '本地核对与撤销命令（PRC 只读，不会替你执行）' }));
+        fixNodes.push(gEl('div', { className: 'guard-code', text: matchedFinding.diff_cmd }));
+        if (matchedFinding.can_safe_checkout && matchedFinding.restore_cmd) {
+          fixNodes.push(gEl('div', { className: 'guard-code', text: matchedFinding.restore_cmd }));
+          const cpUndo = gEl('button', { type: 'button', className: 'guard-mini-btn', text: '复制单文件撤销命令' });
+          cpUndo.addEventListener('click', () => copyGuardTextHonest(matchedFinding.restore_cmd, cpUndo));
+          fixNodes.push(cpUndo);
+        }
+      }
+      inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, fixNodes));
+      inspector.appendChild(buildTechDetailsEl(snap, activePinMeta, matchedFinding));
+    } else if (selStep && selTurn) {
+      // Case B: Specific Sub-step Details
+      const isErr = selStep.status === 'error';
+      inspector.appendChild(gEl('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;' }, [
+        gEl('span', { className: 'pill ' + (isErr ? 'fail' : selStep.status === 'running' ? 'blue' : 'ok'), text: isErr ? '执行报错' : selStep.status === 'running' ? '正在执行' : '正常完成' }),
+        gEl('button', {
+          type: 'button', className: 'guard-mini-btn', text: `← 回到第 ${selTurn.turn_index} 轮总览`,
+          onClick: () => { state.nav.guard.selected_node_id = selTurn.id; renderGuard($('surfaceRoot')); },
         }),
       ]));
-      inspector.appendChild(gEl('div', { className: 'guard-warn-box', text: '仅生成脱敏续聊提示词（汇总所选节点事实、Task Pin 约束与覆盖缺口）；不会回滚代码，也不会接管或分叉运行中 Agent 会话。' }));
-      inspector.appendChild(gEl('div', { className: 'guard-code', text: promptText }));
-      const cpBtn = gEl('button', { type: 'button', className: 'btn btn-primary', text: '复制脱敏续聊交接提示词' });
-      cpBtn.addEventListener('click', () => copyGuardTextHonest(promptText, cpBtn));
-      inspector.appendChild(cpBtn);
-    } else {
-      let gFilter = null;
-      if (state.nav.guard.selected_node_id === 'fence_scope') gFilter = 'scope';
-      else if (state.nav.guard.selected_node_id === 'fence_behavior') gFilter = 'behavior';
-      else if (state.nav.guard.selected_node_id === 'fence_baseline') gFilter = 'baseline';
 
-      const groupFindings = gFilter ? findings.filter((f) => f.guardrail === gFilter) : [];
-      let matched = state.nav.guard.finding_instance_id
-        ? findings.find((f) => f.finding_instance_id === state.nav.guard.finding_instance_id)
-        : null;
-      if (!matched && groupFindings.length > 0) matched = groupFindings[0];
-
-      if (matched) {
-        if (groupFindings.length > 1) {
-          const tabs = gEl('div', { className: 'guard-finding-tabs' });
-          for (const gf of groupFindings) {
-            tabs.appendChild(gEl('button', {
-              type: 'button',
-              className: 'guard-mini-btn' + (gf.finding_instance_id === matched.finding_instance_id ? ' blue' : ''),
-              text: `${gf.severity} ${gf.code} #${gf.occurrence_seq || 1}`,
-              onClick: () => { state.nav.guard.finding_instance_id = gf.finding_instance_id; renderGuard($('surfaceRoot')); },
-            }));
-          }
-          inspector.appendChild(tabs);
-        }
-
-        const tone = matched.lifecycle === 'RECOVERED_EVIDENCE' ? 'ok' : matched.severity === 'P0' ? 'fail' : 'amber';
-        inspector.appendChild(gEl('div', { style: 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;' }, [
-          gEl('span', { className: 'pill ' + tone, text: `${matched.severity} · ${matched.code}` }),
-          gEl('span', { className: 'pill muted', text: `${matched.lifecycle} · #${matched.occurrence_seq || 1}` }),
-        ]));
-        inspector.appendChild(gEl('div', { style: 'font-weight:700;font-size:13px;', text: matched.title }));
-        if (matched.summary && matched.summary !== matched.title) {
-          inspector.appendChild(gEl('div', { style: 'color:var(--body);', text: matched.summary }));
-        }
-
-        for (const ref of (matched.evidence_refs || [])) {
-          const bTone = ref.evidence_type === 'VERBATIM_FIELD' ? 'blue' : ref.evidence_type === 'DERIVED_EXIT_CODE' ? 'amber' : 'muted';
-          inspector.appendChild(gEl('div', { className: 'guard-ev-item' }, [
-            gEl('div', { style: 'display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap;' }, [
-              gEl('span', { className: 'mono', style: 'color:var(--muted);', text: (ref.line ? `L${ref.line} · ` : '') + (ref.field || '') }),
-              gEl('span', { className: 'pill ' + bTone, text: ref.evidence_type || 'REF' }),
-            ]),
-            gEl('div', { className: 'mono', text: ref.quote || '' }),
-          ]));
-        }
-
-        if (matched.diff_cmd) {
-          inspector.appendChild(gEl('div', { style: 'font-weight:700;', text: '人工只读排查与条件回退建议（PRC 不执行）' }));
-          inspector.appendChild(gEl('div', { className: 'guard-code', text: `# 1. 先只读核对差异\n${matched.diff_cmd}` }));
-          if (matched.can_safe_checkout && matched.restore_cmd) {
-            inspector.appendChild(gEl('div', { className: 'guard-warn-box', text: '警告：人工执行下方命令会同时覆盖该文件当前的工作树修改与暂存区内容；PRC 不会自动执行。' }));
-            inspector.appendChild(gEl('div', { className: 'guard-code', text: `# 2. 确认后单文件回退 (literal pathspec)\n${matched.restore_cmd}` }));
-            const cpRes = gEl('button', { type: 'button', className: 'btn', text: '复制单文件回退命令' });
-            cpRes.addEventListener('click', () => copyGuardTextHonest(matched.restore_cmd, cpRes));
-            inspector.appendChild(cpRes);
-          }
-        }
-
-        const verbatimRef = (matched.evidence_refs || []).find((r) => r.evidence_type === 'VERBATIM_FIELD');
-        const footBtns = [];
-        if (verbatimRef) {
-          const isRegistered = verbatimRef.source_id && state.sources.some((s) => s.source_id === verbatimRef.source_id);
-          if (isRegistered) {
-            footBtns.push(gEl('button', {
-              type: 'button', className: 'btn', text: '在 Trace 核对逐字原文 →',
-              onClick: () => jumpToTrace({
-                sourceId: verbatimRef.source_id,
-                eventId: verbatimRef.event_id,
-                agentId: verbatimRef.agent_id || '',
-                fromLabel: '实时监控',
-              }),
-            }));
-          } else {
-            footBtns.push(gEl('button', {
-              type: 'button', className: 'btn', text: '查看实时逐字证据预览',
-              onClick: async () => {
-                try {
-                  const res = await apiPost('/api/v1/guard/evidence', {
-                    binding_id: snap?.binding?.binding_id,
-                    snapshot_version: snap?.snapshot_version,
-                    finding_instance_id: matched.finding_instance_id,
-                  });
-                  showToast(`已拉取实时证据：${(res.evidence_refs || []).length} 条已脱敏锚点`, 'ok');
-                } catch (err) {
-                  showToast(`拉取实时证据失败：${err.message}`, 'err');
-                }
-              },
-            }));
-          }
-        }
-        footBtns.push(gEl('button', {
-          type: 'button', className: 'btn btn-primary', text: '整理续聊交接草稿',
-          onClick: () => openGuardHandoff(state.nav.guard.selected_node_id || 'fence_' + matched.guardrail),
-        }));
-        inspector.appendChild(gEl('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;' }, footBtns));
-      } else {
-        const gTone = h.hasP0
-          ? ['fail', '全局存在活跃 P0 告警']
-          : h.hasP1
-            ? ['amber', '全局存在活跃 P1 告警']
-            : h.isCleanGreen
-              ? [sc.log === 'NOT_ATTACHED' ? 'muted' : 'ok', sc.log === 'NOT_ATTACHED' ? '仅 Git 护栏 · 未发现异常' : '本次未发现异常']
-              : ['amber', '观察未就绪或覆盖不完整 · 请核对状态栏'];
-
-        inspector.appendChild(gEl('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' }, [
-          gEl('span', { className: 'pill ' + gTone[0], text: gTone[1] }),
-          gEl('strong', { text: `节点实况 · ${state.nav.guard.selected_node_id || 'pin'}` }),
-        ]));
-        inspector.appendChild(gEl('div', { style: 'font-weight:700;', text: activePinMeta.goal_outcome }));
-        inspector.appendChild(gEl('div', { className: 'guard-code', text: [
-          `pin_id: ${activePinMeta.pin_id}`,
-          `base_commit: ${activePinMeta.base_commit || '-'} (fallback: ${Boolean(sc.base_commit_fallback)})`,
-          `immutable: ${sc.checked_immutable_count || 0}/${sc.total_immutable_count || (activePinMeta.immutable_refs || []).length} SHA-256`,
-          `allowed: ${(activePinMeta.allowed_globs || []).join(', ') || '*'}`,
-          `forbidden: ${(activePinMeta.forbidden_globs || []).join(', ') || 'none'}`,
-          `git_coverage: ${sc.git} | log_coverage: ${sc.log}`,
-        ].join('\n') }));
-        inspector.appendChild(gEl('button', {
-          type: 'button', className: 'btn', text: '整理当前节点续聊交接草稿',
-          onClick: () => openGuardHandoff(state.nav.guard.selected_node_id || 'pin'),
-        }));
+      const whatNodes = [
+        gEl('div', { className: 'guard-insp-label', text: '这一步干了啥' }),
+        gEl('div', { style: 'font-weight:700;font-size:13.5px;color:var(--ink);', text: `${stepKindIcon(selStep.kind, selStep.status)} ${selStep.title}` }),
+        selStep.detail ? gEl('div', { style: 'color:var(--body);line-height:1.5;', text: selStep.detail }) : null,
+      ];
+      if ((selStep.files || []).length > 0) {
+        whatNodes.push(gEl('div', { className: 'guard-file-chips' }, selStep.files.map((f) => gEl('span', { className: 'guard-file-chip', text: f }))));
       }
+      if (selStep.output) {
+        whatNodes.push(gEl('div', { className: 'guard-insp-label', style: 'margin-top:4px;', text: '命令 / 操作输出摘要' }));
+        whatNodes.push(gEl('div', { className: 'guard-code', text: selStep.output }));
+      }
+      inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, whatNodes));
+
+      if (isErr) {
+        const errPrompt = `刚才这一步「${selStep.title}」报错了。请先分析为什么报错，不要盲目重试，告诉我根因和修复方案。`;
+        const cpBtn = gEl('button', { type: 'button', className: 'btn btn-primary', text: '一键复制纠偏指令（发给 Agent）' });
+        cpBtn.addEventListener('click', () => copyGuardTextHonest(errPrompt, cpBtn));
+        inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, [
+          gEl('div', { className: 'guard-insp-label', text: '出了啥问题 / 怎么纠正' }),
+          gEl('div', { className: 'guard-insp-fail-box', text: '这一步执行报错了。如果 Agent 接下来还在重复同样的报错，可以发下面这句话叫停：' }),
+          gEl('div', { className: 'guard-insp-prompt', text: errPrompt }),
+          cpBtn,
+        ]));
+      } else {
+        inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, [
+          gEl('div', { className: 'guard-insp-label', text: '有没有出问题' }),
+          gEl('div', { className: 'guard-insp-ok-box', text: '✅ 这一步正常执行，没有发现异常。' }),
+        ]));
+      }
+      inspector.appendChild(buildTechDetailsEl(snap, activePinMeta, null));
+    } else if (selTurn) {
+      // Case C: Conversation Turn Plain-Chinese Summary
+      const st = selTurn.stats || {};
+      const turnFindings = (selTurn.finding_ids || []).map((fid) => findings.find((f) => f.finding_instance_id === fid)).filter(Boolean);
+      const hasFail = Number(st.commands_failed || 0) > 0;
+      const badgeCls = selTurn.status === 'alert_p0' ? 'fail' : selTurn.status === 'alert_p1' ? 'amber' : selTurn.status === 'running' ? 'blue' : hasFail ? 'amber' : 'ok';
+      const badgeTxt = selTurn.status === 'alert_p0' ? '发现严重问题' : selTurn.status === 'alert_p1' ? '有运行提醒' : selTurn.status === 'running' ? '正在执行' : hasFail ? '有命令报错' : '本轮正常';
+
+      inspector.appendChild(gEl('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;' }, [
+        gEl('strong', { style: 'font-size:14px;', text: `第 ${selTurn.turn_index} 轮对话详情` }),
+        gEl('span', { className: 'pill ' + badgeCls, text: badgeTxt }),
+      ]));
+
+      const whatNodes = [
+        gEl('div', { className: 'guard-insp-label', text: '你当时提的要求' }),
+        gEl('div', { className: 'guard-insp-quote', text: selTurn.user_prompt || selTurn.user_title }),
+        gEl('div', { className: 'guard-insp-label', style: 'margin-top:4px;', text: '这一轮干了啥' }),
+        gEl('div', { style: 'color:var(--ink);font-weight:500;line-height:1.5;', text: selTurn.summary_zh || '本轮暂无记录' }),
+      ];
+      if ((st.edited_files || []).length > 0) {
+        whatNodes.push(gEl('div', { className: 'guard-insp-label', style: 'margin-top:4px;', text: `修改的文件（${st.edited_files.length} 个）` }));
+        whatNodes.push(gEl('div', { className: 'guard-file-chips' }, st.edited_files.map((f) => gEl('span', { className: 'guard-file-chip', text: f }))));
+      }
+      if ((st.subagents || []).length > 0) {
+        whatNodes.push(gEl('div', { className: 'guard-insp-label', style: 'margin-top:4px;', text: '派发的子代理' }));
+        whatNodes.push(gEl('div', { className: 'guard-file-chips' }, st.subagents.map((a) => gEl('span', { className: 'guard-file-chip', text: `🤖 ${a}` }))));
+      }
+      if (selTurn.assistant_reply) {
+        whatNodes.push(gEl('div', { className: 'guard-insp-label', style: 'margin-top:4px;', text: 'Agent 最后回复摘要（自述，以实际测试为准）' }));
+        whatNodes.push(gEl('div', { className: 'guard-insp-quote', text: selTurn.assistant_reply.slice(0, 380) + (selTurn.assistant_reply.length > 380 ? '…' : '') }));
+      }
+      inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, whatNodes));
+
+      // Section 2: Any issues?
+      const issueNodes = [gEl('div', { className: 'guard-insp-label', text: '出了啥问题 / 需要纠正吗？' })];
+      if (turnFindings.length > 0) {
+        const tf = turnFindings[0];
+        issueNodes.push(gEl('div', { className: tf.severity === 'P0' ? 'guard-insp-fail-box' : 'guard-insp-warn-box', text: `${tf.plain_title || tf.title}：${tf.plain_what || ''}` }));
+        issueNodes.push(gEl('button', {
+          type: 'button', className: 'btn btn-primary', text: '查看纠偏指令与处理方法 →',
+          onClick: () => {
+            state.nav.guard.selected_node_id = 'fence_' + tf.guardrail;
+            state.nav.guard.finding_instance_id = tf.finding_instance_id;
+            renderGuard($('surfaceRoot'));
+          },
+        }));
+      } else if (hasFail) {
+        issueNodes.push(gEl('div', { className: 'guard-insp-warn-box', text: `这一轮里有 ${st.commands_failed} 次命令报错，点击左侧标红步骤可以查看具体报错输出。` }));
+      } else {
+        issueNodes.push(gEl('div', { className: 'guard-insp-ok-box', text: '✅ 这一轮目前没有发现越界、报错打转或测试造假，无需叫停。' }));
+      }
+
+      const handoffSummary = [
+        `接续任务：${projName}`,
+        `- 刚才完成了第 ${selTurn.turn_index} 轮：${selTurn.user_title}`,
+        `- 本轮实际进展：${selTurn.summary_zh}`,
+        (st.edited_files || []).length ? `- 改动文件：${st.edited_files.join('、')}` : null,
+        activeAll.length ? `- 需要注意的提醒：${activeAll.map((f) => f.plain_title || f.title).join('；')}` : '- 当前状态正常，无告警。',
+        '- 请先核对现场后继续下一步。',
+      ].filter(Boolean).join('\n');
+      const cpSummaryBtn = gEl('button', { type: 'button', className: 'btn', text: '复制本轮进度摘要（方便续聊）' });
+      cpSummaryBtn.addEventListener('click', () => copyGuardTextHonest(handoffSummary, cpSummaryBtn));
+      issueNodes.push(cpSummaryBtn);
+
+      inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, issueNodes));
+      inspector.appendChild(buildTechDetailsEl(snap, activePinMeta, null));
+    } else {
+      // Case D: Git-Only or Guardrail Clean Info
+      const isFenceSel = selId === 'fence_baseline' || selId === 'fence_scope' || selId === 'fence_behavior';
+      const titleMap = {
+        fence_baseline: '🛡️ 基准与测试保护',
+        fence_scope: '🚧 目录红线',
+        fence_behavior: '🧭 行为防跑偏',
+        git_delta: '代码目录监控概览',
+      };
+      const explainMap = {
+        fence_baseline: gGitUnbound
+          ? '当前监控的对话不属于这个本地仓库，因此暂未启用仓库文件保护；对话层的防打转监控正常运行中。'
+          : '自动保护你锁定的核心基准文件不被意外改动，同时防止 Agent 偷偷删除测试或加上 skip 蒙混过关。目前一切正常。',
+        fence_scope: gGitUnbound
+          ? '当前监控的是其他项目的对话，仅在监控当前仓库时启用目录红线。'
+          : ((activePinMeta.forbidden_globs || []).length
+            ? `已锁定禁止修改：${activePinMeta.forbidden_globs.join('、')}。目前没有越界改动。`
+            : '目前没有设置额外的禁止修改目录。如果想限制 Agent 不能碰某些文件夹，点右上角「⚙ 设置」→「高级：设置目录红线」即可。'),
+        fence_behavior: g3LogMissing
+          ? '点右上角「切换任务」选一个正在运行的对话后，会自动帮你盯着：是否卡死打转、是否来回改、是否测试报错却自称已通过。'
+          : '正在实时盯紧 5 种常见跑偏：测试报错却说通过、同报错连撞 3 次、来回切换方案、重复相同动作、评审轮次过多。目前运行平稳。',
+        git_delta: snap
+          ? `当前正在监视本地代码目录（${snap.worktree_label || projName}）。开始监控后新增改动 ${(snap.changed_files || []).length} 个文件，目前没有发现越界或改坏测试。`
+          : '点击上方「开始监控」即可实时追踪代码目录改动。',
+      };
+
+      inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, [
+        gEl('div', { className: 'guard-insp-label', text: isFenceSel ? '这条护栏在帮你盯什么' : '当前监控概览' }),
+        gEl('div', { style: 'font-weight:700;font-size:14px;color:var(--ink);', text: titleMap[selId] || '当前任务概览' }),
+        gEl('div', { className: activeAll.length ? 'guard-insp-warn-box' : 'guard-insp-ok-box', text: explainMap[selId] || '当前监控运行正常。' }),
+      ]));
+      inspector.appendChild(buildTechDetailsEl(snap, activePinMeta, null));
     }
 
     page.appendChild(gEl('div', { className: 'guard-main' }, [canvas, inspector]));
@@ -4689,6 +4857,7 @@
       if (!$('eventModalBackdrop').classList.contains('hidden')) $('eventModalBackdrop').classList.add('hidden');
       else if (state.guard.newPinModalOpen) { state.guard.newPinModalOpen = false; state.guard.newPinError = ''; renderGuardNewPinModal(); }
       else if (state.guard.logPickerOpen) { state.guard.logPickerOpen = false; renderGuardLogPickerModal(); }
+      else if (state.guard.settingsModalOpen) { state.guard.settingsModalOpen = false; renderGuardSettingsModal(); }
       else if (!$('discoverModalBackdrop').classList.contains('hidden')) closeDiscoverModal();
       else if (!$('importModalBackdrop').classList.contains('hidden')) closeImportModal();
       else if (!$('healthDrawer').classList.contains('hidden')) closeHealthDrawer(true);

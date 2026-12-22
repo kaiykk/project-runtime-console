@@ -363,7 +363,6 @@ class TestWebGuardMonitor(unittest.TestCase):
                     page.wait_for_selector("#guardInspector")
 
                     # 3) Start Git-Only Watch -> pass PRC_6TAB_CONSOLE_SPEC real Chromium geometry judge!
-                    page.uncheck("#guardNotifyToggle")
                     with page.expect_response(lambda r: r.url.endswith("/api/v1/guard/watch") and r.status == 200):
                         page.click("#guardWatchToggleBtn")
                     geo = judge_ui_geometry(page, spec=PRC_6TAB_CONSOLE_SPEC)
@@ -371,12 +370,14 @@ class TestWebGuardMonitor(unittest.TestCase):
                     body_watch = page.locator("body").inner_text()
                     self.assertNotIn(",true", body_watch)
                     self.assertNotIn("', True)", body_watch)
-                    self.assertIn("不可变 1/1", body_watch)
+                    self.assertIn("运行正常", body_watch)
                     self.assertIn("protected/**", body_watch)
+                    self.assertNotIn("观察器：", body_watch)
+                    self.assertNotIn("执行证据：", body_watch)
                     if shot_dir:
                         page.screenshot(path=str(shot_dir / "t08_03_git_watching.png"))
 
-                    # 4) Trigger real P0 forbidden path write -> click Check Once -> in-flow P0 alert (0px overlap!) + Handoff!
+                    # 4) Trigger real P0 forbidden path write -> click Refresh -> plain-Chinese P0 alert (0px overlap!)
                     (repo / "protected" / "core.py").write_text("y = 42\n", encoding="utf-8")
                     with page.expect_response(lambda r: r.url.endswith("/api/v1/guard/check") and r.status == 200):
                         page.click("#guardCheckOnceBtn")
@@ -388,28 +389,15 @@ class TestWebGuardMonitor(unittest.TestCase):
                     }""")
                     self.assertFalse(overlap, "Alert region must NOT overlap #guardInspector!")
                     page.click("#fenceScope")
-                    # Verify expanding/collapsing Layer A NEVER shifts Layer B (#guardFenceGrid) vertically!
-                    y_fence_expanded = page.evaluate("Math.round(document.querySelector('#guardFenceGrid').getBoundingClientRect().top)")
-                    page.locator("#guardStageFlow button", has_text="收起").click()
-                    y_fence_collapsed = page.evaluate("Math.round(document.querySelector('#guardFenceGrid').getBoundingClientRect().top)")
-                    self.assertEqual(y_fence_expanded, y_fence_collapsed, f"Layer B shifted vertically: {y_fence_expanded} vs {y_fence_collapsed}")
-                    page.locator("#guardStageFlow button", has_text="展开").click()
                     ins_text = page.locator("#guardInspector").inner_text()
-                    self.assertIn("FORBIDDEN_PATH_WRITE", ins_text)
+                    self.assertIn("改到了禁止碰的文件", ins_text)
+                    self.assertIn("一键复制纠偏指令", ins_text)
                     self.assertIn(":(literal)protected/core.py", ins_text)
                     self.assertNotIn(",true", ins_text)
                     self.assertNotIn("', True)", ins_text)
-                    self.assertNotIn("在 Trace 核对逐字原文", ins_text)
+                    self.assertNotIn("FORBIDDEN_PATH_WRITE", ins_text)  # raw code hidden inside collapsed <details>!
                     if shot_dir:
                         page.screenshot(path=str(shot_dir / "t08_04_p0_alert.png"))
-
-                    # Open Handoff Draft & return cleanly
-                    page.locator("#guardInspector button", has_text="整理续聊交接草稿").click()
-                    self.assertIn("续聊交接草稿", page.locator("#guardInspector").inner_text())
-                    if shot_dir:
-                        page.screenshot(path=str(shot_dir / "t08_05_handoff.png"))
-                    page.locator("#guardInspector button", has_text="返回原证据").click()
-                    self.assertIn("FORBIDDEN_PATH_WRITE", page.locator("#guardInspector").inner_text())
 
                     # Stop watch cleanly before exit
                     with page.expect_response(lambda r: r.url.endswith("/api/v1/guard/watch") and r.status == 200):
@@ -421,8 +409,8 @@ class TestWebGuardMonitor(unittest.TestCase):
 
             self.assertEqual(console_errors, [], f"Unexpected console errors: {console_errors}")
 
-    def test_04_zero_form_quick_attach_running_task_e2e(self) -> None:
-        """Zero-form 1-click flow: open Guard -> click '选择正在运行的任务' -> click '监控这个任务 →' -> live WATCHING!"""
+    def test_04_zero_form_quick_attach_and_live_growing_turn_tree_e2e(self) -> None:
+        """Zero-form 1-click attach -> plain-Chinese expandable Task Execution Tree -> live append Turn 2!"""
         try:
             from playwright.sync_api import sync_playwright
         except Exception:
@@ -435,14 +423,24 @@ class TestWebGuardMonitor(unittest.TestCase):
             codex_dir = base / "codex_sessions"
             _init_repo(repo)
             codex_dir.mkdir(parents=True, exist_ok=True)
-            # Create a freshly active Codex session belonging to quick_repo!
+            # Create a freshly active Codex session with an Orca-style handoff preamble in Turn 1!
             sess_file = codex_dir / "rollout-2026-12-22T05-45-00-active01.jsonl"
             now_iso = "2026-12-22T05:45:00Z"
+            handoff_msg = (
+                "<USER_REQUEST>\nThe saved chat history below provides context for the new user message that follows it.\n"
+                "Use the current user message for instructions.\n\n"
+                "帮我实现 Phase 4 多项目 Evolve 显式仓库绑定\n</USER_REQUEST>"
+            )
             lines = [
                 json.dumps({"timestamp": now_iso, "type": "session_meta", "payload": {"id": "active01", "cwd": str(repo)}}),
-                json.dumps({"timestamp": now_iso, "type": "event_msg", "payload": {"type": "user_message", "message": "帮我实现 Phase 4 多项目 Evolve 显式仓库绑定"}}),
+                json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": handoff_msg}]}}),
+                json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call", "name": "read_file", "call_id": "r1", "arguments": '{"Path":"src/app.py"}'}}),
+                json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "r1", "output": "x = 1"}}),
+                json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call", "name": "edit_file", "call_id": "e1", "arguments": '{"Path":"src/app.py"}'}}),
+                json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "e1", "output": "OK"}}),
                 json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "c1", "arguments": '{"cmd":"pytest -q"}'}}),
-                json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "Process exited with code 0\nOutput:\n12 passed"}}),
+                json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "exit_code": 0, "output": "12 passed"}}),
+                json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "已完成 Phase 4 初版改动，12 项单测全部通过。"}]}}),
             ]
             sess_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -481,29 +479,63 @@ class TestWebGuardMonitor(unittest.TestCase):
                     if shot_dir:
                         page.screenshot(path=str(shot_dir / "t08_01_empty.png"))
 
-                    # 1-Click open Running Task Picker -> zero form fields!
+                    # 1-Click open Running Task Picker -> handoff preamble stripped, real user prompt shown!
                     with page.expect_response(lambda r: r.url.endswith("/api/v1/guard/discover-logs") and r.status == 200):
                         page.click("#guardQuickPickBtn")
                     page.wait_for_selector("#guardLogPickerModal:not(.hidden)")
                     modal_txt = page.locator("#guardLogPickerModal").inner_text()
                     self.assertIn("活跃中", modal_txt)
                     self.assertIn("帮我实现 Phase 4 多项目 Evolve 显式仓库绑定", modal_txt)
+                    self.assertNotIn("The saved chat history below", modal_txt)
                     if shot_dir:
                         page.screenshot(path=str(shot_dir / "t08_06_quick_picker.png"))
 
-                    # 1-Click attach -> immediately WATCHING with live stage tree + paired Git worktree!
+                    # 1-Click attach -> minimal plain-Chinese topbar + real expandable Turn 1 tree!
                     with page.expect_response(lambda r: r.url.endswith("/api/v1/guard/quick-attach") and r.status == 200):
                         page.locator("#guardLogPickerModal button", has_text="监控这个任务 →").first.click()
                     page.wait_for_selector("#guardCanvas")
                     body_txt = page.locator("body").inner_text()
-                    self.assertIn("观察器：监控中", body_txt)
-                    self.assertIn("Git：可用", body_txt)
-                    self.assertIn("日志：已连接", body_txt)
-                    self.assertIn("不可变 1/1", body_txt)
+                    self.assertIn("正在监控：quick_repo（Codex）", body_txt)
+                    self.assertIn("运行正常", body_txt)
+                    self.assertIn("任务执行树", body_txt)
+                    self.assertIn("共 1 轮对话", body_txt)
+                    self.assertIn("修改了", body_txt)
+                    self.assertIn("运行命令：pytest -q", body_txt)
+                    # Zero engineering telemetry jargon on the main surface!
+                    self.assertNotIn("观察器：", body_txt)
+                    self.assertNotIn("DERIVED", body_txt)
+                    self.assertNotIn("OBSERVED_EXIT_CODE", body_txt)
+                    self.assertNotIn("0 子步骤", body_txt)
+                    self.assertNotIn("The saved chat history below", body_txt)
                     geo = judge_ui_geometry(page, spec=PRC_6TAB_CONSOLE_SPEC)
                     self.assertTrue(geo["pass"], geo)
+
+                    # LIVE APPEND: user continues chatting in the SAME session (Turn 2 appended to transcript)!
+                    turn2_lines = [
+                        json.dumps({"timestamp": "2026-12-22T05:46:00Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "顺便补一下跨仓误写拦截单测"}]}}),
+                        json.dumps({"timestamp": "2026-12-22T05:46:05Z", "type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "c2", "arguments": '{"cmd":"pytest tests/test_cross_repo.py"}'}}),
+                        json.dumps({"timestamp": "2026-12-22T05:46:08Z", "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c2", "exit_code": 1, "is_error": True, "output": "AssertionError: cross-repo write allowed"}}),
+                    ]
+                    with sess_file.open("a", encoding="utf-8") as fh:
+                        fh.write("\n".join(turn2_lines) + "\n")
+
+                    with page.expect_response(lambda r: r.url.endswith("/api/v1/guard/check") and r.status == 200):
+                        page.click("#guardCheckOnceBtn")
+                    body_t2 = page.locator("body").inner_text()
+                    self.assertIn("共 2 轮对话", body_t2)
+                    self.assertIn("顺便补一下跨仓误写拦截单测", body_t2)
+                    self.assertIn("运行 1 次命令（1 次报错）", body_t2)
                     if shot_dir:
-                        page.screenshot(path=str(shot_dir / "t08_07_quick_attached.png"))
+                        page.screenshot(path=str(shot_dir / "t08_07_live_2turns.png"))
+
+                    # Click failing step in Turn 2 -> right panel answers in plain Chinese with copyable correction prompt!
+                    page.locator(".guard-step.err").first.click()
+                    ins_step = page.locator("#guardInspector").inner_text()
+                    self.assertIn("这一步干了啥", ins_step)
+                    self.assertIn("AssertionError: cross-repo write allowed", ins_step)
+                    self.assertIn("一键复制纠偏指令", ins_step)
+                    if shot_dir:
+                        page.screenshot(path=str(shot_dir / "t08_08_step_error.png"))
 
                     # Stop watch cleanly
                     with page.expect_response(lambda r: r.url.endswith("/api/v1/guard/watch") and r.status == 200):

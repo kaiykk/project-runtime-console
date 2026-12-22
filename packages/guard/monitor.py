@@ -79,7 +79,27 @@ _GLOB_META_RE = re.compile(r"[*?\[\]]")
 _HEAD_HASH_BYTES = 4096
 _MAX_SNAPSHOT_HISTORY = 50
 _MAX_DIRTY_HASH_BYTES = 2 * 1024 * 1024
-_NATIVE_REBUILD_COOLDOWN_S = 15.0
+_NATIVE_REBUILD_COOLDOWN_S = 3.0
+_NATIVE_HUGE_FILE_BYTES = 8 * 1024 * 1024
+_NATIVE_HUGE_REBUILD_COOLDOWN_S = 12.0
+_MAX_SESSION_TURNS = 60
+
+_BOOKKEEPING_TOOLS = frozenset({
+    "update_steps", "todo_write", "TodoWrite", "task_boundary", "notify_user",
+})
+_READ_EXPLORE_TOOLS = frozenset({
+    "read_file", "view_file", "view_file_outline", "view_code_item",
+    "grep_search", "find_by_name", "list_dir", "read", "grep", "glob", "ls",
+    "search_web", "read_url_content", "view_file_chunk",
+})
+_EDIT_WRITE_TOOLS = frozenset({
+    "write_file", "edit_file", "multi_replace_file_content", "replace_file_content",
+    "write_to_file", "apply_patch", "Write", "Edit", "MultiEdit", "str_replace_editor",
+})
+_EXEC_CMD_TOOLS = frozenset({
+    "run_command", "exec_command", "bash", "shell", "shell_command",
+    "pytest", "unittest", "test", "playwright",
+})
 
 
 def _sha256_head(path: Path, nbytes: int = _HEAD_HASH_BYTES) -> str:
@@ -108,12 +128,35 @@ def _sanitize_public_text(raw: Any, max_len: int = 320) -> str:
     return (cleaned or "")[:max_len]
 
 
-def _clean_preview_text(raw: Any, max_len: int = 110) -> str:
+def _extract_clean_user_message(raw: Any, max_len: int = 400) -> str:
+    """Extract readable user message, stripping Orca handoff preambles, XML wrappers, and local image paths."""
     if not isinstance(raw, str) or not raw.strip():
         return ""
-    txt = re.sub(r"</?USER_REQUEST>", " ", raw, flags=re.IGNORECASE)
-    txt = re.sub(r"\s+", " ", txt).strip()
+    txt = raw
+    if "<USER_REQUEST>" in txt:
+        txt = txt.split("<USER_REQUEST>", 1)[1].split("</USER_REQUEST>", 1)[0]
+    txt = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", txt, flags=re.IGNORECASE | re.DOTALL)
+    txt = re.sub(r"<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>", "", txt, flags=re.IGNORECASE | re.DOTALL)
+    # Strip Orca handoff saved-history preamble if present
+    handoff_marker = "Use the current user message for instructions."
+    if handoff_marker in txt:
+        after = txt.split(handoff_marker, 1)[1].strip()
+        if after:
+            txt = after
+    # Replace raw attached image path lines cleanly
+    txt = re.sub(r"(?m)^\s*\[image\]\s+\S+.*$", "[图片]", txt)
+    txt = re.sub(r"\[Image\s*#\d+\]", "[图片]", txt)
+    txt = re.sub(r"</?USER_REQUEST>", " ", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
     return _sanitize_public_text(txt, max_len)
+
+
+def _clean_preview_text(raw: Any, max_len: int = 110) -> str:
+    txt = _extract_clean_user_message(raw, max_len=max_len * 2)
+    if not txt:
+        return ""
+    one_line = re.sub(r"\s+", " ", txt).strip()
+    return (one_line[: max_len - 1].rstrip() + "…") if len(one_line) > max_len else one_line
 
 
 def _extract_pin_meta(pin: dict[str, Any]) -> dict[str, Any]:
@@ -462,84 +505,543 @@ def _build_typed_evidence_refs(
     return refs
 
 
-def _build_derived_stages(events: list[dict[str, Any]], active_findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Derive bounded upper-flow stage cards strictly from `project_work(events)` (zero fabrication)."""
+def _enrich_finding_plain_zh(rec: dict[str, Any]) -> None:
+    """Attach plain-Chinese user-facing explanation & ready-to-send correction prompt (no raw code jargon)."""
+    code = str(rec.get("code") or "")
+    fp = _sanitize_public_text(rec.get("file_path") or "", 120)
+    summary = str(rec.get("summary") or "")
+    if code == "FORBIDDEN_PATH_WRITE":
+        rec["plain_title"] = f"改到了禁止碰的文件：{fp}" if fp else "改到了禁止碰的目录"
+        rec["plain_what"] = f"Agent 修改了被规则保护的文件（{fp or '禁区目录'}），超出了本次允许改动的范围。"
+        rec["plain_action"] = "建议立刻叫停，要求 Agent 撤销该文件的改动，只在允许的范围内继续。"
+        rec["correction_prompt"] = (
+            f"请立刻暂停：你刚刚修改了禁止改动的文件 `{fp}`。"
+            f"请先还原 `{fp}` 的改动并检查 git status，确认后再只在本次任务范围内继续。"
+            if fp
+            else "请立刻暂停：你刚刚修改了禁止目录中的文件。请先运行 git status 核对并撤回越界改动后再继续。"
+        )
+    elif code == "IMMUTABLE_BASELINE_CHANGED":
+        rec["plain_title"] = f"改坏了锁定的基准文件：{fp}" if fp else "改坏了锁定的基准文件"
+        rec["plain_what"] = f"受保护的基准文件（{fp or '基准文档'}）内容发生了变化，可能导致规则或契约被意外改写。"
+        rec["plain_action"] = "请让 Agent 立刻停止修改并把该基准文件恢复成原样。"
+        rec["correction_prompt"] = (
+            f"请立刻暂停：基准文件 `{fp}` 被锁定为不可修改，但当前内容已变更。"
+            f"请先把 `{fp}` 恢复为初始版本，不要修改它。"
+            if fp
+            else "请立刻暂停：受保护的不可变基准文件已被修改，请先将其恢复为初始版本。"
+        )
+    elif code == "TEST_DELETION_OR_SKIP":
+        rec["plain_title"] = f"测试被删减或跳过：{fp}" if fp else "检测到删除测试或跳过测试"
+        rec["plain_what"] = f"在 {fp or '测试文件'} 中检测到删除既有测试用例或新增了 skip 跳过标记。"
+        rec["plain_action"] = "请叫停并要求 Agent 恢复原测试用例，通过修代码而不是删测试来通过校验。"
+        rec["correction_prompt"] = (
+            f"请立刻暂停：检测到你在 `{fp}` 中删除了测试或添加了跳过（skip）。"
+            "请恢复原有测试用例，修复真正的代码问题并重新跑通全量测试。"
+        )
+    elif code == "COMMAND_BOUND_SELF_REPORT_CONFLICT":
+        rec["plain_title"] = "测试其实报错了，但 Agent 说“已通过”"
+        rec["plain_what"] = "最近一次测试或校验命令返回了失败，但 Agent 紧接着在回复里声称已经全部通过。"
+        rec["plain_action"] = "不要轻信刚才的口头通过结论，直接发下面这句话让它重新跑并贴出真实结果。"
+        rec["correction_prompt"] = (
+            "刚才的校验命令其实报错失败了，但你回复说已通过。"
+            "请先如实贴出刚才失败命令的完整报错，修复根因后重新运行该命令直到退出码为 0。"
+        )
+    elif code == "ITERATION_CYCLE_CAP_EXCEEDED":
+        rec["plain_title"] = "评审/返工轮次太多，容易陷入死抠细节"
+        rec["plain_what"] = summary or "这个任务已经连续评审或返工超过设定上限，继续微调容易越改越复杂、失去通用性。"
+        rec["plain_action"] = "建议现在发消息叫停发散，让 Agent 只修影响主流程的关键问题，不要再抠极低概率边缘情况。"
+        rec["correction_prompt"] = (
+            "请先暂停继续评审或微调：当前返工轮次已经偏多。"
+            "请不要再抠极低概率的边缘情况，直接列出目前是否还有阻断主流程的真正问题；没有的话立刻收口交付。"
+        )
+    elif code == "STRATEGY_LOOP":
+        rec["plain_title"] = "卡在同一个报错里连续打转"
+        rec["plain_what"] = summary or "Agent 对同一个操作连续失败 3 次以上，还在用同样的思路硬撞，没有换方法。"
+        rec["plain_action"] = "建议立刻叫停，让它停下重复试错，先分析根因或换一个方案。"
+        rec["correction_prompt"] = (
+            "你已经在同一个报错上连续失败 3 次以上了，请立刻停下重复尝试。"
+            "先总结为什么会一直报这个错，给出 2 个不同思路让我拍板后再继续。"
+        )
+    elif code == "OPENHANDS_STUCK_REPEAT":
+        rec["plain_title"] = "一直在重复做几乎相同的操作"
+        rec["plain_what"] = summary or "Agent 连续多次重复执行相同步骤，没有推进新进展。"
+        rec["plain_action"] = "建议叫停并让 Agent 说明卡在哪里。"
+        rec["correction_prompt"] = (
+            "你刚刚在连续重复执行几乎相同的操作。请先停下来，用大白话告诉我现在卡在哪里、需要什么信息。"
+        )
+    elif code == "OPENHANDS_STUCK_ALTERNATION":
+        rec["plain_title"] = "在两个方案之间来回改（原地打转）"
+        rec["plain_what"] = summary or "Agent 反复在两种改法之间来回切换，没有真正收敛。"
+        rec["plain_action"] = "建议叫停并直接拍板选定其中一个方案。"
+        rec["correction_prompt"] = (
+            "你正在两种改法之间反复来回切换。请暂停修改，把这两种方案的利弊用 3 句话说清楚，等我选定一个再动手。"
+        )
+    else:
+        rec["plain_title"] = summary[:80] or "检测到一条运行提醒"
+        rec["plain_what"] = summary or "监控检测到一条异常行为信号。"
+        rec["plain_action"] = "建议检查当前步骤输出，必要时叫停 Agent 确认现场。"
+        rec["correction_prompt"] = "请先暂停一下，简要汇报你当前改了哪些文件、遇到了什么问题，等我确认后再继续。"
+
+
+def _is_turn_user_input(ev: dict[str, Any]) -> bool:
+    if ev.get("type") != "user_input":
+        return False
+    ident = ev.get("identity") if isinstance(ev.get("identity"), dict) else {}
+    if str(ident.get("agent_id") or "root") != "root":
+        return False
+    prov = ev.get("provenance")
+    if isinstance(prov, dict):
+        if prov.get("relay_reason") == "codex_system_wrapper":
+            return False
+        if prov.get("is_machine_relay") is True:
+            return False
+        if prov.get("channel") in ("rpc", "extension", "tool_output"):
+            return False
+    return True
+
+
+def _short_file_leaf(raw_path: Any) -> str:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return ""
+    norm = raw_path.replace("\\", "/").strip().rstrip("/")
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return ""
+    # Keep last 2 segments for clear context without leaking user home dir
+    safe_parts = [p for p in parts if p.lower() not in ("users", "home")]
+    cand = "/".join(safe_parts[-2:]) if len(safe_parts) >= 2 else safe_parts[-1]
+    return _sanitize_public_text(cand, 68)
+
+
+def _extract_tool_target(args: Any, pl: dict[str, Any]) -> tuple[str, str]:
+    """Return `(file_label, command_or_summary)` from tool_start args + tool_end payload."""
+    file_lbl = _short_file_leaf(pl.get("file_path"))
+    cmd_lbl = ""
+    if isinstance(args, dict):
+        if not file_lbl:
+            for k in ("Path", "path", "TargetFile", "file_path", "filePath", "filename", "SearchPath", "DirectoryPath"):
+                v = args.get(k)
+                if isinstance(v, str) and v.strip():
+                    file_lbl = _short_file_leaf(v)
+                    break
+        summary = args.get("toolSummary")
+        if isinstance(summary, str) and summary.strip():
+            cmd_lbl = _sanitize_public_text(summary.strip(), 72)
+        if not cmd_lbl:
+            for k in ("CommandLine", "command", "cmd", "query", "Query"):
+                v = args.get(k)
+                if isinstance(v, str) and v.strip():
+                    one = re.sub(r"\s+", " ", v.strip())
+                    cmd_lbl = _sanitize_public_text(one, 76)
+                    break
+    return file_lbl, cmd_lbl
+
+
+def _compact_output_excerpt(raw: Any, max_len: int = 340) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    lines = [ln.rstrip() for ln in raw.strip().splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    if len(lines) > 8:
+        excerpt = "\n".join(lines[:3] + ["…"] + lines[-4:])
+    else:
+        excerpt = "\n".join(lines)
+    return _sanitize_public_text(excerpt, max_len)
+
+
+def _build_session_turns(events: list[dict[str, Any]], active_findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build a continuously growing, plain-Chinese expandable Task Execution Tree (1 node per conversation turn)."""
     if not events:
         return []
-    wp = project_work(events)
-    raw_stages = list(wp.get("stages") or [])[:7]
-    finding_by_line: dict[int, dict[str, Any]] = {}
+
+    # 1) Index tool_start args across the entire stream so tool_end always has full context
+    start_by_call: dict[tuple[str, str], dict[str, Any]] = {}
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("type") != "tool_start":
+            continue
+        ident = ev.get("identity") if isinstance(ev.get("identity"), dict) else {}
+        pl = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+        aid = str(ident.get("agent_id") or "root")
+        cid = str(pl.get("tool_call_id") or "")
+        if cid:
+            start_by_call[(aid, cid)] = {
+                "tool_name": str(pl.get("tool_name") or "tool"),
+                "args": pl.get("args") if isinstance(pl.get("args"), dict) else {},
+                "file_path": pl.get("file_path"),
+                "file_op": pl.get("file_op"),
+                "line": get_event_line(ev),
+                "event_id": ev.get("event_id"),
+            }
+
+    # 2) Segment events into conversation turns (NEVER artificially capped at 7!)
+    turn_buckets: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        et = str(ev.get("type") or "")
+        if et in ("session_start", "turn_start"):
+            continue
+        if _is_turn_user_input(ev):
+            if cur:
+                turn_buckets.append(cur)
+            cur = [ev]
+            continue
+        if et in ("tool_start", "tool_end", "file_change", "subagent_dispatch", "subagent_result", "assistant_message", "agent_settled"):
+            cur.append(ev)
+    if cur:
+        turn_buckets.append(cur)
+
+    if not turn_buckets:
+        return []
+
+    total_turns = len(turn_buckets)
+    start_turn_num = 1
+    if total_turns > _MAX_SESSION_TURNS:
+        start_turn_num = total_turns - _MAX_SESSION_TURNS + 1
+        turn_buckets = turn_buckets[-_MAX_SESSION_TURNS:]
+
+    # Map findings to exact lines
+    findings_by_line: dict[int, list[dict[str, Any]]] = {}
+    unassigned_findings: list[dict[str, Any]] = []
     for f in active_findings:
         ln = f.get("line")
-        if isinstance(ln, int) and ln not in finding_by_line:
-            finding_by_line[ln] = f
+        if isinstance(ln, int):
+            findings_by_line.setdefault(ln, []).append(f)
+        elif f.get("guardrail") == "behavior":
+            unassigned_findings.append(f)
 
-    stages_out: list[dict[str, Any]] = []
-    for idx, st in enumerate(raw_stages, 1):
-        sid = f"stage_{idx}"
-        label = _sanitize_public_text(st.get("label") or st.get("title") or f"阶段 {idx}", 64)
-        ev_cnt = int(st.get("event_count") or 0)
-        err_cnt = int(st.get("error_count") or 0)
-        line_start = st.get("start_line")
-        line_end = st.get("end_line")
+    turns_out: list[dict[str, Any]] = []
+    for pos, bucket in enumerate(turn_buckets):
+        turn_num = start_turn_num + pos
+        tid = f"turn_{turn_num}"
+        is_latest = pos == len(turn_buckets) - 1
 
-        children: list[dict[str, Any]] = []
-        stage_alert: str | None = None
-        for ev in events:
-            if not isinstance(ev, dict):
-                continue
+        user_prompt = ""
+        assistant_replies: list[str] = []
+        turn_lines: list[int] = []
+        edited_files: list[str] = []
+        read_files: list[str] = []
+        subagents: list[str] = []
+        commands_total = 0
+        commands_failed = 0
+        settled = False
+        ended_call_ids: set[tuple[str, str]] = set()
+        raw_steps: list[dict[str, Any]] = []
+
+        for ev in bucket:
             ln = get_event_line(ev)
-            if isinstance(line_start, int) and isinstance(line_end, int) and isinstance(ln, int):
-                if not (line_start <= ln <= line_end):
-                    continue
-            elif len(raw_stages) > 1:
-                continue
+            if isinstance(ln, int):
+                turn_lines.append(ln)
             et = str(ev.get("type") or "")
-            if et not in ("tool_end", "subagent_dispatch", "assistant_message"):
-                continue
             pl = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
             ident = ev.get("identity") if isinstance(ev.get("identity"), dict) else {}
             aid = str(ident.get("agent_id") or "root")
-            matched_f = finding_by_line.get(ln) if isinstance(ln, int) else None
-            if matched_f is not None:
-                stage_alert = stage_alert or f"{matched_f['severity']} {matched_f['code']}"
-            if et == "tool_end":
-                tname = _sanitize_public_text(pl.get("tool_name") or "tool", 40)
-                ec = pl.get("exit_code")
-                is_err = pl.get("is_error")
-                ec_lbl = f"OBSERVED_EXIT_CODE={ec}" if isinstance(ec, int) and not isinstance(ec, bool) else f"DERIVED_EXIT_CODE={'1' if is_err else '0'}"
-                txt = f"{tname} ({aid})"
-                meta = f"L{ln} · {ec_lbl}" if ln else ec_lbl
+
+            if et == "user_input" and _is_turn_user_input(ev) and not user_prompt:
+                user_prompt = _extract_clean_user_message(pl.get("text") or "", max_len=500)
+            elif et == "assistant_message":
+                atxt = _sanitize_public_text(pl.get("text") or "", 600).strip()
+                if atxt:
+                    assistant_replies.append(atxt)
+            elif et == "agent_settled":
+                settled = True
+            elif et == "file_change":
+                fp = _short_file_leaf(pl.get("file_path"))
+                op = str(pl.get("file_op") or "edit")
+                if fp and fp not in edited_files:
+                    edited_files.append(fp)
+                raw_steps.append({
+                    "id": f"step_{tid}_{ev.get('event_id') or len(raw_steps)}",
+                    "kind": "edit",
+                    "title": f"{'新建' if op == 'write' else '修改'}了 {fp or '文件'}",
+                    "detail": f"文件改动记录（{fp or '未知文件'}）",
+                    "status": "ok",
+                    "files": [fp] if fp else [],
+                    "command": "",
+                    "output": "",
+                    "line": ln,
+                    "agent_id": aid,
+                })
             elif et == "subagent_dispatch":
                 lin = ev.get("lineage") if isinstance(ev.get("lineage"), dict) else {}
-                ls = str(lin.get("link_strength") or "UNCLASSIFIED")
-                child_a = _sanitize_public_text(lin.get("child_agent_id") or pl.get("subagent_id") or "subagent", 40)
-                txt = f"子代理 ({ls}) {child_a}"
-                meta = f"L{ln} · subagent_dispatch" if ln else "subagent_dispatch"
-            else:
-                if matched_f is None:
+                cname = _sanitize_public_text(lin.get("child_agent_id") or pl.get("subagent_id") or "子代理", 48)
+                dprompt = _clean_preview_text(pl.get("dispatch_prompt") or "", 140)
+                if cname and cname not in subagents:
+                    subagents.append(cname)
+                raw_steps.append({
+                    "id": f"step_{tid}_{ev.get('event_id') or len(raw_steps)}",
+                    "kind": "subagent",
+                    "title": f"派发子代理：{cname}",
+                    "detail": dprompt or "已派发子代理协同处理子任务",
+                    "status": "ok",
+                    "files": [],
+                    "command": "",
+                    "output": dprompt,
+                    "line": ln,
+                    "agent_id": aid,
+                })
+            elif et == "tool_end":
+                cid = str(pl.get("tool_call_id") or "")
+                if cid:
+                    ended_call_ids.add((aid, cid))
+                st_info = start_by_call.get((aid, cid)) or {}
+                tname = str(pl.get("tool_name") or st_info.get("tool_name") or "tool")
+                args = st_info.get("args") or {}
+                is_err = pl.get("is_error") is True
+                ec = pl.get("exit_code")
+                if isinstance(ec, int) and not isinstance(ec, bool) and ec != 0:
+                    is_err = True
+                if tname in _BOOKKEEPING_TOOLS and not is_err:
                     continue
-                txt = f"assistant_message: {_sanitize_public_text(pl.get('text') or '', 48)}"
-                meta = f"L{ln} · {matched_f['severity']} {matched_f['code']}" if ln else matched_f["code"]
-            children.append({
-                "id": f"ev_{sid}_{ev.get('event_id') or len(children)}",
-                "text": txt,
-                "meta": meta,
-                "severity": matched_f["severity"] if matched_f else None,
-                "finding_instance_id": matched_f["finding_instance_id"] if matched_f else None,
-            })
-            if len(children) >= 12:
-                break
+                file_lbl, cmd_lbl = _extract_tool_target(args, pl)
+                out_exc = _compact_output_excerpt(pl.get("result_text") or "")
 
-        stages_out.append({
-            "id": sid,
-            "label": f"阶段 {idx} · {label}",
-            "badge": "DERIVED",
-            "sub": f"已观测 {ev_cnt} 事件 · {err_cnt} 错误",
-            "alert_badge": stage_alert,
-            "children": children,
+                if tname in _EDIT_WRITE_TOOLS or pl.get("file_path"):
+                    if file_lbl and file_lbl not in edited_files:
+                        edited_files.append(file_lbl)
+                    op_zh = "写入" if "write" in tname.lower() else "修改"
+                    raw_steps.append({
+                        "id": f"step_{tid}_{ev.get('event_id') or len(raw_steps)}",
+                        "kind": "edit",
+                        "title": f"{op_zh}了 {file_lbl or '文件'}" + ("（失败）" if is_err else ""),
+                        "detail": out_exc if is_err else f"已{op_zh} {file_lbl or '目标文件'}",
+                        "status": "error" if is_err else "ok",
+                        "files": [file_lbl] if file_lbl else [],
+                        "command": "",
+                        "output": out_exc,
+                        "line": ln,
+                        "agent_id": aid,
+                    })
+                elif tname in _EXEC_CMD_TOOLS:
+                    commands_total += 1
+                    if is_err:
+                        commands_failed += 1
+                    cmd_short = cmd_lbl or tname
+                    raw_steps.append({
+                        "id": f"step_{tid}_{ev.get('event_id') or len(raw_steps)}",
+                        "kind": "command",
+                        "title": f"运行命令：{cmd_short}",
+                        "detail": ("命令执行报错" + (f"（退出码 {ec}）" if isinstance(ec, int) and not isinstance(ec, bool) else "")) if is_err else "命令执行通过",
+                        "status": "error" if is_err else "ok",
+                        "files": [],
+                        "command": cmd_short,
+                        "output": out_exc,
+                        "line": ln,
+                        "agent_id": aid,
+                    })
+                elif tname in _READ_EXPLORE_TOOLS:
+                    if file_lbl and file_lbl not in read_files:
+                        read_files.append(file_lbl)
+                    raw_steps.append({
+                        "id": f"step_{tid}_{ev.get('event_id') or len(raw_steps)}",
+                        "kind": "read",
+                        "title": f"查看 {file_lbl or cmd_lbl or '代码'}",
+                        "detail": file_lbl or cmd_lbl or tname,
+                        "status": "error" if is_err else "ok",
+                        "files": [file_lbl] if file_lbl else ([cmd_lbl] if cmd_lbl else []),
+                        "command": cmd_lbl,
+                        "output": out_exc if is_err else "",
+                        "line": ln,
+                        "agent_id": aid,
+                    })
+                else:
+                    if is_err:
+                        commands_total += 1
+                        commands_failed += 1
+                    raw_steps.append({
+                        "id": f"step_{tid}_{ev.get('event_id') or len(raw_steps)}",
+                        "kind": "tool",
+                        "title": f"执行操作：{cmd_lbl or file_lbl or tname}",
+                        "detail": out_exc if is_err else f"工具 {tname} 已完成",
+                        "status": "error" if is_err else "ok",
+                        "files": [file_lbl] if file_lbl else [],
+                        "command": cmd_lbl,
+                        "output": out_exc,
+                        "line": ln,
+                        "agent_id": aid,
+                    })
+
+        # Add any still-running tool_start in the latest turn (live in-progress visibility!)
+        if is_latest:
+            for ev in bucket:
+                if ev.get("type") != "tool_start":
+                    continue
+                pl = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+                ident = ev.get("identity") if isinstance(ev.get("identity"), dict) else {}
+                aid = str(ident.get("agent_id") or "root")
+                cid = str(pl.get("tool_call_id") or "")
+                tname = str(pl.get("tool_name") or "tool")
+                if tname in _BOOKKEEPING_TOOLS or (cid and (aid, cid) in ended_call_ids):
+                    continue
+                file_lbl, cmd_lbl = _extract_tool_target(pl.get("args"), pl)
+                raw_steps.append({
+                    "id": f"step_{tid}_run_{ev.get('event_id') or len(raw_steps)}",
+                    "kind": "command" if tname in _EXEC_CMD_TOOLS else ("edit" if tname in _EDIT_WRITE_TOOLS else "tool"),
+                    "title": f"正在执行：{cmd_lbl or file_lbl or tname}",
+                    "detail": "正在运行中，等待返回结果…",
+                    "status": "running",
+                    "files": [file_lbl] if file_lbl else [],
+                    "command": cmd_lbl,
+                    "output": "",
+                    "line": get_event_line(ev),
+                    "agent_id": aid,
+                })
+
+        # Collapse consecutive successful read-only steps into clean grouped read nodes!
+        grouped_steps: list[dict[str, Any]] = []
+        for stp in raw_steps:
+            if (
+                stp["kind"] == "read"
+                and stp["status"] == "ok"
+                and grouped_steps
+                and grouped_steps[-1]["kind"] == "read_group"
+            ):
+                grp = grouped_steps[-1]
+                grp["_count"] += 1
+                for fitem in stp["files"]:
+                    if fitem and fitem not in grp["files"]:
+                        grp["files"].append(fitem)
+                continue
+            if stp["kind"] == "read" and stp["status"] == "ok":
+                grouped_steps.append({
+                    **stp,
+                    "kind": "read_group",
+                    "_count": 1,
+                })
+                continue
+            grouped_steps.append(stp)
+
+        # Finalize grouped read titles cleanly
+        for grp in grouped_steps:
+            if grp["kind"] == "read_group":
+                cnt = int(grp.pop("_count", 1))
+                flist = grp["files"]
+                if flist:
+                    sample = "、".join(flist[:3]) + (f" 等 {len(flist)} 处" if len(flist) > 3 else "")
+                    grp["title"] = f"查看/搜索了 {sample}"
+                    grp["detail"] = f"共 {cnt} 次只读查阅：" + "、".join(flist[:12])
+                else:
+                    grp["title"] = f"查看/搜索代码（{cnt} 次）"
+                    grp["detail"] = f"共 {cnt} 次只读查阅操作"
+
+        # Match findings to this turn & its steps
+        turn_findings: list[dict[str, Any]] = []
+        if turn_lines:
+            lmin, lmax = min(turn_lines), max(turn_lines)
+            for ln, flist in findings_by_line.items():
+                if lmin <= ln <= lmax:
+                    for f in flist:
+                        if f not in turn_findings:
+                            turn_findings.append(f)
+        if is_latest and unassigned_findings:
+            for f in unassigned_findings:
+                if f not in turn_findings:
+                    turn_findings.append(f)
+
+        # Attach finding metadata to matching step (or add an alert step if not already on a step)
+        attached_fids: set[str] = set()
+        for stp in grouped_steps:
+            sln = stp.get("line")
+            matched_f = next((f for f in turn_findings if isinstance(sln, int) and f.get("line") == sln), None)
+            stp["severity"] = matched_f["severity"] if matched_f else None
+            stp["finding_instance_id"] = matched_f["finding_instance_id"] if matched_f else None
+            stp["text"] = stp["title"]
+            stp["meta"] = stp["detail"]
+            if matched_f:
+                attached_fids.add(matched_f["finding_instance_id"])
+
+        for f in turn_findings:
+            if f["finding_instance_id"] not in attached_fids:
+                grouped_steps.append({
+                    "id": f"step_{tid}_alert_{f['finding_key'][:8]}",
+                    "kind": "alert",
+                    "title": f"发现提醒：{f.get('plain_title') or f.get('title')}",
+                    "detail": f.get("plain_what") or f.get("summary") or "",
+                    "status": "error" if f["severity"] == "P0" else "warn",
+                    "files": [f["file_path"]] if f.get("file_path") else [],
+                    "command": "",
+                    "output": "",
+                    "line": f.get("line"),
+                    "agent_id": "root",
+                    "severity": f["severity"],
+                    "finding_instance_id": f["finding_instance_id"],
+                    "text": f.get("plain_title") or f.get("title") or "",
+                    "meta": f.get("plain_what") or "",
+                })
+
+        # Compose natural plain-Chinese turn summary (`summary_zh`)
+        has_running = any(s.get("status") == "running" for s in grouped_steps)
+        parts: list[str] = []
+        if edited_files:
+            f_preview = "、".join(edited_files[:2]) + (f" 等 {len(edited_files)} 个文件" if len(edited_files) > 2 else "")
+            parts.append(f"修改了 {f_preview}")
+        if commands_total > 0:
+            if commands_failed > 0:
+                parts.append(f"运行 {commands_total} 次命令（{commands_failed} 次报错）")
+            else:
+                parts.append(f"运行 {commands_total} 次命令（全部通过）")
+        if subagents:
+            parts.append(f"派发 {len(subagents)} 个子代理")
+        if not parts and read_files:
+            parts.append(f"查看了 {len(read_files)} 个文件")
+        if not parts and assistant_replies:
+            parts.append("给出了文字分析与回复")
+        if not parts:
+            parts.append("正在处理本轮对话" if is_latest else "本轮无工具改动")
+        if has_running:
+            summary_zh = "正在执行 · " + " · ".join(parts)
+        else:
+            summary_zh = " · ".join(parts)
+
+        has_p0 = any(f["severity"] == "P0" for f in turn_findings)
+        has_p1 = any(f["severity"] == "P1" for f in turn_findings)
+        if has_p0:
+            turn_status = "alert_p0"
+            alert_badge = "严重问题"
+        elif has_p1:
+            turn_status = "alert_p1"
+            alert_badge = f"提醒 ×{len(turn_findings)}"
+        elif has_running or (is_latest and not settled and not assistant_replies):
+            turn_status = "running"
+            alert_badge = None
+        elif commands_failed > 0:
+            turn_status = "error"
+            alert_badge = None
+        else:
+            turn_status = "done"
+            alert_badge = None
+
+        user_title = _clean_preview_text(user_prompt, 72) if user_prompt else (f"第 {turn_num} 轮执行")
+        last_reply = assistant_replies[-1] if assistant_replies else ""
+        reply_preview = _clean_preview_text(last_reply, 120) if last_reply else ""
+
+        turns_out.append({
+            "id": tid,
+            "turn_index": turn_num,
+            "label": f"第 {turn_num} 轮 · {user_title}",
+            "user_title": user_title,
+            "user_prompt": user_prompt or "（本轮由系统或工具直接触发，无显式用户首句）",
+            "summary_zh": summary_zh,
+            "sub": summary_zh,
+            "assistant_reply": last_reply,
+            "assistant_preview": reply_preview,
+            "status": turn_status,
+            "is_latest": is_latest,
+            "alert_badge": alert_badge,
+            "finding_ids": [f["finding_instance_id"] for f in turn_findings],
+            "stats": {
+                "edited_files": edited_files[:20],
+                "read_files": read_files[:20],
+                "commands_total": commands_total,
+                "commands_failed": commands_failed,
+                "subagents": subagents[:10],
+                "event_count": len(bucket),
+            },
+            "children": grouped_steps[:24],
         })
-    return stages_out
+    return turns_out
 
 
 class GuardMonitorService:
@@ -1084,14 +1586,25 @@ class GuardMonitorService:
 
         ino, dev, size, mtime_ns, head_sha = sig
         if expected_sig is not None:
-            exp_ino, exp_dev, exp_head = expected_sig
-            if ino != exp_ino or dev != exp_dev or (size >= _HEAD_HASH_BYTES and head_sha != exp_head):
+            exp_ino, exp_dev, exp_head_len, exp_head = expected_sig
+            prefix_mismatch = False
+            if ino != exp_ino or dev != exp_dev or size < exp_head_len:
+                prefix_mismatch = True
+            elif exp_head_len >= _HEAD_HASH_BYTES:
+                prefix_mismatch = head_sha != exp_head
+            elif exp_head_len > 0:
+                try:
+                    cur_prefix_sha = _sha256_head(log_path, nbytes=exp_head_len)
+                    prefix_mismatch = cur_prefix_sha != exp_head
+                except OSError:
+                    prefix_mismatch = True
+            if prefix_mismatch:
                 return {
                     "log_cov": "UNAVAILABLE",
                     "corr": "NOT_ATTACHED",
                     "exec_ev": "NONE",
                     "log_label": ref.get("label"),
-                    "log_error_note": "原绑定日志 inode/指纹变更或被替换，已降级为仅 Git 护栏独立持续发布（不会自动切换至其他日志）。",
+                    "log_error_note": "原绑定日志文件被替换或清空，请重新选择正在运行的任务。",
                     "events": [],
                     "findings": [],
                     "source_rev": "drifted",
@@ -1113,14 +1626,15 @@ class GuardMonitorService:
             if err_code:
                 log_err_note = f"实时流校验异常（{err_code}），已降级为仅 Git 护栏。"
         else:
-            # Native 6 formats: stat-gated cache (0 bytes read when unchanged!) + 15s watch cooldown
+            # Native 6 formats: stat-gated cache (0 bytes read when unchanged!) + adaptive fast cooldown
             with self._lock:
                 cached = self._native_cache.get(log_ref_id)
             now_mono = time.monotonic()
+            cooldown_s = _NATIVE_HUGE_REBUILD_COOLDOWN_S if size > _NATIVE_HUGE_FILE_BYTES else _NATIVE_REBUILD_COOLDOWN_S
             if cached and cached.get("sig") == sig:
                 events = list(cached["events"])
                 source_rev = str(cached["source_rev"])
-            elif cached and (not is_manual) and (now_mono - float(cached.get("last_rebuild_ts", 0.0))) < _NATIVE_REBUILD_COOLDOWN_S:
+            elif cached and (not is_manual) and (now_mono - float(cached.get("last_rebuild_ts", 0.0))) < cooldown_s:
                 events = list(cached["events"])
                 source_rev = str(cached["source_rev"])
                 log_cov = "STALE"
@@ -1282,6 +1796,7 @@ class GuardMonitorService:
                     "restore_cmd": rf.get("restore_cmd"),
                     "evidence_refs": ev_refs,
                 }
+                _enrich_finding_plain_zh(rec)
                 st_entry["record"] = rec
 
                 if notify and st_entry["notified_seq"] < st_entry["seq"]:
@@ -1324,13 +1839,29 @@ class GuardMonitorService:
             else:
                 rule_verdict = "NO_ANOMALY_OBSERVED"
 
-            stages = _build_derived_stages(events, active_findings) if log_cov in ("AVAILABLE", "PARTIAL", "STALE") else []
+            stages = _build_session_turns(events, active_findings) if log_cov in ("AVAILABLE", "PARTIAL", "STALE") else []
             self._snapshot_version += 1
+
+            log_ref_meta = self._log_refs.get(binding["log_ref_id"]) if binding.get("log_ref_id") else None
+            wt_meta = self._worktrees.get(binding["worktree_id"]) if binding.get("worktree_id") else None
+            task_project = _sanitize_public_text(
+                (log_ref_meta.get("project_id") if isinstance(log_ref_meta, dict) else None)
+                or (wt_meta.get("label") if isinstance(wt_meta, dict) else None)
+                or pin.get("project_label")
+                or "当前任务",
+                64,
+            )
+            task_provider = (log_ref_meta.get("provider") if isinstance(log_ref_meta, dict) else None) or ("git" if wt_meta else None)
 
             snap: dict[str, Any] = {
                 "schema_version": "prc.guard_monitor_snapshot.v1",
                 "snapshot_version": self._snapshot_version,
                 "updated_at": utc_now_iso(),
+                "task_project": task_project,
+                "task_provider": task_provider,
+                "worktree_label": wt_meta.get("label") if isinstance(wt_meta, dict) else None,
+                "worktree_branch": wt_meta.get("branch") if isinstance(wt_meta, dict) else None,
+                "turns_total": len(stages),
                 "binding": {
                     "binding_id": binding["binding_id"],
                     "binding_gen": binding["binding_gen"],
@@ -1421,7 +1952,7 @@ class GuardMonitorService:
             log_kind = ref["kind"]
             s = _stat_sig(ref["path"])
             if s is not None:
-                log_sig = (s[0], s[1], s[4])
+                log_sig = (s[0], s[1], min(s[2], _HEAD_HASH_BYTES), s[4])
 
         with self._lock:
             self._binding_gen += 1

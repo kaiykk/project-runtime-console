@@ -196,8 +196,17 @@ _HOME_PATH_RE = re.compile(r"(?:/" + "Users" + r"/|/home/)[^/\s\"'<>]+")
 def _clean_preview(raw_text: Any) -> str:
     if not isinstance(raw_text, str) or not raw_text.strip():
         return ""
+    txt = raw_text
+    if "<USER_REQUEST>" in txt:
+        txt = txt.split("<USER_REQUEST>", 1)[1].split("</USER_REQUEST>", 1)[0]
+    handoff_marker = "Use the current user message for instructions."
+    if handoff_marker in txt:
+        after = txt.split(handoff_marker, 1)[1].strip()
+        if after:
+            txt = after
+    txt = re.sub(r"</?USER_REQUEST>", " ", txt, flags=re.IGNORECASE)
     stats = SanitizeStats()
-    scrubbed, _ = sanitize_field_str(raw_text[:2000], stats)
+    scrubbed, _ = sanitize_field_str(txt[:2000], stats)
     if not scrubbed:
         return ""
     scrubbed = _HOME_PATH_RE.sub("~", scrubbed)
@@ -285,13 +294,15 @@ def _extract_codex_header(path: Path) -> dict[str, Any] | None:
                             for blk in content:
                                 if isinstance(blk, dict) and as_clean_str(blk.get("type")) in ("input_text", "text"):
                                     raw_t = as_clean_str(blk.get("text")) or ""
-                                    if raw_t.strip() and not raw_t.lstrip().startswith("<") and "# AGENTS.md" not in raw_t[:120]:
+                                    s_raw = raw_t.lstrip()
+                                    if raw_t.strip() and (not s_raw.startswith("<") or s_raw.startswith("<USER_REQUEST>")) and "# AGENTS.md" not in raw_t[:120]:
                                         cand = _clean_preview(raw_t)
                                         if cand:
                                             preview = cand
                                             break
                         elif isinstance(content, str):
-                            if not content.lstrip().startswith("<") and "# AGENTS.md" not in content[:120]:
+                            s_c = content.lstrip()
+                            if (not s_c.startswith("<") or s_c.startswith("<USER_REQUEST>")) and "# AGENTS.md" not in content[:120]:
                                 preview = _clean_preview(content)
     except OSError:
         return None
