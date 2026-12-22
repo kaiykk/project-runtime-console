@@ -10,6 +10,7 @@ from pathlib import Path
 from .canonical import validate_jsonl_stream
 from .claude_code import import_claude_code
 from .codex import import_codex
+from .multi_agent import import_antigravity, import_dsh, import_gemini_cli, import_pi_session
 from .pi_joiner import join_pi_run
 from .registry import PrcRegistry
 from .tracevista import import_tracevista
@@ -21,7 +22,11 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_imp = sub.add_parser("import", help="Explicitly import a historical log into PRC registered store")
-    p_imp.add_argument("--provider", choices=["claude_code", "codex", "tracevista"], required=True)
+    p_imp.add_argument(
+        "--provider",
+        choices=["claude_code", "codex", "antigravity", "dsh", "gemini_cli", "pi", "tracevista"],
+        required=True,
+    )
     p_imp.add_argument("root_file", type=Path)
     p_imp.add_argument("--child", type=Path, action="append", default=[], help="Optional explicit child/subagent log path(s)")
 
@@ -44,6 +49,14 @@ def main(argv: list[str] | None = None) -> int:
             bundle = import_claude_code(args.root_file, args.child)
         elif args.provider == "codex":
             bundle = import_codex(args.root_file, args.child)
+        elif args.provider == "antigravity":
+            bundle = import_antigravity(args.root_file, args.child)
+        elif args.provider == "dsh":
+            bundle = import_dsh(args.root_file, args.child)
+        elif args.provider == "gemini_cli":
+            bundle = import_gemini_cli(args.root_file, args.child)
+        elif args.provider == "pi":
+            bundle = import_pi_session(args.root_file, args.child)
         else:
             bundle = import_tracevista(args.root_file)
         stored = reg.store_imported_events(**bundle)

@@ -95,7 +95,7 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 _USER_HOME_PATH_RE = re.compile(r"(?:/Users/[^\s/\\\"'<>]+|/home/[^\s/\\\"'<>]+|[A-Za-z]:\\Users\\[^\s/\\\"'<>]+)")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
-VALID_PROVIDERS = frozenset({"pi", "claude_code", "codex", "tracevista", "unknown"})
+VALID_PROVIDERS = frozenset({"pi", "claude_code", "codex", "antigravity", "dsh", "gemini_cli", "tracevista", "unknown"})
 VALID_INGEST_MODES = frozenset({"live_extension", "manual_import"})
 VALID_INTEGRITIES = frozenset({"COMPLETE", "TRUNCATED", "CORRUPT_TAIL_SKIPPED", "PARTIAL"})
 VALID_TYPES = frozenset({
@@ -1306,6 +1306,12 @@ def sanitize_value(val: Any, stats: SanitizeStats, depth: int = 0) -> Any:
             stats.redacted = True
         s = _sanitize_embedded_json_and_suspect_str(s, stats, depth)
         s = redact_string(s, stats)
+        susp_after, hid_after = _has_unredacted_suspect_json(s)
+        if susp_after:
+            if hid_after:
+                stats.omitted_hidden_reasoning += 1
+            stats.redacted = True
+            s = "<omitted:unverified_suspect_structured_payload>"
         if len(s) > MAX_STRING_LEN:
             stats.truncated = True
             if _is_complete_placeholder(s):

@@ -334,6 +334,14 @@ class Pr4UiAndApiTests(unittest.TestCase):
         self.codex_dir.mkdir()
         self.claude_dir = self.base_dir / "claude_projects"
         self.claude_dir.mkdir()
+        self.antigravity_dir = self.base_dir / "agy_sessions"
+        self.antigravity_dir.mkdir()
+        self.dsh_dir = self.base_dir / "dsh_sessions"
+        self.dsh_dir.mkdir()
+        self.gemini_dir = self.base_dir / "gemini_sessions"
+        self.gemini_dir.mkdir()
+        self.pi_dir = self.base_dir / "pi_sessions"
+        self.pi_dir.mkdir()
         (self.repo_root / "AGENTS.md").write_text("# Demo Repo Rules\n- Keep diffs small.\n", encoding="utf-8")
         self.server, self.api = console_server.create_server(
             0,
@@ -342,6 +350,10 @@ class Pr4UiAndApiTests(unittest.TestCase):
             csrf_nonce="test_csrf_nonce_pr4",
             codex_dir=self.codex_dir,
             claude_dir=self.claude_dir,
+            antigravity_dir=self.antigravity_dir,
+            dsh_dir=self.dsh_dir,
+            gemini_dir=self.gemini_dir,
+            pi_dir=self.pi_dir,
         )
         self.port = self.server.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
@@ -804,7 +816,10 @@ class Pr4UiAndApiTests(unittest.TestCase):
         )
         self.assertEqual(st_disc, 200)
         self.assertEqual(p_disc["count"], 2)  # Symlink excluded!
-        self.assertEqual(p_disc["provider_counts"], {"codex": 1, "claude_code": 1})
+        self.assertEqual(
+            p_disc["provider_counts"],
+            {"codex": 1, "claude_code": 1, "antigravity": 0, "dsh": 0, "gemini_cli": 0, "pi": 0},
+        )
         self._assert_no_host_path_leak(p_disc)
         by_prov = {c["provider"]: c for c in p_disc["candidates"]}
         self.assertEqual(by_prov["codex"]["child_count"], 1)
@@ -850,6 +865,10 @@ class Pr4UiAndApiTests(unittest.TestCase):
                 sys.executable, cli_script, "discover", "--days", "7", "--json",
                 "--codex-dir", str(self.codex_dir),
                 "--claude-dir", str(self.claude_dir),
+                "--antigravity-dir", str(self.antigravity_dir),
+                "--dsh-dir", str(self.dsh_dir),
+                "--gemini-dir", str(self.gemini_dir),
+                "--pi-dir", str(self.pi_dir),
                 "--prc-home", str(self.prc_home),
             ],
             capture_output=True,
@@ -867,6 +886,10 @@ class Pr4UiAndApiTests(unittest.TestCase):
                 sys.executable, cli_script, "import", "--ids", cl_cid, "--days", "7",
                 "--codex-dir", str(self.codex_dir),
                 "--claude-dir", str(self.claude_dir),
+                "--antigravity-dir", str(self.antigravity_dir),
+                "--dsh-dir", str(self.dsh_dir),
+                "--gemini-dir", str(self.gemini_dir),
+                "--pi-dir", str(self.pi_dir),
                 "--prc-home", str(self.prc_home),
             ],
             capture_output=True,

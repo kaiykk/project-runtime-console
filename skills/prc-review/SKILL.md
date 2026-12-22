@@ -8,7 +8,7 @@ description: AI-native local session review workflow for Project Runtime Console
 PRC never passively scans private transcript directories on console startup. Instead, when the user asks to review recent projects/sessions, follow this exact 3-step opt-in flow:
 
 ## Step 1 · Discover Recent Sessions (Metadata Only)
-Run the local read-only discovery CLI to list recent Codex and Claude Code sessions (automatically grouping multi-agent parent + child rollouts without printing raw private transcripts):
+Run the local read-only discovery CLI to list recent sessions across **Codex, Claude Code, Antigravity/Orca, DeepSeek Harness (DSH), Gemini CLI, and Pi** (automatically grouping multi-agent parent + child rollouts without printing raw private transcripts):
 
 ```bash
 python3 apps/console/discovery.py discover --days 7 --json
@@ -16,7 +16,7 @@ python3 apps/console/discovery.py discover --days 7 --json
 
 Present a concise, grouped checklist to the user showing:
 - Project name (`project_id`)
-- Provider (`codex` / `claude_code`) and auto-paired subagent count (`child_count`)
+- Provider (`codex` / `claude_code` / `antigravity` / `dsh` / `gemini_cli` / `pi`) and auto-paired subagent count (`child_count`)
 - Date (`updated_at`) and redacted preview (`title_preview`)
 - Opaque `candidate_id`
 

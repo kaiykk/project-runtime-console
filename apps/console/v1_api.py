@@ -22,6 +22,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from apps.console.discovery import (
+    ALL_DISCOVERY_PROVIDERS,
     detect_log_provider,
     discover_recent_sessions,
     import_discovered_bundle,
@@ -44,6 +45,12 @@ from packages.dreaming.recurrence import audit_rule_recurrence
 from packages.importers.canonical import ALLOWLISTED_VERBATIM_FIELDS, is_hidden_token, sha256_file
 from packages.importers.claude_code import import_claude_code
 from packages.importers.codex import import_codex
+from packages.importers.multi_agent import (
+    import_antigravity,
+    import_dsh,
+    import_gemini_cli,
+    import_pi_session,
+)
 from packages.importers.registry import PrcRegistry, RegistryCorruptError, sanitize_public_source
 from packages.importers.tracevista import import_tracevista
 from packages.projection import project_run_bundle
@@ -146,11 +153,19 @@ class PrcV1Api:
         csrf_nonce: str | None = None,
         codex_dir: Path | None = None,
         claude_dir: Path | None = None,
+        antigravity_dir: Path | None = None,
+        dsh_dir: Path | None = None,
+        gemini_dir: Path | None = None,
+        pi_dir: Path | None = None,
     ) -> None:
         self._prc_home_override = prc_home
         self._repo_root_override = repo_root
         self._codex_dir_override = codex_dir
         self._claude_dir_override = claude_dir
+        self._antigravity_dir_override = antigravity_dir
+        self._dsh_dir_override = dsh_dir
+        self._gemini_dir_override = gemini_dir
+        self._pi_dir_override = pi_dir
         self.csrf_nonce = csrf_nonce or secrets.token_urlsafe(32)
         self._evolve_lock = threading.RLock()
         self._discover_lock = threading.RLock()
@@ -568,8 +583,8 @@ class PrcV1Api:
         raw_filename = str(payload.get("filename") or "uploaded.jsonl")
         content = payload.get("content")
         raw_project_id = payload.get("project_id")
-        if requested_provider not in ("auto", "claude_code", "codex", "tracevista"):
-            return _public_error(400, "unsupported_provider", "Provider must be auto, claude_code, codex, or tracevista.")
+        if requested_provider not in ("auto", "claude_code", "codex", "antigravity", "dsh", "gemini_cli", "pi", "tracevista"):
+            return _public_error(400, "unsupported_provider", "Provider must be auto, claude_code, codex, antigravity, dsh, gemini_cli, pi, or tracevista.")
         if not isinstance(content, str) or not content.strip():
             return _public_error(400, "empty_content", "Uploaded file content is empty.")
         if "\x00" in raw_filename:
@@ -644,6 +659,14 @@ class PrcV1Api:
                     res = import_claude_code(main_file, sub_paths)
                 elif provider == "codex":
                     res = import_codex(main_file, sub_paths)
+                elif provider == "antigravity":
+                    res = import_antigravity(main_file, sub_paths)
+                elif provider == "dsh":
+                    res = import_dsh(main_file, sub_paths)
+                elif provider == "gemini_cli":
+                    res = import_gemini_cli(main_file, sub_paths)
+                elif provider == "pi":
+                    res = import_pi_session(main_file, sub_paths)
                 else:
                     res = import_tracevista(main_file)
 
@@ -687,13 +710,17 @@ class PrcV1Api:
                 days=days,
                 codex_dir=self._codex_dir_override,
                 claude_dir=self._claude_dir_override,
+                antigravity_dir=self._antigravity_dir_override,
+                dsh_dir=self._dsh_dir_override,
+                gemini_dir=self._gemini_dir_override,
+                pi_dir=self._pi_dir_override,
                 prc_home=self._prc_home(),
                 project_filter=proj_str,
             )
             with self._discover_lock:
                 self._discovered_candidates = imap
             proj_counts: dict[str, int] = {}
-            prov_counts: dict[str, int] = {"codex": 0, "claude_code": 0}
+            prov_counts: dict[str, int] = {p: 0 for p in ALL_DISCOVERY_PROVIDERS}
             for c in candidates:
                 pk = str(c.get("project_id") or "other")
                 proj_counts[pk] = proj_counts.get(pk, 0) + 1

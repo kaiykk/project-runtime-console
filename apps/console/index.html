@@ -84,9 +84,13 @@
             <div class="form-group">
               <label class="form-label" for="importProvider">日志来源格式</label>
               <select id="importProvider" class="form-select">
-                <option value="auto" selected>自动识别（推荐 · Codex / Claude Code / TraceVista）</option>
-                <option value="claude_code">Claude Code (.jsonl + 可选 subagents/*.jsonl)</option>
+                <option value="auto" selected>自动识别（推荐 · Codex / Claude / Antigravity / DSH / Gemini / Pi / TraceVista）</option>
                 <option value="codex">Codex Rollout (.jsonl + 可选子 rollout)</option>
+                <option value="claude_code">Claude Code (.jsonl + 可选 subagents/*.jsonl)</option>
+                <option value="antigravity">Antigravity / Orca (transcript.jsonl)</option>
+                <option value="dsh">DeepSeek Harness / DSH (.jsonl / .jsonl.zstd)</option>
+                <option value="gemini_cli">Gemini CLI (session-*.json)</option>
+                <option value="pi">Pi Coding Agent (.jsonl)</option>
                 <option value="tracevista">TraceVista 导出 (.agent-state.json · DERIVED_IMPORT)</option>
               </select>
             </div>

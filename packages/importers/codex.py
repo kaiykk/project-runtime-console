@@ -539,7 +539,14 @@ def _parse_codex_stream(
             role = as_clean_str(pl.get("role")) or ""
             text, segs, verbatim_ok = _extract_codex_text_parts(raw_pl, pl, rec_stats)
             if role == "user" and text:
-                is_env_or_notif = text.lstrip().startswith(("<environment_context>", "<subagent_notification>", "<permissions", "<INSTRUCTIONS"))
+                is_env_or_notif = text.lstrip().startswith((
+                    "<environment_context>",
+                    "<subagent_notification>",
+                    "<permissions",
+                    "<INSTRUCTIONS",
+                    "# AGENTS.md",
+                    "# Files mentioned by the user:",
+                ))
                 u_payload: dict[str, Any] = {"text": text}
                 if len(segs) > 1:
                     u_payload["text_segments"] = segs

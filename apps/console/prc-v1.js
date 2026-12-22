@@ -66,6 +66,19 @@
     return x.length > n ? `${x.slice(0, n)}…` : x;
   }
 
+  function truncateVisual(s, maxUnits = 20) {
+    const x = String(s ?? '').replace(/\s+/g, ' ').trim();
+    let units = 0;
+    let out = '';
+    for (const ch of x) {
+      const w = ch.charCodeAt(0) > 0x2E7F ? 2 : 1;
+      if (units + w > maxUnits) return `${out.trimEnd()}…`;
+      out += ch;
+      units += w;
+    }
+    return out;
+  }
+
   function isEvalBadgeVerified(badge) {
     return Boolean(
       badge &&
@@ -440,18 +453,24 @@
   function detectProviderFromContent(text, filename = '') {
     const fn = String(filename || '').toLowerCase();
     if (fn.endsWith('.agent-state.json')) return 'tracevista';
-    const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 8);
+    const lines = String(text || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 12);
     if (!lines.length) return null;
     try {
       const whole = JSON.parse(String(text || ''));
-      if (whole && typeof whole === 'object' && Array.isArray(whole.states)) return 'tracevista';
+      if (whole && typeof whole === 'object') {
+        if (Array.isArray(whole.states)) return 'tracevista';
+        if (Array.isArray(whole.messages) && (typeof whole.sessionId === 'string' || typeof whole.projectHash === 'string')) return 'gemini_cli';
+      }
     } catch (_) {}
     for (const ln of lines) {
       try {
         const obj = JSON.parse(ln);
         if (!obj || typeof obj !== 'object') continue;
         if (obj.type === 'session_meta' || obj.type === 'response_item' || obj.type === 'event_msg') return 'codex';
-        if (typeof obj.sessionId === 'string' || (obj.message && typeof obj.message === 'object' && typeof obj.message.role === 'string')) return 'claude_code';
+        if ((obj.type === 'USER_INPUT' || obj.type === 'PLANNER_RESPONSE' || obj.type === 'GENERIC') && typeof obj.source === 'string') return 'antigravity';
+        if (obj.type === 'user/message' || obj.type === 'assistant/message' || obj.type === 'tool/call' || (obj.type === 'session' && 'delegationDepth' in obj)) return 'dsh';
+        if (typeof obj.sessionId === 'string' || (obj.message && typeof obj.message === 'object' && typeof obj.message.role === 'string' && obj.type !== 'message')) return 'claude_code';
+        if ((obj.type === 'session' && 'cwd' in obj) || (obj.type === 'message' && obj.message && typeof obj.message.role === 'string')) return 'pi';
       } catch (_) {}
     }
     return null;
@@ -500,8 +519,8 @@
           <p class="empty-lead">PRC 会自动把散落的父子代理日志配对成完整任务（1 主 + N 子 Agent），由你挑选想复盘的几条导入；未勾选的绝不入库。</p>
 
           <div class="dropzone" id="emptyDropzone">
-            <div class="dropzone-title">推荐方式：一键扫描近 7 天 Codex / Claude Code 会话并勾选导入</div>
-            <div class="dropzone-sub">也可以直接把 <code class="mono">.jsonl</code> / <code class="mono">.agent-state.json</code> 拖进此框，系统自动识别格式。</div>
+            <div class="dropzone-title">推荐方式：一键扫描近 7 天主流 Agent 会话并勾选导入</div>
+            <div class="dropzone-sub">自动发现 Codex / Claude Code / Antigravity / DSH / Gemini CLI / Pi，或直接拖入单个日志文件。</div>
             <div class="dropzone-actions">
               <button type="button" class="btn-primary" id="emptyDiscoverBtn">扫描本机近 7 天会话（推荐）</button>
               <button type="button" class="btn" id="emptyImportBtn">手动上传单个文件</button>
@@ -650,7 +669,7 @@
 
     const pastels = ['#f4e4dc', '#e1efe2', '#e1ebf7', '#ece4f6', '#f4ebd9'];
     const kindLabels = { request: '目标', action: '执行', subagent_wave: '子代理波次', outcome: '输出', followup: '追问' };
-    const nodeW = 204, foldW = 116, gap = 42, padX = 18, yMain = 22, nodeH = 62;
+    const nodeW = 212, foldW = 116, gap = 38, padX = 18, yMain = 22, nodeH = 64;
     let curX = padX;
     const pos = new Map();
     const items = visible.map((v) => {
@@ -666,11 +685,18 @@
     const totalW = Math.max(660, curX - gap + padX);
     const totalH = yMain + nodeH + (hasReworkEdge ? 64 : 24);
 
+    const clipDefs = items
+      .filter((it) => it.type === 'stage')
+      .map((it) => `<clipPath id="w-clip-${it.idx}"><rect x="${it.x + 10}" y="${yMain + 4}" width="${it.w - 20}" height="${nodeH - 8}" rx="4"/></clipPath>`)
+      .join('');
+
     const out = [];
-    out.push(`<svg viewBox="0 0 ${totalW} ${totalH}" width="100%" style="max-width:${totalW}px;height:auto;display:block;overflow:visible">`);
+    // Explicit pixel width inside `.flow-scroll { overflow-x: auto }` guarantees 6–7 stage runs stay 1:1 readable!
+    out.push(`<svg viewBox="0 0 ${totalW} ${totalH}" width="${totalW}" height="${totalH}" style="display:block;min-width:${totalW}px;">`);
     out.push(`<defs>
       <marker id="w-ok" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M0 1 L7 4 L0 7 z" fill="#b8b5aa"/></marker>
       <marker id="w-drift" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M0 1 L7 4 L0 7 z" fill="#cf2d56"/></marker>
+      ${clipDefs}
     </defs>`);
 
     for (let i = 0; i < items.length - 1; i++) {
@@ -688,7 +714,7 @@
 
     items.forEach((it) => {
       if (it.type === 'fold') {
-        const fy = yMain + 15;
+        const fy = yMain + 16;
         out.push(`<g data-unfold="1" style="cursor:pointer"><rect x="${it.x}" y="${fy}" width="${it.w}" height="32" rx="16" fill="#fafaf7" stroke="#d8d6ce" stroke-width="1" stroke-dasharray="3 2"/><text x="${it.x + it.w / 2}" y="${fy + 20}" text-anchor="middle" font-size="11.5" fill="#6e6c63">+${safeInt(it.count, '0')} 常规阶段</text></g>`);
       } else {
         const st = it.st;
@@ -697,12 +723,15 @@
         const bg = isDrift ? '#fceef2' : pastels[it.idx % pastels.length];
         const stroke = isSel ? '#22231e' : (isDrift ? '#eab0c0' : '#dddad0');
         const sw = isSel ? 2 : 1;
-        const label = `${safeInt(st.order)}. ${excerpt(st.title, 15)}`;
+        const label = `${safeInt(st.order)}. ${truncateVisual(st.title, 19)}`;
         const sub = `${kindLabels[st.kind] || st.kind} · L${safeInt(st.line_start)}–L${safeInt(st.line_end)}${st.error_count ? ` · ${safeInt(st.error_count, '0')} 错` : ''}`;
         out.push(`<g data-stage-id="${esc(st.stage_id)}" style="cursor:pointer">
+          <title>${esc(`${safeInt(st.order)}. ${st.title}`)}</title>
           <rect x="${it.x}" y="${yMain}" width="${it.w}" height="${nodeH}" rx="10" fill="${bg}" stroke="${stroke}" stroke-width="${sw}"/>
-          <text x="${it.x + it.w / 2}" y="${yMain + 25}" text-anchor="middle" font-size="13" font-weight="600" fill="${isDrift ? '#9c1b3d' : '#22231e'}">${esc(label)}</text>
-          <text x="${it.x + it.w / 2}" y="${yMain + 45}" text-anchor="middle" font-size="11" fill="${isDrift ? '#b43254' : '#6e6c63'}">${esc(sub)}</text>
+          <g clip-path="url(#w-clip-${it.idx})">
+            <text x="${it.x + it.w / 2}" y="${yMain + 26}" text-anchor="middle" font-size="13" font-weight="600" fill="${isDrift ? '#9c1b3d' : '#22231e'}">${esc(label)}</text>
+            <text x="${it.x + it.w / 2}" y="${yMain + 46}" text-anchor="middle" font-size="11" fill="${isDrift ? '#b43254' : '#6e6c63'}">${esc(sub)}</text>
+          </g>
         </g>`);
       }
     });
@@ -825,7 +854,7 @@
                         <div>涉及文件：<span class="mono">${esc((st.file_paths || []).join(', ') || '无文件改动')}</span></div>
                       </div>
                       <div class="story-actions">
-                        <button type="button" class="btn" id="stageToTraceBtn">查看本阶段 Trace 记录 (${(st.event_ids || []).length}) →</button>
+                        <button type="button" class="btn" id="stageToTraceBtn">${(st.event_ids || []).length < Number(st.event_count || 0) ? `查看本阶段前 ${(st.event_ids || []).length} / ${safeInt(st.event_count, '0')} 条 Trace 记录 →` : `查看本阶段 Trace 记录 (${(st.event_ids || []).length}) →`}</button>
                       </div>
                       ${stageAgents.length ? `
                         <div class="agent-chips">
@@ -1976,10 +2005,21 @@
   }
 
   // ---------- Opt-In 7-Day Session Discovery Modal ----------
+  const PROVIDER_LABELS = {
+    codex: 'Codex',
+    claude_code: 'Claude Code',
+    antigravity: 'Antigravity',
+    dsh: 'DSH',
+    gemini_cli: 'Gemini CLI',
+    pi: 'Pi',
+    tracevista: 'TraceVista',
+  };
+
   const discoverState = {
     candidates: [],
     projects: [],
-    providerCounts: { codex: 0, claude_code: 0 },
+    providerCounts: { codex: 0, claude_code: 0, antigravity: 0, dsh: 0, gemini_cli: 0, pi: 0 },
+    providerFilter: '',
     projectFilter: '',
     selectedIds: new Set(),
   };
@@ -2005,29 +2045,39 @@
     const body = $('discoverModalBody');
     const cands = discoverState.candidates;
     const pc = discoverState.providerCounts || {};
+    const provKeys = ['codex', 'antigravity', 'dsh', 'claude_code', 'gemini_cli', 'pi'];
     const provBar = `
-      <div class="note" style="margin-top:0;margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <span>已扫描目录：</span>
-        <span class="pill ${pc.codex ? 'blue' : ''}">Codex (${safeInt(pc.codex, '0')})</span>
-        <span class="pill ${pc.claude_code ? 'blue' : ''}">Claude Code (${safeInt(pc.claude_code, '0')})</span>
-        <span class="muted" style="font-size:12px;">若 Claude Code 为 0 表示默认目录近所选天数无新日志；其他工具（Antigravity / DSH / Gemini CLI）可通过手动导入或待接入适配器。</span>
+      <div class="discover-proj-strip" id="discoverProviderStrip" style="margin-bottom:8px;">
+        <button type="button" class="turn-chip ${!discoverState.providerFilter ? 'active' : ''}" data-disc-prov="">全部工具 (${cands.length})</button>
+        ${provKeys.map((pk) => {
+          const cnt = Number(pc[pk] || 0);
+          return `<button type="button" class="turn-chip ${discoverState.providerFilter === pk ? 'active' : ''}" data-disc-prov="${esc(pk)}" ${cnt === 0 && discoverState.providerFilter !== pk ? 'style="opacity:0.65"' : ''}>${esc(PROVIDER_LABELS[pk] || pk)} (${safeInt(cnt, '0')})</button>`;
+        }).join('')}
       </div>`;
 
     if (!cands.length) {
-      body.innerHTML = `${provBar}<div class="note" style="margin-top:0;">近所选天数内未在默认 Codex / Claude Code 目录发现可用会话；可切换更长天数（如近 14 天）或使用「手动导入」。</div>`;
+      body.innerHTML = `${provBar}<div class="note" style="margin-top:0;">近所选天数内未在 Codex / Claude Code / Antigravity / DSH / Gemini CLI / Pi 默认目录发现可用会话；可切换更长天数（如近 14 天）或使用「手动导入」。</div>`;
       updateDiscoverFooter();
       return;
     }
-    const visible = discoverState.projectFilter
-      ? cands.filter((c) => c.project_id === discoverState.projectFilter)
+    const byProv = discoverState.providerFilter
+      ? cands.filter((c) => c.provider === discoverState.providerFilter)
       : cands;
+    const visible = discoverState.projectFilter
+      ? byProv.filter((c) => c.project_id === discoverState.projectFilter)
+      : byProv;
+
+    // Project counts scoped to currently selected provider
+    const projCountsMap = new Map();
+    byProv.forEach((c) => projCountsMap.set(c.project_id, (projCountsMap.get(c.project_id) || 0) + 1));
+    const scopedProjects = Array.from(projCountsMap.entries()).sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
 
     body.innerHTML = `
       ${provBar}
       <div class="discover-proj-strip">
-        <button type="button" class="turn-chip ${!discoverState.projectFilter ? 'active' : ''}" data-disc-proj="">全部项目 (${cands.length})</button>
-        ${discoverState.projects.map((pr) => `
-          <button type="button" class="turn-chip ${discoverState.projectFilter === pr.project_id ? 'active' : ''}" data-disc-proj="${esc(pr.project_id)}">${esc(pr.project_id)} (${safeInt(pr.count, '0')})</button>
+        <button type="button" class="turn-chip ${!discoverState.projectFilter ? 'active' : ''}" data-disc-proj="">全部项目 (${byProv.length})</button>
+        ${scopedProjects.map(([pid, cnt]) => `
+          <button type="button" class="turn-chip ${discoverState.projectFilter === pid ? 'active' : ''}" data-disc-proj="${esc(pid)}">${esc(pid)} (${safeInt(cnt, '0')})</button>
         `).join('')}
       </div>
       <div class="discover-list" id="discoverCandidatesList">
@@ -2040,7 +2090,7 @@
               <div style="min-width:0;">
                 <div class="discover-item-top">
                   <strong style="font-size:13px;">${esc(c.project_id)}</strong>
-                  <span class="pill">${esc(c.provider)}</span>
+                  <span class="pill">${esc(PROVIDER_LABELS[c.provider] || c.provider)}</span>
                   ${c.child_count > 0 ? `<span class="pill blue">含 ${safeInt(c.child_count, '0')} 个子 Agent</span>` : '<span class="pill">单 Agent</span>'}
                   ${c.already_imported ? '<span class="pill ok">已导入</span>' : ''}
                 </div>
@@ -2051,10 +2101,17 @@
                 <div>${safeInt(c.total_size_kb, '1')} KB</div>
               </div>
             </label>`;
-        }).join('')}
+        }).join('') || '<div class="note" style="margin-top:0;">该筛选条件下暂无会话；可切回「全部工具」或延长扫描天数（14 / 30 天）。</div>'}
       </div>
     `;
 
+    body.querySelectorAll('[data-disc-prov]').forEach((btn) => {
+      btn.onclick = () => {
+        discoverState.providerFilter = btn.dataset.discProv;
+        discoverState.projectFilter = '';
+        renderDiscoverList();
+      };
+    });
     body.querySelectorAll('[data-disc-proj]').forEach((btn) => {
       btn.onclick = () => {
         discoverState.projectFilter = btn.dataset.discProj;
@@ -2076,19 +2133,23 @@
 
   async function runDiscoverScan() {
     const days = Number($('discoverDaysSelect')?.value || 7);
+    if ($('discoverModalTitle')) {
+      $('discoverModalTitle').textContent = `挑选本机近 ${safeInt(days, '7')} 天会话（自动配对父子 Agent）`;
+    }
     const body = $('discoverModalBody');
     const rescanBtn = $('rescanDiscoverBtn');
     rescanBtn.disabled = true;
     rescanBtn.textContent = '扫描中…';
     body.innerHTML = `<div class="muted">正在只读扫描近 ${safeInt(days, '7')} 天会话元数据并自动配对父子 Agent…</div>`;
     discoverState.selectedIds.clear();
+    discoverState.providerFilter = '';
     discoverState.projectFilter = '';
     updateDiscoverFooter();
     try {
       const res = await apiPost('/api/v1/discover', { days });
       discoverState.candidates = res.candidates || [];
       discoverState.projects = res.projects || [];
-      discoverState.providerCounts = res.provider_counts || { codex: 0, claude_code: 0 };
+      discoverState.providerCounts = res.provider_counts || { codex: 0, claude_code: 0, antigravity: 0, dsh: 0, gemini_cli: 0, pi: 0 };
       renderDiscoverList();
     } catch (err) {
       body.innerHTML = `<div class="pill fail" style="white-space:normal;padding:10px;">扫描失败：${esc(err.message)}</div>`;
@@ -2155,7 +2216,15 @@
       hint.textContent = '';
       return;
     }
-    const labels = { claude_code: '自动识别：Claude Code', codex: '自动识别：Codex Rollout', tracevista: '自动识别：TraceVista' };
+    const labels = {
+      claude_code: '自动识别：Claude Code',
+      codex: '自动识别：Codex Rollout',
+      antigravity: '自动识别：Antigravity / Orca',
+      dsh: '自动识别：DeepSeek Harness (DSH)',
+      gemini_cli: '自动识别：Gemini CLI',
+      pi: '自动识别：Pi Coding Agent',
+      tracevista: '自动识别：TraceVista',
+    };
     hint.textContent = labels[provider] || provider;
     hint.classList.remove('hidden');
   }

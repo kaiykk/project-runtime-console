@@ -38,7 +38,7 @@
       "required": ["source_id", "provider", "ingest_mode", "integrity"],
       "properties": {
         "source_id": { "type": "string", "minLength": 1 },
-        "provider": { "enum": ["pi", "claude_code", "codex", "tracevista", "unknown"] },
+        "provider": { "enum": ["pi", "claude_code", "codex", "antigravity", "dsh", "gemini_cli", "tracevista", "unknown"] },
         "provider_version": { "type": ["string", "null"] },
         "ingest_mode": { "enum": ["live_extension", "manual_import"] },
         "source_sha256": { "type": ["string", "null"] },

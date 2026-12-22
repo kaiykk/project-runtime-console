@@ -192,6 +192,10 @@ def create_server(
     csrf_nonce: str | None = None,
     codex_dir: Path | None = None,
     claude_dir: Path | None = None,
+    antigravity_dir: Path | None = None,
+    dsh_dir: Path | None = None,
+    gemini_dir: Path | None = None,
+    pi_dir: Path | None = None,
 ) -> tuple[ThreadingHTTPServer, PrcV1Api]:
     """Create a localhost-only PRC console server bound to an isolated PrcV1Api instance."""
     api = PrcV1Api(
@@ -200,6 +204,10 @@ def create_server(
         csrf_nonce=csrf_nonce,
         codex_dir=codex_dir,
         claude_dir=claude_dir,
+        antigravity_dir=antigravity_dir,
+        dsh_dir=dsh_dir,
+        gemini_dir=gemini_dir,
+        pi_dir=pi_dir,
     )
 
     class BoundHandler(Handler):

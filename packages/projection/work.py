@@ -35,7 +35,10 @@ def _normalize_error_sig(tool_name: str, text: str) -> str:
 
 
 def _short_title(text: str, fallback: str, max_len: int = 44) -> str:
-    clean = re.sub(r"\s+", " ", (text or "").strip())
+    raw = (text or "").strip()
+    if "<USER_REQUEST>" in raw:
+        raw = raw.split("<USER_REQUEST>", 1)[1].split("</USER_REQUEST>", 1)[0].strip()
+    clean = re.sub(r"\s+", " ", raw)
     if not clean:
         return fallback
     first = re.split(r"[。！？.!?\n]", clean, maxsplit=1)[0].strip() or clean
@@ -180,6 +183,11 @@ def _segment_deterministic_stages(events: list[dict[str, Any]]) -> list[dict[str
         if isinstance(ev, dict)
         and not is_hidden_token(ev.get("type"))
         and ev.get("type") in ("user_input", "assistant_message", "tool_start", "tool_end", "file_change", "subagent_dispatch", "subagent_result", "agent_settled")
+        and not (
+            ev.get("type") == "user_input"
+            and isinstance(ev.get("provenance"), dict)
+            and ev["provenance"].get("relay_reason") == "codex_system_wrapper"
+        )
     ]
     if not substantive:
         return []
@@ -188,7 +196,9 @@ def _segment_deterministic_stages(events: list[dict[str, Any]]) -> list[dict[str
     cur: list[dict[str, Any]] = []
     for ev in substantive:
         ev_type = ev.get("type")
-        if ev_type == "user_input" and _is_verified_human_input(ev) and cur:
+        ident = ev.get("identity") if isinstance(ev.get("identity"), dict) else {}
+        is_root_ev = str(ident.get("agent_id") or "root") == "root"
+        if ev_type == "user_input" and is_root_ev and _is_verified_human_input(ev) and cur:
             raw_windows.append(cur)
             cur = [ev]
             continue
@@ -213,7 +223,13 @@ def _segment_deterministic_stages(events: list[dict[str, Any]]) -> list[dict[str
 
     stages: list[dict[str, Any]] = []
     for idx, win in enumerate(raw_windows, start=1):
-        lines = [ln for e in win if (ln := get_event_line(e)) is not None]
+        all_lines = [ln for e in win if (ln := get_event_line(e)) is not None]
+        root_lines = [
+            ln for e in win
+            if str((e.get("identity") or {}).get("agent_id") or "root") == "root"
+            and (ln := get_event_line(e)) is not None
+        ]
+        lines = root_lines or all_lines
         ev_ids = [str(e.get("event_id") or "") for e in win if e.get("event_id")]
         turn_occs: list[str] = []
         agents_in_stage: list[str] = []
@@ -229,9 +245,10 @@ def _segment_deterministic_stages(events: list[dict[str, Any]]) -> list[dict[str
             if isinstance(t_occ, str) and t_occ and t_occ not in turn_occs:
                 turn_occs.append(t_occ)
             aid = ident.get("agent_id")
+            is_root_e = str(aid or "root") == "root"
             if isinstance(aid, str) and aid and aid != "root" and aid not in agents_in_stage:
                 agents_in_stage.append(aid)
-            if e.get("type") == "user_input" and not user_txt and isinstance(pl.get("text"), str):
+            if e.get("type") == "user_input" and is_root_e and _is_verified_human_input(e) and not user_txt and isinstance(pl.get("text"), str):
                 user_txt = pl["text"].strip()
             elif e.get("type") == "assistant_message" and isinstance(pl.get("text"), str) and pl["text"].strip():
                 asst_txt = pl["text"].strip()
@@ -314,7 +331,7 @@ def project_work(
                 saw_settled = False
                 saw_aborted = False
                 saw_shutdown = False
-            if _is_verified_human_input(ev) and initial_goal is None:
+            if is_root and _is_verified_human_input(ev) and initial_goal is None:
                 txt = pl.get("text")
                 if isinstance(txt, str) and txt.strip():
                     initial_goal = _short_title(txt.strip(), "未记录明确目标", max_len=120)

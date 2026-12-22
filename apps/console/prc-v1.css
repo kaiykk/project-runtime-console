@@ -135,12 +135,12 @@ code, pre, .mono { font-family: var(--font-mono); }
 .return-meta { font-size: 12px; color: var(--muted); }
 
 .toast-banner {
-  position: fixed; left: 24px; bottom: 20px; z-index: 80;
-  max-width: min(580px, calc(100vw - 48px));
-  display: flex; align-items: center; gap: 12px;
-  padding: 10px 16px; border-radius: 999px;
+  position: sticky; top: 56px; z-index: 34;
+  width: 100%;
+  display: flex; align-items: center; justify-content: center; gap: 12px;
+  padding: 8px 24px; border-bottom: 1px solid rgba(255, 255, 255, 0.14);
   background: var(--ink); color: #fff;
-  font-size: 13px; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+  font-size: 13px;
 }
 .toast-banner.ok { background: #1c4c3a; color: #fff; }
 .toast-banner.err { background: #9c1b3d; color: #fff; }
