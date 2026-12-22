@@ -10,6 +10,7 @@ PR-3 (`packages/dreaming/`) engines behind localhost-only JSON endpoints:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -58,7 +59,7 @@ from packages.importers.canonical import (
     sha256_canonical,
     sha256_file,
 )
-from packages.importers.project_identity import resolve_project_identity
+from packages.importers.project_identity import resolve_project_identity, scoped_prc_home
 from packages.importers.claude_code import import_claude_code
 from packages.importers.codex import import_codex
 from packages.importers.multi_agent import (
@@ -130,7 +131,7 @@ def _origin_matches_localhost_host(origin_header: str | None, host_header: str |
         u = urlparse(origin_header.strip())
     except ValueError:
         return False, "MALFORMED_ORIGIN_HEADER"
-    if u.scheme not in ("http", "https"):
+    if u.scheme != "http":
         return False, "INVALID_ORIGIN_SCHEME"
     if u.path not in ("", "/") or u.query or u.fragment:
         return False, "INVALID_ORIGIN_COMPONENTS"
@@ -252,7 +253,7 @@ class PrcV1Api:
 
     @staticmethod
     def _read_verified_source_events(reg: PrcRegistry, item: dict[str, Any]) -> list[dict[str, Any]]:
-        """Single SSOT integrity gate for EVERY registered source read (Projection, Trace, Dreaming, Audit)."""
+        """Single-read SSOT integrity gate for EVERY registered source read (zero TOCTOU between hash and parse! P1-07)."""
         ev_path_str = item.get("events_path")
         if not isinstance(ev_path_str, str) or not ev_path_str:
             raise FileNotFoundError("MISSING_EVENTS_PATH")
@@ -265,9 +266,18 @@ class PrcV1Api:
         expected_sha = item.get("events_sha256")
         if not isinstance(expected_sha, str) or not expected_sha:
             raise ValueError("REGISTERED_EVENTS_SHA256_MISSING")
-        if sha256_file(ev_path) != expected_sha:
+        raw_bytes = ev_path.read_bytes()
+        if hashlib.sha256(raw_bytes).hexdigest() != expected_sha:
             raise ValueError("REGISTERED_EVENTS_SHA256_MISMATCH")
-        return read_jsonl(ev_path)
+        out: list[dict[str, Any]] = []
+        for raw_ln in raw_bytes.decode("utf-8").splitlines():
+            s = raw_ln.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                out.append(obj)
+        return out
 
     def _load_registered_source_events(self, source_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
         reg = self._registry()
@@ -311,19 +321,50 @@ class PrcV1Api:
                 continue
 
             sess_id = fallback_sid
+            root_sess_found = False
             event_ts: str | None = None
+            max_ts_dt: datetime | None = None
+            run_project_key: str | None = str(item.get("project_key") or "").strip() or None
+            run_project_source: str | None = str(item.get("project_source") or "").strip() or None
             for ev in evs:
-                ident = ev.get("identity")
-                if isinstance(ident, dict) and isinstance(ident.get("session_id"), str) and ident["session_id"].strip():
-                    sess_id = ident["session_id"].strip()
+                if not isinstance(ev, dict):
+                    continue
+                ident = ev.get("identity") if isinstance(ev.get("identity"), dict) else {}
+                pl = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+                aid = str(ident.get("agent_id") or "root")
+                sid_val = ident.get("session_id")
+                if isinstance(sid_val, str) and sid_val.strip():
+                    if aid == "root" and not root_sess_found:
+                        sess_id = sid_val.strip()
+                        root_sess_found = True
+                    elif not root_sess_found:
+                        sess_id = sid_val.strip()
+                if ev.get("type") == "session_start":
+                    if isinstance(pl.get("project_key"), str) and pl["project_key"].strip() and not run_project_key:
+                        run_project_key = pl["project_key"].strip()
+                    if isinstance(pl.get("project_source"), str) and pl["project_source"].strip() and not run_project_source:
+                        run_project_source = pl["project_source"].strip()
                 timing = ev.get("timing")
                 if isinstance(timing, dict) and isinstance(timing.get("ts_utc"), str) and timing["ts_utc"].strip():
-                    event_ts = timing["ts_utc"].strip()
+                    cand_ts = timing["ts_utc"].strip()
+                    try:
+                        cand_dt = datetime.fromisoformat(cand_ts.replace("Z", "+00:00"))
+                        if cand_dt.tzinfo is None:
+                            cand_dt = cand_dt.replace(tzinfo=timezone.utc)
+                        if max_ts_dt is None or cand_dt > max_ts_dt:
+                            max_ts_dt = cand_dt
+                            event_ts = cand_ts
+                    except ValueError:
+                        if event_ts is None:
+                            event_ts = cand_ts
             run_rec = {
                 "source_id": pub.get("source_id") or item["source_id"],
+                "source_sha256": item.get("source_sha256"),
                 "run_id": pub.get("run_id") or item["run_id"],
                 "session_id": sess_id,
                 "project_id": pub.get("project_id"),
+                "project_key": run_project_key,
+                "project_source": run_project_source,
                 "integrity": pub.get("integrity", "COMPLETE"),
                 "ts": event_ts,
                 "captured_at": event_ts or item.get("updated_at"),
@@ -334,6 +375,7 @@ class PrcV1Api:
                 "session_id": sess_id,
                 "ts": event_ts,
                 "project_id": pub.get("project_id"),
+                "project_key": run_project_key,
                 "integrity": pub.get("integrity", "COMPLETE"),
                 "logs_missing": False,
                 "events": evs,
@@ -457,11 +499,10 @@ class PrcV1Api:
             asnap = astore.load_snapshot(aid_latest) if isinstance(aid_latest, str) and aid_latest else None
             if isinstance(asnap, dict):
                 repo_pk = (
-                    resolve_project_identity(raw_cwd=str(repo_root), prc_home=self._prc_home())["project_key"]
+                    resolve_project_identity(raw_cwd=str(repo_root), prc_home=self._prc_home(), read_only=True)["project_key"]
                     if repo_root is not None
                     else None
                 )
-                repo_name_low = repo_root.name.lower() if repo_root is not None else ""
                 for card in asnap.get("projects") or []:
                     if not isinstance(card, dict):
                         continue
@@ -488,9 +529,14 @@ class PrcV1Api:
                     if conf_sessions:
                         lbl = str(card.get("project_label") or "")
                         pk = str(card.get("project_key") or "")
+                        psrc = str(card.get("project_source") or "")
+                        # Strict `project_key` parity ONLY — zero basename fallback! (P0-01)
                         matches_repo = bool(
                             repo_root is not None
-                            and ((repo_pk and pk == repo_pk) or (lbl and lbl.lower() == repo_name_low))
+                            and repo_pk
+                            and repo_pk != "UNSCOPED"
+                            and pk == repo_pk
+                            and psrc in ("git_common_dir", "cwd_dir")
                         )
                         audit_confirmed_projects.append({
                             "project_key": pk,
@@ -797,20 +843,21 @@ class PrcV1Api:
                         sp.write_text(scontent, encoding="utf-8")
                         sub_paths.append(sp)
 
-                if provider == "claude_code":
-                    res = import_claude_code(main_file, sub_paths)
-                elif provider == "codex":
-                    res = import_codex(main_file, sub_paths)
-                elif provider == "antigravity":
-                    res = import_antigravity(main_file, sub_paths)
-                elif provider == "dsh":
-                    res = import_dsh(main_file, sub_paths)
-                elif provider == "gemini_cli":
-                    res = import_gemini_cli(main_file, sub_paths)
-                elif provider == "pi":
-                    res = import_pi_session(main_file, sub_paths)
-                else:
-                    res = import_tracevista(main_file)
+                with scoped_prc_home(self._prc_home()):
+                    if provider == "claude_code":
+                        res = import_claude_code(main_file, sub_paths)
+                    elif provider == "codex":
+                        res = import_codex(main_file, sub_paths)
+                    elif provider == "antigravity":
+                        res = import_antigravity(main_file, sub_paths)
+                    elif provider == "dsh":
+                        res = import_dsh(main_file, sub_paths)
+                    elif provider == "gemini_cli":
+                        res = import_gemini_cli(main_file, sub_paths)
+                    elif provider == "pi":
+                        res = import_pi_session(main_file, sub_paths)
+                    else:
+                        res = import_tracevista(main_file)
 
                 ev_list = res.get("events") or []
                 if ev_list and all(isinstance(ev, dict) and ev.get("type") == "unknown_event" for ev in ev_list):
@@ -866,6 +913,7 @@ class PrcV1Api:
         project_filter = payload.get("project")
         proj_str = str(project_filter).strip() if isinstance(project_filter, str) and project_filter.strip() else None
         try:
+            disc_meta: dict[str, Any] = {}
             candidates, imap = discover_recent_sessions(
                 days=days,
                 codex_dir=self._codex_dir_override,
@@ -876,6 +924,7 @@ class PrcV1Api:
                 pi_dir=self._pi_dir_override,
                 prc_home=self._prc_home(),
                 project_filter=proj_str,
+                meta_out=disc_meta,
             )
             with self._discover_lock:
                 self._discovered_candidates = imap
@@ -890,6 +939,8 @@ class PrcV1Api:
                 "ok": True,
                 "days": days,
                 "count": len(candidates),
+                "total_found": int(disc_meta.get("total_found", len(candidates))),
+                "truncated": bool(disc_meta.get("truncated", False)),
                 "provider_counts": prov_counts,
                 "projects": [{"project_id": k, "count": v} for k, v in sorted(proj_counts.items(), key=lambda kv: (-kv[1], kv[0]))],
                 "candidates": candidates,
@@ -920,8 +971,11 @@ class PrcV1Api:
                 imported.append(res)
             except PermissionError:
                 failed.append({"candidate_id": cid, "error": "candidate_security_rejected"})
-            except ValueError:
-                failed.append({"candidate_id": cid, "error": "candidate_validation_failed"})
+            except ValueError as exc:
+                if "DRIFTED" in str(exc):
+                    failed.append({"candidate_id": cid, "error": "candidate_source_drifted"})
+                else:
+                    failed.append({"candidate_id": cid, "error": "candidate_validation_failed"})
             except RegistryCorruptError:
                 return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
             except Exception:
@@ -929,6 +983,12 @@ class PrcV1Api:
 
         if not imported:
             reasons = sorted({str(f.get("error") or "unknown") for f in failed})
+            if reasons == ["candidate_source_drifted"]:
+                return _public_error(
+                    409,
+                    "source_drifted_since_discover",
+                    "Selected session changed on disk since scan; re-scan and retry.",
+                )
             return _public_error(
                 400,
                 "discover_import_failed",
@@ -948,47 +1008,54 @@ class PrcV1Api:
             return _public_error(400, "source_id_required", "source_id is required.")
         try:
             reg = self._registry()
-            raw_sources = reg.list_sources(include_local_paths=True)
-            matched: dict[str, Any] | None = None
-            for item in raw_sources:
-                pub = sanitize_public_source(item)
-                if item.get("source_id") == source_id or pub.get("source_id") == source_id:
-                    matched = item
-                    break
-            if matched is None:
-                return _public_error(404, "source_not_found", "Registered source not found.")
-            actual_sid = str(matched["source_id"])
-            ev_path_str = matched.get("events_path")
-
             if not reg.db_path.exists() or reg.db_path.is_symlink():
                 return _public_error(404, "source_not_found", "Registered source not found.")
-            conn = sqlite3.connect(str(reg.db_path), timeout=5.0, isolation_level=None)
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute("DELETE FROM sources WHERE source_id = ?", (actual_sid,))
-                still_ref = False
-                if isinstance(ev_path_str, str) and ev_path_str:
-                    ref_row = conn.execute("SELECT 1 FROM sources WHERE events_path = ? LIMIT 1", (ev_path_str,)).fetchone()
-                    still_ref = ref_row is not None
-                conn.execute("COMMIT")
-            except Exception:
-                if getattr(conn, "in_transaction", False):
-                    try:
-                        conn.execute("ROLLBACK")
-                    except Exception:
-                        pass
-                raise
-            finally:
-                conn.close()
-
-            if not still_ref and isinstance(ev_path_str, str) and ev_path_str:
+            with reg.registry_lock():
+                conn = sqlite3.connect(str(reg.db_path), timeout=5.0, isolation_level=None)
+                conn.row_factory = sqlite3.Row
+                matched: dict[str, Any] | None = None
+                ev_path_str: str | None = None
+                still_ref = True
                 try:
-                    ev_p = Path(ev_path_str)
-                    runs_root = reg.runs_dir.resolve()
-                    if ev_p.exists() and not ev_p.is_symlink() and ev_p.is_file() and ev_p.resolve().is_relative_to(runs_root):
-                        ev_p.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                    # Perform source lookup, deletion, and ref check strictly INSIDE registry_lock + BEGIN IMMEDIATE! (P0-07)
+                    conn.execute("BEGIN IMMEDIATE")
+                    rows = conn.execute("SELECT * FROM sources").fetchall()
+                    for r in rows:
+                        item = {k: r[k] for k in r.keys()}
+                        pub = sanitize_public_source(item)
+                        if item.get("source_id") == source_id or pub.get("source_id") == source_id:
+                            matched = item
+                            break
+                    if matched is None:
+                        conn.execute("ROLLBACK")
+                        return _public_error(404, "source_not_found", "Registered source not found.")
+                    actual_sid = str(matched["source_id"])
+                    ev_path_str = matched.get("events_path") if isinstance(matched.get("events_path"), str) else None
+                    conn.execute("DELETE FROM sources WHERE source_id = ?", (actual_sid,))
+                    still_ref = False
+                    if ev_path_str:
+                        ref_row = conn.execute("SELECT 1 FROM sources WHERE events_path = ? LIMIT 1", (ev_path_str,)).fetchone()
+                        still_ref = ref_row is not None
+                    conn.execute("COMMIT")
+                except Exception:
+                    if getattr(conn, "in_transaction", False):
+                        try:
+                            conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                    raise
+                finally:
+                    conn.close()
+
+                # Unlink ONLY AFTER COMMIT succeeds, while still holding reg.registry_lock() (zero race & zero rollback loss! P0-07)
+                if not still_ref and ev_path_str:
+                    try:
+                        ev_p = Path(ev_path_str)
+                        runs_root = reg.runs_dir.resolve()
+                        if ev_p.exists() and not ev_p.is_symlink() and ev_p.is_file() and ev_p.resolve().is_relative_to(runs_root):
+                            ev_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
             return 200, {"ok": True, "deleted_source_id": sanitize_public_source(matched)["source_id"]}
         except RegistryCorruptError:
@@ -1071,6 +1138,39 @@ class PrcV1Api:
 
         try:
             astore = self._audit_store()
+            idx = astore.load_index()
+            target_aid = audit_id or str(idx.get("latest_audit_id") or "")
+            target_snap = astore.load_snapshot(target_aid) if target_aid else None
+            # Always require an existing saved snapshot to validate confirmation target against (P0-04)
+            if not isinstance(target_snap, dict):
+                return _public_error(404, "audit_snapshot_not_found", "Requested audit snapshot was not found.")
+            # Validate target signal exists inside target snapshot BEFORE appending confirmation ledger! (P0-04)
+            if isinstance(target_snap, dict):
+                cards_to_check = list(target_snap.get("projects") or [])
+                if isinstance(target_snap.get("unscoped"), dict):
+                    cards_to_check.append(target_snap["unscoped"])
+                sig_found = False
+                for c in cards_to_check:
+                    if not isinstance(c, dict) or str(c.get("project_key") or "") != project_key:
+                        continue
+                    for fs in c.get("flagged_sessions") or []:
+                        if (
+                            isinstance(fs, dict)
+                            and str(fs.get("logical_root_session_key") or "") == session_key
+                            and str(fs.get("bundle_sha256") or "") == bundle_sha
+                        ):
+                            for s in fs.get("signals") or []:
+                                if (
+                                    isinstance(s, dict)
+                                    and str(s.get("event_id") or "") == event_id
+                                    and str(s.get("field") or "") == field
+                                    and str(s.get("quote_sha256") or "") == quote_sha
+                                ):
+                                    sig_found = True
+                                    break
+                if not sig_found:
+                    return _public_error(404, "audit_signal_not_found", "Requested signal was not found in the specified audit snapshot.")
+
             rec = astore.record_confirmation(
                 project_key=project_key,
                 logical_root_session_key=session_key,
@@ -1081,14 +1181,11 @@ class PrcV1Api:
                 verdict=verdict,
                 note=str(note) if isinstance(note, str) else None,
             )
-            idx = astore.load_index()
-            target_aid = audit_id or str(idx.get("latest_audit_id") or "")
             updated_snap: dict[str, Any] | None = None
-            if target_aid:
-                snap = astore.load_snapshot(target_aid)
-                if snap is not None:
-                    updated_snap = reapply_confirmations_to_snapshot(snap, astore.load_confirmations_map())
-                    astore.save_snapshot(updated_snap)
+            if target_snap is not None:
+                updated_snap = reapply_confirmations_to_snapshot(target_snap, astore.load_confirmations_map())
+                # Never rewind `latest_audit_id` when re-confirming an older snapshot! (P1-02)
+                astore.save_snapshot(updated_snap, update_latest=False)
             is_stale, stale_days = self._compute_snapshot_staleness(updated_snap)
             return 200, {
                 "ok": True,
@@ -1106,7 +1203,10 @@ class PrcV1Api:
         provider = str(payload.get("provider") or "").strip().lower()
         session_key = str(payload.get("logical_root_session_key") or "").strip()
         bundle_sha = str(payload.get("bundle_sha256") or "").strip()
-        allow_drifted = bool(payload.get("allow_drifted_latest"))
+        raw_allow_drifted = payload.get("allow_drifted_latest", False)
+        if not isinstance(raw_allow_drifted, bool):
+            return _public_error(400, "invalid_drilldown_request", "allow_drifted_latest must be a boolean.")
+        allow_drifted = raw_allow_drifted
 
         if not provider or not session_key or not bundle_sha:
             return _public_error(400, "invalid_drilldown_request", "provider, logical_root_session_key, and bundle_sha256 are required.")
@@ -1135,26 +1235,35 @@ class PrcV1Api:
                     "current_sha256": entry.get("current_sha256"),
                     "message": "Original log file changed since the last checkup (SHA-256 drift); confirm before opening latest version.",
                 }
-            # Fast-path: if exact source file was already imported cleanly into registry.sqlite, reuse immediately!
+            # Fast-path: reuse ONLY when intact & SHA matches expected audited bundle (never open drifted B as A! P0-03 / P1-07)
             try:
-                reg_sources = self._registry().list_sources(include_local_paths=True)
-                root_sha = sha256_file(entry["root_path"])
-                for item in reg_sources:
-                    if (
-                        item.get("provider") == entry["provider"]
-                        and item.get("source_sha256") == root_sha
-                        and len(entry.get("child_paths") or []) == 0
-                    ):
-                        pub_existing = sanitize_public_source(item)
-                        return 200, {
-                            "ok": True,
-                            "status": "READY",
-                            "drifted_override": st == "DRIFTED_ALLOWED",
-                            "source_id": pub_existing["source_id"],
-                            "source": pub_existing,
-                            "deduplicated": True,
-                            "child_files_imported": 0,
-                        }
+                reg = self._registry()
+                reg_sources = reg.list_sources(include_local_paths=True)
+                live_root_sha = sha256_file(entry["root_path"])
+                expected_sha = entry.get("bundle_sha256")
+                fast_target_sha = live_root_sha if st == "DRIFTED_ALLOWED" else expected_sha
+                if (
+                    len(entry.get("child_paths") or []) == 0
+                    and isinstance(fast_target_sha, str)
+                    and fast_target_sha
+                    and (st == "DRIFTED_ALLOWED" or live_root_sha == expected_sha)
+                ):
+                    for item in reg_sources:
+                        if (
+                            item.get("provider") == entry["provider"]
+                            and item.get("source_sha256") == fast_target_sha
+                        ):
+                            self._read_verified_source_events(reg, item)
+                            pub_existing = sanitize_public_source(item)
+                            return 200, {
+                                "ok": True,
+                                "status": "READY",
+                                "drifted_override": st == "DRIFTED_ALLOWED",
+                                "source_id": pub_existing["source_id"],
+                                "source": pub_existing,
+                                "deduplicated": True,
+                                "child_files_imported": 0,
+                            }
             except Exception:
                 pass
 
@@ -1164,6 +1273,7 @@ class PrcV1Api:
                     "root_path": entry["root_path"],
                     "child_paths": entry["child_paths"],
                     "allowed_root": entry["allowed_root"],
+                    "expected_bundle_sha256": None if st == "DRIFTED_ALLOWED" else entry.get("bundle_sha256"),
                 },
                 prc_home=self._prc_home(),
             )
@@ -1205,16 +1315,22 @@ class PrcV1Api:
             if card is None:
                 return _public_error(404, "project_not_found", "Requested project was not found in the latest audit snapshot.")
 
-            repo_pk = resolve_project_identity(raw_cwd=str(repo_root), prc_home=self._prc_home())["project_key"]
-            lbl = str(card.get("project_label") or "")
-            if project_key != repo_pk and lbl.lower() != repo_root.name.lower():
+            repo_pk = resolve_project_identity(raw_cwd=str(repo_root), prc_home=self._prc_home(), read_only=True)["project_key"]
+            psrc = str(card.get("project_source") or "")
+            if (
+                not repo_pk
+                or repo_pk == "UNSCOPED"
+                or project_key != repo_pk
+                or psrc not in ("git_common_dir", "cwd_dir")
+            ):
                 return _public_error(
                     403,
                     "cross_repo_import_blocked",
-                    "Selected project does not match the currently configured target repository; cross-repo Evolve requires Phase 4 repo binding.",
+                    "Selected project does not match the currently configured target repository; cross-repo Evolve requires exact project_key binding.",
                 )
 
             imported_count = 0
+            drifted_skipped = 0
             for fs in card.get("flagged_sessions") or []:
                 if not isinstance(fs, dict):
                     continue
@@ -1226,23 +1342,38 @@ class PrcV1Api:
                 )
                 if not has_conf:
                     continue
+                # Strictly forbid silent drifted import into Evolve! (P0-03)
                 entry = astore.resolve_private_drilldown_entry(
                     provider=str(fs.get("provider") or ""),
                     logical_root_session_key=str(fs.get("logical_root_session_key") or ""),
                     bundle_sha256=str(fs.get("bundle_sha256") or ""),
-                    allow_drifted=True,
+                    allow_drifted=False,
                 )
-                if entry and entry.get("status") in ("MATCHED", "DRIFTED_ALLOWED"):
+                if not entry or entry.get("status") != "MATCHED":
+                    drifted_skipped += 1
+                    continue
+                try:
                     import_discovered_bundle(
                         {
                             "provider": entry["provider"],
                             "root_path": entry["root_path"],
                             "child_paths": entry["child_paths"],
                             "allowed_root": entry["allowed_root"],
+                            "expected_bundle_sha256": entry.get("bundle_sha256"),
+                            "expected_project_key": repo_pk,
                         },
                         prc_home=self._prc_home(),
                     )
                     imported_count += 1
+                except (ValueError, PermissionError):
+                    drifted_skipped += 1
+                    continue
+            if imported_count == 0 and drifted_skipped > 0:
+                return _public_error(
+                    409,
+                    "source_drifted_since_audit",
+                    "Confirmed audit sessions changed or went missing since checkup; re-run audit and re-confirm before importing into Evolve.",
+                )
         except RegistryCorruptError:
             return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
         except Exception:
@@ -1257,22 +1388,17 @@ class PrcV1Api:
     def _handle_dream(self) -> tuple[int, dict[str, Any]]:
         with self._evolve_lock:
             store = self._store()
-            quarantined_buf: list[dict[str, Any]] = []
-            buffer_quarantined = False
             try:
                 valid_runs, audit_sessions = self._load_registered_runs_split()
                 valid_source_ids = {str(r.get("source_id") or "") for r in valid_runs}
-                # P1-B: Re-verify buffered signals against currently SHA-valid registered sources!
-                # Unavailable/tampered buffered sources are held aside (never counted toward >=2 threshold)
-                # and restored afterwards as pending recoverable signals.
-                if store.buffer_path.exists() and not store.buffer_path.is_symlink():
-                    existing_buf = read_jsonl(store.buffer_path)
-                    active_buf = [s for s in existing_buf if str(s.get("source_id") or "") in valid_source_ids]
-                    quarantined_buf = [s for s in existing_buf if str(s.get("source_id") or "") not in valid_source_ids]
-                    if quarantined_buf:
-                        active_bytes = "".join(json.dumps(s, ensure_ascii=False) + "\n" for s in active_buf).encode("utf-8")
-                        atomic_write_bytes(store.buffer_path, active_bytes, mode=0o600)
-                        buffer_quarantined = True
+                # P1-10 + P0-04: Preserve full 5-tuple `(project_key, bundle_sha256, event_id, field, quote_sha16)`!
+                confirmed_keys: set[tuple[str, str, str, str, str]] = set()
+                try:
+                    for (pk, _sk, bsha, eid, fld, qsha), crec in self._audit_store().load_confirmations_map().items():
+                        if crec.get("verdict") == "CONFIRMED_HUMAN_CORRECTION":
+                            confirmed_keys.add((pk, bsha, eid, fld, qsha))
+                except Exception:
+                    confirmed_keys = set()
 
                 res = run_dreaming_cycle(
                     runs=valid_runs,
@@ -1281,6 +1407,8 @@ class PrcV1Api:
                     repo_root=self._repo_root(),
                     allow_remote_cli=False,
                     manual_trigger=True,
+                    valid_source_ids=valid_source_ids,
+                    confirmed_event_keys=confirmed_keys,
                 )
             except RuntimeError as exc:
                 if "DREAMING_CYCLE_ALREADY_IN_PROGRESS" in str(exc):
@@ -1290,21 +1418,6 @@ class PrcV1Api:
                 return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
             except Exception:
                 return _public_error(500, "dreaming_failed", "Offline Dreaming cycle failed.")
-            finally:
-                if buffer_quarantined and quarantined_buf:
-                    try:
-                        post_buf = read_jsonl(store.buffer_path) if (store.buffer_path.exists() and not store.buffer_path.is_symlink()) else []
-                        merged_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-                        for s in quarantined_buf + post_buf:
-                            k = (str(s.get("source_id") or ""), str(s.get("event_id") or ""))
-                            merged_by_key[k] = s
-                        merged_bytes = "".join(
-                            json.dumps(s, ensure_ascii=False) + "\n"
-                            for _, s in sorted(merged_by_key.items())
-                        ).encode("utf-8")
-                        atomic_write_bytes(store.buffer_path, merged_bytes, mode=0o600)
-                    except Exception:
-                        pass
 
             evolve_state: dict[str, Any] | None = None
             refresh_error: str | None = None

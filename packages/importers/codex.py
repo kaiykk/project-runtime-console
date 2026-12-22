@@ -1156,6 +1156,8 @@ def import_codex(root_jsonl: Path, child_paths: list[Path] | None = None) -> dic
         "project_label": root_meta["project_label"],
         "project_source": root_meta["project_source"],
         "source_sha256": bundle_sha,
+        "root_sha256": root_sha,
+        "child_sha256s": {str(cp.resolve()): c_sha for cp, _, c_sha in sorted_children},
         "integrity": integrity,
         "events": all_events,
     }

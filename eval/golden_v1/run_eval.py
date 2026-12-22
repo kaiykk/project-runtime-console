@@ -146,6 +146,8 @@ STRICT_NEW_FILES = [
     # Direction 2 Phase 3: 0. Health Surface Visual Contract & Playwright 5-State E2E
     "docs/D2_P3_HEALTH_UI_CONTRACT.md",
     "tests/test_d2_phase3_health_ui.py",
+    # Main Seam Hardening: Clean-Room Cross-Model Blind Audit P0/P1 Regressions
+    "tests/test_main_seam_hardening.py",
 ]
 
 MODIFIED_LEGACY_FILES = [

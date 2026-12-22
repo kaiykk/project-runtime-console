@@ -16,6 +16,7 @@ Implements `docs/PRC_V1_SPEC.md` §4.3:
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import hmac
 import json
@@ -28,7 +29,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
 
-from packages.importers.canonical import canonical_json_str
+from packages.importers.canonical import SanitizeStats, canonical_json_str, sanitize_field_str
+from packages.importers.project_identity import (
+    compute_worktree_fingerprint,
+    resolve_project_identity,
+)
 from packages.importers.registry import default_prc_home
 
 
@@ -162,8 +167,11 @@ def compute_proposal_hash(
     target_file: str,
     diff_lines: list[str],
     evidence_refs: list[dict[str, Any]],
+    *,
+    target_project_key: str | None = None,
+    target_worktree_key: str | None = None,
 ) -> str:
-    """Immutable SHA-256 hash covering `{target_file, exact_diff, evidence_refs}` (incl. `run_id`, Spec §4.3)."""
+    """Immutable SHA-256 hash covering `{target_file, exact_diff, evidence_refs}` plus optional repo/worktree binding."""
     norm_refs = sorted(
         (
             {
@@ -180,11 +188,15 @@ def compute_proposal_hash(
         ),
         key=lambda x: (x["source_id"], x["session_id"], x["run_id"], x["event_id"], str(x["line"]), x["field"], x["quote"]),
     )
-    material = {
+    material: dict[str, Any] = {
         "target_file": str(target_file or "").strip(),
         "diff_lines": [str(x) for x in (diff_lines or [])],
         "evidence_refs": norm_refs,
     }
+    if isinstance(target_project_key, str) and target_project_key.strip():
+        material["target_project_key"] = target_project_key.strip()
+    if isinstance(target_worktree_key, str) and target_worktree_key.strip():
+        material["target_worktree_key"] = target_worktree_key.strip()
     return hashlib.sha256(canonical_json_str(material).encode("utf-8")).hexdigest()
 
 
@@ -246,10 +258,10 @@ def atomic_write_bytes(
 
 
 def append_jsonl_durable(path: Path, record: dict[str, Any], *, mode: int = 0o600) -> None:
-    """Append a single JSONL record atomically via copy-on-write temp file + short-write loop + fsync + os.replace (PR3-R2-P0-02).
+    """Append a single JSONL record atomically via advisory flock + copy-on-write temp file + short-write loop + fsync + os.replace.
 
-    If `os.write` fails mid-record or `os.fsync` fails, the temp file is unlinked and `path` remains
-    100% byte-identical (zero torn lines, zero phantom ACTIVE ledger entries).
+    Serializes concurrent thread/process appenders cleanly so two simultaneous writes never lose either record,
+    while preserving byte-identical durability on short-write or fsync failure.
     """
     if path.is_symlink():
         raise EvolveSecurityError(f"REFUSE_SYMLINK_JSONL:{path.name}")
@@ -257,37 +269,49 @@ def append_jsonl_durable(path: Path, record: dict[str, Any], *, mode: int = 0o60
     if parent.is_symlink():
         raise EvolveSecurityError(f"REFUSE_SYMLINK_PARENT:{parent.name}")
     parent.mkdir(parents=True, exist_ok=True)
-    old_bytes = path.read_bytes() if path.exists() else b""
-    old_sha = _sha256_bytes(old_bytes) if path.exists() else "MISSING"
-    line_bytes = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-    new_bytes = old_bytes + line_bytes
 
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(parent))
+    lock_path = parent / f".{path.name}.lock"
+    if lock_path.is_symlink():
+        raise EvolveSecurityError(f"REFUSE_SYMLINK_LOCK:{lock_path.name}")
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        old_bytes = path.read_bytes() if path.exists() else b""
+        old_sha = _sha256_bytes(old_bytes) if path.exists() else "MISSING"
+        line_bytes = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        new_bytes = old_bytes + line_bytes
+
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(parent))
         try:
-            view = memoryview(new_bytes)
-            written = 0
-            while written < len(view):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError(f"SHORT_WRITE_ZERO:{written}/{len(view)}")
-                written += n
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.chmod(tmp_name, mode)
-        if path.is_symlink():
-            raise EvolveSecurityError(f"REFUSE_SYMLINK_JSONL:{path.name}")
-        if compute_target_sha256(path) != old_sha:
-            raise OptimisticLockConflictError(f"LEDGER_MODIFIED_CONCURRENTLY:{path.name}")
-        os.replace(tmp_name, path)
-        tmp_name = ""
-    finally:
-        if tmp_name:
             try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+                view = memoryview(new_bytes)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError(f"SHORT_WRITE_ZERO:{written}/{len(view)}")
+                    written += n
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.chmod(tmp_name, mode)
+            if path.is_symlink():
+                raise EvolveSecurityError(f"REFUSE_SYMLINK_JSONL:{path.name}")
+            if compute_target_sha256(path) != old_sha:
+                raise OptimisticLockConflictError(f"LEDGER_MODIFIED_CONCURRENTLY:{path.name}")
+            os.replace(tmp_name, path)
+            tmp_name = ""
+        finally:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -398,7 +422,32 @@ class EvolveLedgerStore:
         if not isinstance(diff_lines, list) or not (1 <= len(diff_lines) <= 3):
             raise ValueError("DIFF_SIZE_VIOLATION:expected 1..3 lines")
         norm_rel, target_path = resolve_allowed_target(repo_root, target_file)
-        expected_hash = compute_proposal_hash(norm_rel, diff_lines, evidence_refs)
+
+        # End-to-end target repository & worktree binding enforcement (P0-02)
+        actual_repo_ident = resolve_project_identity(raw_cwd=str(repo_root), prc_home=self._raw_prc_home, read_only=True)
+        actual_repo_pk = str(actual_repo_ident.get("project_key") or "UNSCOPED")
+        actual_repo_src = str(actual_repo_ident.get("project_source") or "unscoped")
+        actual_wt_key = compute_worktree_fingerprint(repo_root, prc_home=self._raw_prc_home, read_only=True)
+        bound_pk = proposal.get("target_project_key")
+        bound_wt = proposal.get("target_worktree_key")
+        prop_pk = proposal.get("project_key")
+        is_git_repo_target = actual_repo_src == "git_common_dir" or (repo_root / ".git").exists()
+        if is_git_repo_target and not (isinstance(bound_pk, str) and bound_pk.strip() and bound_pk.strip() != "UNSCOPED"):
+            raise EvolveSecurityError("UNBOUND_LEGACY_PROPOSAL_BLOCKED")
+        if isinstance(bound_pk, str) and bound_pk.strip() and bound_pk.strip() != actual_repo_pk:
+            raise EvolveSecurityError("PROPOSAL_TARGET_REPO_MISMATCH")
+        if isinstance(bound_wt, str) and bound_wt.strip() and bound_wt.strip() != actual_wt_key:
+            raise EvolveSecurityError("PROPOSAL_TARGET_WORKTREE_MISMATCH")
+        if isinstance(prop_pk, str) and prop_pk.strip() and prop_pk.strip() != "UNSCOPED" and prop_pk.strip() != actual_repo_pk:
+            raise EvolveSecurityError("PROPOSAL_PROJECT_MISMATCH")
+
+        expected_hash = compute_proposal_hash(
+            norm_rel,
+            diff_lines,
+            evidence_refs,
+            target_project_key=bound_pk if isinstance(bound_pk, str) and bound_pk.strip() else None,
+            target_worktree_key=bound_wt if isinstance(bound_wt, str) and bound_wt.strip() else None,
+        )
         if not isinstance(declared_hash, str) or not hmac.compare_digest(declared_hash, expected_hash):
             raise EvolveSecurityError("PROPOSAL_HASH_MISMATCH")
 
@@ -474,6 +523,9 @@ class EvolveLedgerStore:
             "applied_separator": sep,
             "detector": proposal.get("detector") or "unregistered:manual",
             "project_id": proposal.get("project_id"),
+            "project_key": prop_pk if isinstance(prop_pk, str) and prop_pk.strip() else actual_repo_pk,
+            "target_project_key": actual_repo_pk,
+            "target_worktree_key": actual_wt_key,
             "min_applicable_sessions": min_applicable_sessions,
             "evidence_refs": evidence_refs,
         }
@@ -518,6 +570,14 @@ class EvolveLedgerStore:
             raise OptimisticLockConflictError(f"RULE_NOT_ACTIVE:{rule_id}:{entry.get('status')}")
 
         norm_rel, target_path = resolve_allowed_target(repo_root, entry.get("target_file"))
+        actual_repo_pk = str(resolve_project_identity(raw_cwd=str(repo_root), prc_home=self._raw_prc_home, read_only=True).get("project_key") or "UNSCOPED")
+        actual_wt_key = compute_worktree_fingerprint(repo_root, prc_home=self._raw_prc_home, read_only=True)
+        entry_wt = entry.get("target_worktree_key")
+        entry_pk = entry.get("target_project_key")
+        if isinstance(entry_wt, str) and entry_wt.strip() and entry_wt.strip() != actual_wt_key:
+            raise EvolveSecurityError("UNDO_TARGET_WORKTREE_MISMATCH")
+        if isinstance(entry_pk, str) and entry_pk.strip() and entry_pk.strip() != actual_repo_pk:
+            raise EvolveSecurityError("UNDO_TARGET_REPO_MISMATCH")
         if not target_path.exists():
             raise UndoConflictError(f"TARGET_MISSING_BEFORE_UNDO:{norm_rel}")
 
@@ -605,6 +665,7 @@ class EvolveLedgerStore:
         if not isinstance(proposal_hash, str) or not proposal_hash.strip():
             raise ValueError("PROPOSAL_HASH_REQUIRED")
         feeds_negative = reason in IGNORE_REASONS_DRIFT_NEGATIVE
+        clean_note = sanitize_field_str((note or "")[:240], SanitizeStats()) if isinstance(note, str) and note.strip() else None
         rec = {
             "schema_version": "prc.ignore_feedback.v1",
             "proposal_hash": proposal_hash.strip(),
@@ -612,7 +673,7 @@ class EvolveLedgerStore:
             "feeds_drift_negative_set": feeds_negative,
             "recorded_at": _utc_now(),
             "evidence_refs": list(evidence_refs or []),
-            "note": (note or "")[:240] or None,
+            "note": clean_note,
         }
         append_jsonl_durable(self.ignore_path, rec, mode=0o600)
         return rec

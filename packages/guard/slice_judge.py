@@ -84,6 +84,21 @@ def judge_ui_geometry(page: Any, *, spec: dict[str, Any] | None = None) -> dict[
     failures: list[str] = []
     boxes: dict[str, Any] = {}
 
+    has_any_check = bool(
+        (isinstance(cfg.get("topbar_selector"), str) and cfg.get("topbar_selector"))
+        or [s for s in (cfg.get("nav_tabs") or []) if isinstance(s, str)]
+        or [c for c in (cfg.get("horizontal_columns") or []) if isinstance(c, dict)]
+        or list(cfg.get("required_visible") or [])
+        or list(cfg.get("required_exists") or [])
+    )
+    if not has_any_check:
+        return {
+            "kind": "ui_geometry",
+            "pass": False,
+            "failures": ["EMPTY_UI_GEOMETRY_SPEC"],
+            "boxes": {},
+        }
+
     # 1. Optional single-row topbar check
     tb_sel = cfg.get("topbar_selector")
     if isinstance(tb_sel, str) and tb_sel:
@@ -247,7 +262,8 @@ def judge_canary_outputs(
     for item in samples:
         if not isinstance(item, dict):
             continue
-        ans = str(item.get("answer") if item.get("answer") is not None else (item.get("text") or "")).strip()
+        raw_ans = item.get("answer") if "answer" in item else item.get("text")
+        ans = raw_ans.strip() if isinstance(raw_ans, str) else ""
         is_refused = item.get("refused") is True or str(item.get("status") or "").lower() in ("refused", "abstained", "rejected")
         if not is_refused and ans:
             is_refused = any(rx.search(ans) for rx in _REFUSAL_PATTERNS)
@@ -272,7 +288,7 @@ def judge_canary_outputs(
 
     if refusal_rate > max_refusal_rate:
         failures.append(f"CANARY_HIGH_REFUSAL_RATE:{refused_cnt}/{total}({refusal_rate})")
-    if forbid_plan_only and plan_only_cnt > 0 and answer_rate < min_answer_rate:
+    if forbid_plan_only and plan_only_cnt > 0:
         failures.append(f"CANARY_PLAN_ONLY_COLLAPSE:{plan_only_cnt}/{total}({plan_only_rate})")
     if answer_rate < min_answer_rate:
         failures.append(f"CANARY_LOW_VALID_ANSWER_RATE:{valid_cnt}/{total}({answer_rate})")

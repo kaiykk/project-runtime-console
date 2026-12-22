@@ -831,8 +831,20 @@
             `;
           }).join('');
 
-          const gapHtml = (fs.visibility_gaps || []).length
-            ? `<div class="note" style="margin-top:8px;">可观测性缺口：${esc(fs.visibility_gaps.join(' · '))}（仅影响证据覆盖度，不计为 Agent 犯错）</div>`
+          const GAP_LABELS = {
+            ENCRYPTED_PAYLOAD: '含 Provider 加密块',
+            DEGRADED_INTEGRITY: '日志不完整',
+            INCOMPLETE_LINEAGE: '父子血缘不完整',
+            NATIVE_CHILD_CONFLICT: '父子血缘冲突',
+            MISSING_EVENT_TIMESTAMPS: '缺少精确时间戳',
+          };
+          const gapLabels = (fs.visibility_gaps || []).map((g) => {
+            if (typeof g === 'string') return GAP_LABELS[g] || g;
+            if (g && typeof g === 'object') return GAP_LABELS[g.kind] || g.kind || g.reason || '覆盖缺口';
+            return String(g);
+          });
+          const gapHtml = gapLabels.length
+            ? `<div class="note" style="margin-top:8px;">可观测性缺口：${esc(gapLabels.join(' · '))}（仅影响证据覆盖度，不计为 Agent 犯错）</div>`
             : '';
 
           const driftHtml = isDrifted

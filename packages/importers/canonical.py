@@ -1370,7 +1370,7 @@ def sanitize_value(val: Any, stats: SanitizeStats, depth: int = 0) -> Any:
             if stats.nodes_visited >= MAX_NODES or stats.total_chars >= MAX_TOTAL_CHARS:
                 stats.truncated = True
                 break
-            if isinstance(item, dict) and is_hidden_token(item.get("type")):
+            if isinstance(item, dict) and (is_hidden_token(item.get("type")) or item.get("thought") is True):
                 stats.nodes_visited += 1
                 stats.omitted_hidden_reasoning += 1
                 continue
@@ -1379,7 +1379,7 @@ def sanitize_value(val: Any, stats: SanitizeStats, depth: int = 0) -> Any:
                 out.append(cleaned)
         return out
     if isinstance(val, dict):
-        if is_hidden_token(val.get("type")):
+        if is_hidden_token(val.get("type")) or val.get("thought") is True:
             stats.omitted_hidden_reasoning += 1
             return None
         clean: dict[str, Any] = {}

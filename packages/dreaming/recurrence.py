@@ -233,6 +233,7 @@ def audit_rule_recurrence(
             "hit_evidence": [],
         }
     rule_project = rule.get("project_id")
+    rule_project_key = str(rule.get("target_project_key") or rule.get("project_key") or "").strip()
     grouped: dict[str, list[dict[str, Any]]] = {}
     for s in sessions or []:
         if not isinstance(s, dict):
@@ -253,12 +254,16 @@ def audit_rule_recurrence(
 
     for sid in sorted(grouped.keys()):
         raw_records = grouped[sid]
-        # Exclude records explicitly marked `applicable=False` or belonging to another project BEFORE aggregating! (PR3-R1-P1-05)
+        # Exclude records explicitly marked `applicable=False` or belonging to another repo (`project_key` first, then `project_id`)! (P0-02)
         records: list[dict[str, Any]] = []
         for r in raw_records:
             if r.get("applicable", True) is False:
                 continue
-            if isinstance(rule_project, str) and rule_project.strip():
+            r_pk = str(r.get("project_key") or "").strip()
+            if rule_project_key and rule_project_key != "UNSCOPED" and r_pk and r_pk != "UNSCOPED":
+                if r_pk != rule_project_key:
+                    continue
+            elif isinstance(rule_project, str) and rule_project.strip():
                 rp = r.get("project_id")
                 if isinstance(rp, str) and rp.strip() and rp.strip() != rule_project.strip():
                     continue
@@ -275,6 +280,9 @@ def audit_rule_recurrence(
                 if not isinstance(ev, dict):
                     continue
                 if is_hidden_token(ev.get("type")) or _has_hidden_reasoning(ev):
+                    continue
+                ev_lin = ev.get("lineage")
+                if isinstance(ev_lin, dict) and str(ev_lin.get("link_strength") or "").upper() == "UNRESOLVED":
                     continue
                 # Exclude pre-apply historical events even inside a session that spans `applied_at`!
                 ev_timing = ev.get("timing") if isinstance(ev.get("timing"), dict) else {}

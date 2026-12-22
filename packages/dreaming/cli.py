@@ -4,9 +4,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from packages.importers.canonical import sha256_file
 from packages.importers.registry import PrcRegistry
 from .engine import run_dreaming_cycle
 from .ledger import EvolveLedgerStore, IGNORE_REASONS_ALL, read_jsonl
@@ -23,21 +25,56 @@ def _load_registry_runs(prc_home: Path | None) -> list[dict[str, Any]]:
         ev_path = Path(ev_path_str)
         if not ev_path.exists() or ev_path.is_symlink():
             continue
+        exp_sha = src.get("events_sha256")
+        if isinstance(exp_sha, str) and exp_sha and sha256_file(ev_path) != exp_sha:
+            continue
         evs = read_jsonl(ev_path)
         sess_id = src.get("run_id") or src.get("source_id")
+        root_sess_id: str | None = None
+        fallback_sess_id: str | None = None
         event_ts: str | None = None
+        max_ts_dt: datetime | None = None
+        run_project_key = str(src.get("project_key") or "").strip() or None
+        run_project_source = str(src.get("project_source") or "").strip() or None
         for e in evs:
             ident = e.get("identity")
             if isinstance(ident, dict) and isinstance(ident.get("session_id"), str) and ident["session_id"].strip():
-                sess_id = ident["session_id"].strip()
+                cand_sid = ident["session_id"].strip()
+                if fallback_sess_id is None:
+                    fallback_sess_id = cand_sid
+                if root_sess_id is None and ident.get("agent_id") == "root":
+                    root_sess_id = cand_sid
+            if e.get("type") == "session_start" and isinstance(e.get("payload"), dict):
+                pl = e["payload"]
+                if run_project_key is None and isinstance(pl.get("project_key"), str) and pl["project_key"].strip():
+                    run_project_key = pl["project_key"].strip()
+                if run_project_source is None and isinstance(pl.get("project_source"), str) and pl["project_source"].strip():
+                    run_project_source = pl["project_source"].strip()
             timing = e.get("timing")
             if isinstance(timing, dict) and isinstance(timing.get("ts_utc"), str) and timing["ts_utc"].strip():
-                event_ts = timing["ts_utc"].strip()
+                cand_ts = timing["ts_utc"].strip()
+                try:
+                    cand_dt = datetime.fromisoformat(cand_ts.replace("Z", "+00:00"))
+                    if cand_dt.tzinfo is None:
+                        cand_dt = cand_dt.replace(tzinfo=timezone.utc)
+                    if max_ts_dt is None or cand_dt > max_ts_dt:
+                        max_ts_dt = cand_dt
+                        event_ts = cand_ts
+                except ValueError:
+                    if event_ts is None:
+                        event_ts = cand_ts
+        if root_sess_id:
+            sess_id = root_sess_id
+        elif fallback_sess_id:
+            sess_id = fallback_sess_id
         runs.append({
             "source_id": src["source_id"],
+            "source_sha256": src.get("source_sha256"),
             "run_id": src["run_id"],
             "session_id": sess_id,
             "project_id": src.get("project_id"),
+            "project_key": run_project_key,
+            "project_source": run_project_source,
             "integrity": src.get("integrity", "COMPLETE"),
             # Use real canonical event timestamp (NEVER import updated_at!) so historical imports cannot pose as post-apply sessions! (PR3-R1-P1-04)
             "ts": event_ts,
@@ -136,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
                 "session_id": r["session_id"],
                 "ts": r.get("ts"),
                 "project_id": r.get("project_id"),
+                "project_key": r.get("project_key"),
                 "integrity": r.get("integrity", "COMPLETE"),
                 "events": r["events"],
             }

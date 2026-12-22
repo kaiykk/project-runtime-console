@@ -263,6 +263,10 @@ def scan_all_providers(
         metas_by_sid: dict[str, dict[str, Any]] = {}
         all_metas: list[dict[str, Any]] = []
         for p in sorted(c_dir.rglob("*.jsonl")):
+            if _wall_exceeded():
+                cov["remaining_unprocessed"] += 1
+                budget_hit_reason = budget_hit_reason or "MAX_WALL_SECONDS_REACHED"
+                break
             st = _safe_stat_in_root(p, c_root)
             if st is None:
                 continue
@@ -370,6 +374,10 @@ def scan_all_providers(
         for p in sorted(cl_dir.rglob("*.jsonl")):
             if "subagents" in p.parts:
                 continue
+            if _wall_exceeded():
+                cov["remaining_unprocessed"] += 1
+                budget_hit_reason = budget_hit_reason or "MAX_WALL_SECONDS_REACHED"
+                break
             st = _safe_stat_in_root(p, cl_root)
             if st is None:
                 continue
@@ -386,13 +394,13 @@ def scan_all_providers(
                     if sst is None:
                         continue
                     cov["discovered_files"] += 1
+                    latest_mt = max(latest_mt, float(sst.st_mtime))
                     if sst.st_size > b.max_file_bytes:
                         sub_over_cap = True
                         continue
                     child_paths.append(sp)
                     files_meta.append(_file_meta_entry("child", sp, sst))
                     total_b += int(sst.st_size)
-                    latest_mt = max(latest_mt, float(sst.st_mtime))
             if latest_mt < cutoff_epoch:
                 continue
             if st.st_size <= 0 or st.st_size > b.max_file_bytes or sub_over_cap:
@@ -441,6 +449,10 @@ def scan_all_providers(
         agy_root = agy_dir.resolve()
         agy_entries: list[tuple[float, Path, Any]] = []
         for p in agy_dir.rglob("transcript.jsonl"):
+            if _wall_exceeded():
+                cov["remaining_unprocessed"] += 1
+                budget_hit_reason = budget_hit_reason or "MAX_WALL_SECONDS_REACHED"
+                break
             st = _safe_stat_in_root(p, agy_root)
             if st is None:
                 continue
@@ -449,6 +461,10 @@ def scan_all_providers(
                 agy_entries.append((float(st.st_mtime), p, st))
         agy_entries.sort(key=lambda tup: tup[0], reverse=True)
         for mt, p, st in agy_entries:
+            if _wall_exceeded():
+                cov["remaining_unprocessed"] += 1
+                budget_hit_reason = budget_hit_reason or "MAX_WALL_SECONDS_REACHED"
+                break
             if st.st_size < 120:
                 continue
             if st.st_size > b.max_file_bytes:
@@ -484,7 +500,10 @@ def scan_all_providers(
                 if seg == ".system_generated" and idx > 0:
                     conv_id = p.parts[idx - 1]
                     break
-            lsid = sanitize_identifier(conv_id or p.stem, SanitizeStats()) or p.stem[:32]
+            if not conv_id:
+                path_hash = hashlib.sha256(str(p.resolve()).encode("utf-8")).hexdigest()[:12]
+                conv_id = f"{p.parent.name}_{path_hash}" if p.parent.name else f"agy_{path_hash}"
+            lsid = sanitize_identifier(conv_id, SanitizeStats()) or f"agy_{hashlib.sha256(str(p.resolve()).encode('utf-8')).hexdigest()[:12]}"
             p_ident = resolve_project_from_candidates(cand_paths, prc_home=prc_home)
             _try_register_bundle(DiscoveredBundle(
                 provider="antigravity",
@@ -510,6 +529,10 @@ def scan_all_providers(
         for pat in ("*.jsonl.zstd", "*.jsonl"):
             d_paths.extend(sorted(d_dir.rglob(pat)))
         for p in d_paths:
+            if _wall_exceeded():
+                cov["remaining_unprocessed"] += 1
+                budget_hit_reason = budget_hit_reason or "MAX_WALL_SECONDS_REACHED"
+                break
             st = _safe_stat_in_root(p, d_root)
             if st is None:
                 continue
@@ -569,6 +592,10 @@ def scan_all_providers(
         cov["dir_present"] = True
         g_root = g_dir.resolve()
         for p in sorted(g_dir.rglob("session-*.json")):
+            if _wall_exceeded():
+                cov["remaining_unprocessed"] += 1
+                budget_hit_reason = budget_hit_reason or "MAX_WALL_SECONDS_REACHED"
+                break
             st = _safe_stat_in_root(p, g_root)
             if st is None:
                 continue
@@ -611,6 +638,10 @@ def scan_all_providers(
         cov["dir_present"] = True
         pi_root = pi_dir.resolve()
         for p in sorted(pi_dir.rglob("*.jsonl")):
+            if _wall_exceeded():
+                cov["remaining_unprocessed"] += 1
+                budget_hit_reason = budget_hit_reason or "MAX_WALL_SECONDS_REACHED"
+                break
             st = _safe_stat_in_root(p, pi_root)
             if st is None:
                 continue
@@ -621,7 +652,7 @@ def scan_all_providers(
                 if st.st_size > b.max_file_bytes:
                     cov["skipped_over_budget"] += 1
                 continue
-            lines = _read_bounded_head_lines(p, max_lines=120, max_bytes=512 * 1024)
+            lines = _read_bounded_head_lines(p, max_lines=100000, max_bytes=512 * 1024)
             sid = None
             raw_cwd = None
             has_msg = False

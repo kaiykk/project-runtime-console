@@ -20,11 +20,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from packages.guard.checker import notify_macos_finding, run_guard_check  # noqa: E402
 from packages.guard.pin import (  # noqa: E402
+    _HOST_HOME_PATH_RE,
     create_task_pin,
     load_task_pin,
     render_pin_summary,
     save_task_pin,
 )
+from packages.importers.canonical import SanitizeStats, sanitize_field_str  # noqa: E402
 from packages.guard.slice_judge import (  # noqa: E402
     judge_canary_file,
     run_command_slice_check,
@@ -93,7 +95,8 @@ def _cmd_check_slice(args: argparse.Namespace) -> int:
 
 def _cmd_check(args: argparse.Namespace) -> int:
     pin = load_task_pin(Path(args.pin))
-    worktree = Path(args.worktree).expanduser().resolve() if args.worktree else None
+    # Preserve raw symlink path (do NOT pre-resolve!) so `check_git_fence` rejects symlinked worktrees
+    worktree = Path(args.worktree).expanduser() if args.worktree else None
     log_path = Path(args.log).expanduser() if args.log else None
 
     if not args.watch:
@@ -171,9 +174,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except Exception as exc:
+        clean_msg, _ = sanitize_field_str(str(exc)[:320], SanitizeStats())
+        clean_msg = _HOST_HOME_PATH_RE.sub("~", clean_msg or "")[:240]
         print(
             json.dumps(
-                {"status": "ERROR", "exit_code": 1, "error_type": type(exc).__name__, "message": str(exc)[:240]},
+                {"status": "ERROR", "exit_code": 1, "error_type": type(exc).__name__, "message": clean_msg},
                 ensure_ascii=False,
             ),
             file=sys.stderr,
