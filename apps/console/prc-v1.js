@@ -73,7 +73,7 @@
         stage_label: null,
         disambig_note: null,
       },
-      evolve: { tab: 'pending', proposal_hash: null, drawer_open: false, drawer_kind: null },
+      evolve: { tab: 'pending', project_key: '', proposal_hash: null, drawer_open: false, drawer_kind: null },
       guard: {
         binding_id: null,
         snapshot_version: 0,
@@ -513,9 +513,133 @@
     }
   }
 
-  async function loadEvolve() {
-    state.evolve = await apiGet('/api/v1/evolve');
+  const evolveBindState = { open: false, project_key: '', project_label: '', error: '', busy: false };
+
+  async function loadEvolve(projectKeyOverride = undefined) {
+    if (projectKeyOverride !== undefined) {
+      state.nav.evolve.project_key = projectKeyOverride || '';
+    }
+    const pk = state.nav.evolve.project_key || '';
+    const url = pk ? `/api/v1/evolve?project_key=${encodeURIComponent(pk)}` : '/api/v1/evolve';
+    state.evolve = await apiGet(url);
     updatePendingBadge(state.evolve.pending_proposals?.length || 0);
+  }
+
+  function openEvolveBindModal({ projectKey = '', projectLabel = '' } = {}) {
+    evolveBindState.open = true;
+    evolveBindState.project_key = projectKey || '';
+    evolveBindState.project_label = projectLabel || '';
+    evolveBindState.error = '';
+    evolveBindState.busy = false;
+    renderEvolveBindModal();
+  }
+
+  function closeEvolveBindModal() {
+    evolveBindState.open = false;
+    evolveBindState.error = '';
+    evolveBindState.busy = false;
+    renderEvolveBindModal();
+  }
+
+  function renderEvolveBindModal() {
+    const bg = $('evolveBindModal');
+    if (!bg) return;
+    bg.textContent = '';
+    if (!evolveBindState.open) {
+      bg.classList.add('hidden');
+      return;
+    }
+    bg.classList.remove('hidden');
+
+    const titleText = evolveBindState.project_label
+      ? `绑定「${evolveBindState.project_label}」的本地 Git 仓库`
+      : '绑定本机 Git 仓库到规则进化';
+    const pathInp = gEl('input', {
+      id: 'evolveBindPathInput',
+      className: 'guard-input mono',
+      placeholder: '例如 ~/workspace/work/projects/my-repo',
+      value: '',
+    });
+    const errBox = gEl('div', {
+      id: 'evolveBindError',
+      className: evolveBindState.error ? 'guard-err' : 'guard-err hidden',
+      text: evolveBindState.error || '',
+    });
+
+    const friendlyBindErr = (err) => {
+      const code = err.data?.error || err.code || '';
+      if (code === 'project_key_mismatch') return '选错目录了：这个 Git 仓库的身份与目标项目不匹配，已自动拦截以防跨仓误写。';
+      if (code === 'repo_path_not_found') return '找不到这个目录，请检查本地路径是否正确。';
+      if (code === 'not_a_git_worktree') return '这个目录不是 Git 仓库，请选择项目根目录（含 .git）。';
+      return err.message || '绑定失败，请检查路径后重试。';
+    };
+
+    const doBind = async () => {
+      const rawPath = pathInp.value.trim();
+      if (!rawPath) {
+        errBox.textContent = '请先输入本地 Git 仓库路径。';
+        errBox.classList.remove('hidden');
+        return;
+      }
+      errBox.classList.add('hidden');
+      submitBtn.disabled = true;
+      submitBtn.textContent = '核对并绑定中…';
+      try {
+        const res = await apiPost('/api/v1/evolve/bindings/bind', {
+          project_key: evolveBindState.project_key || null,
+          repo_path: rawPath,
+        });
+        if (res.binding?.project_key) {
+          state.nav.evolve.project_key = res.binding.project_key;
+        }
+        if (res.evolve) {
+          state.evolve = res.evolve;
+          updatePendingBadge(state.evolve.pending_proposals?.length || 0);
+        } else {
+          await loadEvolve().catch(() => {});
+        }
+        closeEvolveBindModal();
+        renderSurface();
+        showToast(`已成功绑定本地仓库：${res.binding?.project_label || '项目'}`, 'ok');
+      } catch (err) {
+        errBox.textContent = friendlyBindErr(err);
+        errBox.classList.remove('hidden');
+        submitBtn.disabled = false;
+        submitBtn.textContent = '核对并绑定仓库';
+      }
+    };
+
+    const submitBtn = gEl('button', {
+      id: 'evolveBindSubmitBtn', type: 'button', className: 'btn btn-primary',
+      text: '核对并绑定仓库',
+      onClick: doBind,
+    });
+    pathInp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); doBind(); }
+    });
+
+    bg.appendChild(gEl('div', { className: 'guard-modal guard-modal-sm' }, [
+      gEl('div', { className: 'guard-modal-head' }, [
+        gEl('strong', { id: 'evolveBindTitle', text: titleText }),
+        gEl('button', { type: 'button', className: 'btn', text: '关闭 ✕', onClick: closeEvolveBindModal }),
+      ]),
+      gEl('div', { className: 'guard-modal-body' }, [
+        gEl('div', {
+          style: 'color:var(--body);line-height:1.55;',
+          text: '输入该项目在本机的 Git 仓库路径。系统会严格核对仓库身份（project_key），如果填错项目会自动拦截，绝不会把 A 项目的规则写进 B 项目。',
+        }),
+        gEl('div', { className: 'guard-field' }, [
+          gEl('label', { for: 'evolveBindPathInput', text: '本机 Git 仓库路径' }),
+          pathInp,
+        ]),
+        errBox,
+      ]),
+      gEl('div', { className: 'guard-modal-foot' }, [
+        gEl('button', { type: 'button', className: 'btn', text: '取消', onClick: closeEvolveBindModal }),
+        submitBtn,
+      ]),
+    ]));
+    requestAnimationFrame(() => pathInp.focus());
   }
 
   function updatePendingBadge(n) {
@@ -2593,42 +2717,90 @@
     }
   }
 
-  // ---------- Surface 4: Evolve (Frozen v5 Dreaming Bar + Format C Clean List + Slide-Over Drawer) ----------
+  // ---------- Surface 4: Evolve (Phase 4a Multi-Project Binding + Format C + Recurred Disposition) ----------
   function renderEvolve(root) {
-    const ev = state.evolve || { pending_proposals: [], rules: [], buffer_count: 0, watermark: {} };
+    renderEvolveBindModal();
+    const ev = state.evolve || { pending_proposals: [], rules: [], projects: [], buffer_count: 0, watermark: {} };
     const tab = state.nav.evolve.tab || 'pending';
+    const selPk = state.nav.evolve.project_key || '';
+    const projects = Array.isArray(ev.projects) ? ev.projects : [];
+    const selProj = selPk ? projects.find((x) => x.project_key === selPk) : null;
     const pending = ev.pending_proposals || [];
     const rules = ev.rules || [];
+    const recurredCount = Number(ev.recurred_rules_count || 0);
 
     const auditStatusMeta = (r) => {
-      if (r.status === 'REVERTED') return { cls: '', dot: '', label: '已撤销 (REVERTED)' };
+      if (r.status === 'REVERTED') return { cls: '', dot: '', label: r.revert_reason === 'recurred_ineffective' ? '已撤回（复发失效）' : '已撤销 (REVERTED)' };
       const st = r.audit?.status || 'WATCHING';
-      if (st === 'RECURRED') return { cls: 'fail', dot: 'fail', label: '复发 (RECURRED)' };
+      if (st === 'RECURRED') return { cls: 'fail', dot: 'fail', label: '复发 · 建议撤回' };
       if (st === 'NO_RECURRENCE_OBSERVED') return { cls: 'ok', dot: 'ok', label: '未观测到复发' };
       if (st === 'INCONCLUSIVE') return { cls: '', dot: 'watch', label: '证据不足 (INCONCLUSIVE)' };
       return { cls: '', dot: 'watch', label: '观察中 (WATCHING)' };
     };
 
+    const scopeLabel = selProj
+      ? `当前项目：${selProj.project_label}${selProj.bound ? '（已绑定本地仓库）' : '（未绑定本地仓库 · 只读）'}`
+      : (ev.repo_configured ? `全部项目（默认仓：${ev.repo_label}）` : '全部项目（请为各项目绑定本地仓库以开启安全写入）');
+
     const cycleNote = state.lastDreamCycle
       ? (state.lastDreamCycle.cycle_status === 'QUIET_NO_PROPOSALS'
         ? `最近离线整合：安静周期 · 0 条新提案 · 跨周期缓冲保留 ${safeInt(state.lastDreamCycle.buffered_signals_remaining, '0')} 条`
         : `最近离线整合：产出 ${safeInt(state.lastDreamCycle.emitted_proposals_count, '0')} 条达标提案 · 处理 ${safeInt(state.lastDreamCycle.processed_sources, '0')} 个来源`)
-      : `已完成 ${safeInt(ev.watermark?.cycle_count, '0')} 次离线 Dreaming 整合 · 跨周期候选缓冲 ${safeInt(ev.buffer_count, '0')} 条`;
+      : `已完成 ${safeInt(ev.watermark?.cycle_count, '0')} 次离线整合 · 当前范围缓冲 ${safeInt(ev.buffer_count, '0')} 条`;
+
+    const selStatusHtml = selProj
+      ? (selProj.bound
+        ? `<span><strong>${esc(selProj.project_label)}</strong> 已绑定本地仓库（${selProj.binding_source === 'explicit' ? '手动显式绑定' : '启动默认仓'}），提案与撤销严格隔离在此仓内。</span>
+           <div style="display:flex;gap:6px;align-items:center;">
+             ${selProj.binding_source === 'explicit' ? `<button type="button" class="btn" id="unbindSelectedRepoBtn">解绑仓库</button>` : ''}
+           </div>`
+        : `<span><strong>${esc(selProj.project_label)}</strong> 尚未绑定本地 Git 仓库，目前只能只读浏览。</span>
+           <button type="button" class="btn-primary" style="padding:5px 12px;font-size:12px;" id="bindSelectedRepoBtn">绑定「${esc(selProj.project_label)}」的本地仓库…</button>`)
+      : `<span>按项目隔离规则与台账，绝不会把 A 项目的规则写进 B 项目的 <code class="mono">AGENTS.md</code>。</span>
+         <span class="muted">已绑定 ${projects.filter((x) => x.bound).length} / ${projects.length} 个项目</span>`;
 
     root.innerHTML = `
       <main class="evolve-page">
         <h1>规则进化与生效回测</h1>
-        <p class="evolve-lead">借鉴成熟 Dreaming 异步离线整合：后台过 L1 安全与跨会话门禁，白天只留 2 分钟极简拍板${ev.repo_configured ? `（目标仓：${esc(ev.repo_label)}）` : '（只读浏览 · 设置 PRC_REPO_ROOT 开启受控写入）'}。</p>
+        <p class="evolve-lead">多项目独立进化空间 · ${esc(scopeLabel)}。</p>
+
+        <section class="evolve-proj-bar" id="evolveProjectBar">
+          <div class="evolve-proj-top">
+            <div class="evolve-proj-chips">
+              <button type="button" class="evolve-proj-chip ${!selPk ? 'on' : ''}" data-evolve-proj="">
+                全部项目${projects.length ? ` (${projects.length})` : ''}
+              </button>
+              ${projects.map((p) => {
+                const badgeNum = (p.pending_count || 0) + (p.recurred_rules_count || 0);
+                return `
+                  <button type="button" class="evolve-proj-chip ${selPk === p.project_key ? 'on' : ''}" data-evolve-proj="${esc(p.project_key)}">
+                    <span class="evolve-proj-dot ${p.bound ? 'bound' : ''}"></span>
+                    <span>${esc(p.project_label)}</span>
+                    ${badgeNum > 0 ? `<span class="pill ${p.recurred_rules_count > 0 ? 'fail' : 'blue'}" style="padding:0 6px;font-size:10.5px;">${safeInt(badgeNum, '0')}</span>` : ''}
+                  </button>`;
+              }).join('')}
+            </div>
+            <button type="button" class="btn" id="openBindRepoBtn">+ 绑定新项目仓库</button>
+          </div>
+          <div class="evolve-proj-status">${selStatusHtml}</div>
+        </section>
+
+        ${recurredCount > 0 ? `
+          <div class="evolve-recurred-banner" id="evolveRecurredBanner">
+            <span><strong>⚠️ 有 ${safeInt(recurredCount, '0')} 条已写入规则仍然复发</strong>——说明当前写法可能太泛或未命中根因，建议撤回避免规则文件膨胀。</span>
+            <button type="button" class="btn" id="jumpRecurredLedgerBtn">去台账处理 →</button>
+          </div>
+        ` : ''}
 
         <div class="dream-bar">
           <div><strong>${esc(cycleNote)}</strong></div>
-          <button type="button" class="btn" id="runDreamBtn">运行离线 Dreaming 整合</button>
+          <button type="button" class="btn" id="runDreamBtn">${selProj ? `为「${esc(selProj.project_label)}」运行离线整合` : '运行离线 Dreaming 整合'}</button>
         </div>
 
         ${(ev.audit_confirmed_projects || []).length ? `
           <div class="health-cov-bar" id="evolveAuditBridge" style="margin-bottom:18px;">
             <div class="health-cov-top" style="margin-bottom:8px;">
-              <div><strong>来自「0. 体检」的已核实纠偏线索</strong>（按目标仓隔离，绝不跨仓误写 <code class="mono">AGENTS.md</code>）</div>
+              <div><strong>来自「0. 体检」的已核实纠偏线索</strong>（按项目仓库严格绑定，绝不跨仓误写 <code class="mono">AGENTS.md</code>）</div>
               <span class="pill blue">${safeInt(ev.audit_confirmed_projects.length, '0')} 个项目</span>
             </div>
             ${ev.audit_confirmed_projects.map((ap) => `
@@ -2636,14 +2808,15 @@
                 <div class="health-clean-left">
                   <strong>${esc(ap.project_label)}</strong>
                   <span class="pill fail">已核实 ${safeInt(ap.confirmed_signal_count, '0')} 条纠偏 · ${safeInt(ap.sessions_count, '0')} 会话</span>
-                  ${ap.matches_current_repo
-                    ? '<span class="pill ok">匹配当前目标仓</span>'
-                    : `<span class="pill amber">与当前目标仓（${esc(ev.repo_label || '未配置')}）不同，已安全隔离</span>`}
+                  ${ap.bound
+                    ? '<span class="pill ok">已绑定目标仓</span>'
+                    : '<span class="pill amber">未绑定本地仓 · 绑定后即可一键进化</span>'}
                 </div>
                 <div class="health-clean-right">
-                  ${ap.matches_current_repo
-                    ? `<button type="button" class="btn-primary" style="padding:5px 12px;font-size:12px;" data-import-conf-pk="${esc(ap.project_key)}">导入本仓已确认会话并整合</button>`
-                    : `<button type="button" class="btn" data-back-health-pk="${esc(ap.project_key)}">回 0. 体检查看证据</button>`}
+                  ${ap.bound
+                    ? `<button type="button" class="btn-primary" style="padding:5px 12px;font-size:12px;" data-import-conf-pk="${esc(ap.project_key)}">导入已确认会话并整合</button>`
+                    : `<button type="button" class="btn-primary" style="padding:5px 12px;font-size:12px;" data-bind-audit-pk="${esc(ap.project_key)}" data-bind-audit-label="${esc(ap.project_label)}">绑定仓库开启进化…</button>
+                       <button type="button" class="btn" data-back-health-pk="${esc(ap.project_key)}">回 0. 体检</button>`}
                 </div>
               </div>
             `).join('')}
@@ -2662,11 +2835,12 @@
                 ${pending.map((p) => {
                   const title = (p.diff_lines?.[0] || '').replace(/^\+\s*/, '').trim() || String(p.cluster_key || '');
                   const sessLabel = Number.isInteger(p.distinct_sessions) ? `跨 ${p.distinct_sessions} 会话` : '会话数未知';
+                  const projTag = (!selPk && p.project_id) ? `${p.project_id} · ` : '';
                   return `
                     <li>
                       <button type="button" class="c-row" data-open-proposal="${esc(p.proposal_hash)}" title="${esc(title)}">
                         <span class="c-title"><span class="dot"></span><span class="c-title-text">${esc(title)}</span></span>
-                        <span class="c-meta">${esc(sessLabel)} · ${esc(p.target_file)}</span>
+                        <span class="c-meta">${esc(projTag)}${esc(sessLabel)} · ${esc(p.target_file)}</span>
                         <span class="c-cue">详情 →</span>
                       </button>
                     </li>`;
@@ -2688,12 +2862,13 @@
                 ${rules.map((r) => {
                   const title = String(r.rule_lines?.[0] || r.rule_id || '').trim();
                   const m = auditStatusMeta(r);
+                  const projTag = (!selPk && r.project_id) ? `${r.project_id} · ` : '';
                   return `
                     <li>
                       <button type="button" class="c-row" data-open-rule="${esc(r.rule_id)}" title="${esc(title)}">
                         <span class="c-title"><span class="dot ${m.dot}"></span><span class="c-title-text">${esc(title)}</span></span>
-                        <span class="c-meta ${m.cls}">${esc(m.label)}</span>
-                        <span class="c-cue">回测 →</span>
+                        <span class="c-meta ${m.cls}">${esc(projTag)}${esc(m.label)}</span>
+                        <span class="c-cue">${r.needs_revision ? '去撤回 →' : '回测 →'}</span>
                       </button>
                     </li>`;
                 }).join('')}
@@ -2710,6 +2885,43 @@
       </main>
     `;
 
+    root.querySelectorAll('[data-evolve-proj]').forEach((btn) => {
+      btn.onclick = async () => {
+        const nextPk = btn.dataset.evolveProj || '';
+        state.lastDreamCycle = null;
+        await loadEvolve(nextPk).catch((err) => showToast(`切换项目失败：${err.message}`, 'err'));
+        renderSurface();
+      };
+    });
+    if ($('openBindRepoBtn')) {
+      $('openBindRepoBtn').onclick = () => openEvolveBindModal();
+    }
+    if ($('bindSelectedRepoBtn') && selProj) {
+      $('bindSelectedRepoBtn').onclick = () => openEvolveBindModal({ projectKey: selProj.project_key, projectLabel: selProj.project_label });
+    }
+    if ($('unbindSelectedRepoBtn') && selProj) {
+      $('unbindSelectedRepoBtn').onclick = async () => {
+        try {
+          const res = await apiPost('/api/v1/evolve/bindings/unbind', { project_key: selProj.project_key });
+          if (res.evolve) state.evolve = res.evolve;
+          else await loadEvolve().catch(() => {});
+          renderSurface();
+          showToast(`已解绑「${selProj.project_label}」的本地仓库（不改动仓库内任何文件）`, 'ok');
+        } catch (err) {
+          showToast(`解绑失败：${err.message}`, 'err');
+        }
+      };
+    }
+    if ($('jumpRecurredLedgerBtn')) {
+      $('jumpRecurredLedgerBtn').onclick = () => {
+        state.nav.evolve.tab = 'ledger';
+        renderSurface();
+      };
+    }
+    root.querySelectorAll('[data-bind-audit-pk]').forEach((btn) => {
+      btn.onclick = () => openEvolveBindModal({ projectKey: btn.dataset.bindAuditPk, projectLabel: btn.dataset.bindAuditLabel });
+    });
+
     root.querySelectorAll('[data-import-conf-pk]').forEach((btn) => {
       btn.onclick = async () => {
         const pk = btn.dataset.importConfPk;
@@ -2717,12 +2929,13 @@
         btn.textContent = '导入并整合中…';
         try {
           const res = await apiPost('/api/v1/evolve/import-confirmed', { project_key: pk });
+          state.nav.evolve.project_key = pk;
           state.lastDreamCycle = res.cycle;
           if (res.evolve) {
             state.evolve = res.evolve;
             updatePendingBadge(state.evolve.pending_proposals?.length || 0);
           } else {
-            await loadEvolve().catch(() => {});
+            await loadEvolve(pk).catch(() => {});
           }
           renderSurface();
           showToast(
@@ -2732,7 +2945,7 @@
         } catch (err) {
           showToast(`导入已确认会话失败：${err.message}`, 'err');
           btn.disabled = false;
-          btn.textContent = '导入本仓已确认会话并整合';
+          btn.textContent = '导入已确认会话并整合';
         }
       };
     });
@@ -2750,7 +2963,7 @@
       btn.disabled = true;
       btn.textContent = '整合中…';
       try {
-        const res = await apiPost('/api/v1/evolve/dream', {});
+        const res = await apiPost('/api/v1/evolve/dream', { project_key: selPk || null });
         state.lastDreamCycle = res.cycle;
         if (res.evolve) {
           state.evolve = res.evolve;
@@ -2763,7 +2976,7 @@
         const emitted = res.cycle?.emitted_proposals_count || 0;
         const bufRem = res.cycle?.buffered_signals_remaining || 0;
         if (proc === 0 && emitted === 0) {
-          showToast(`本次无新增未处理的已导入会话（此前记录均已整合过，缓冲保留 ${safeInt(bufRem, '0')} 条；请从「0. 体检」导入匹配目标仓的会话后再整合）`, 'ok');
+          showToast(`本次无新增未处理的已导入会话（此前记录均已整合过，缓冲保留 ${safeInt(bufRem, '0')} 条；请从「0. 体检」导入该项目的已确认会话后再整合）`, 'ok');
         } else if (emitted > 0) {
           showToast(`离线整合完成：处理 ${safeInt(proc, '0')} 个来源，生成 ${safeInt(emitted, '0')} 条候选规则`, 'ok');
         } else {
@@ -2772,7 +2985,7 @@
       } catch (err) {
         showToast(`离线整合失败：${err.message}`, 'err');
         btn.disabled = false;
-        btn.textContent = '运行离线 Dreaming 整合';
+        btn.textContent = selProj ? `为「${selProj.project_label}」运行离线整合` : '运行离线 Dreaming 整合';
       }
     };
 
@@ -2862,10 +3075,11 @@
         <div class="d-label">拟写入规则 Diff · ${esc(p.target_file)}</div>
         <pre class="diff">${esc((p.diff_lines || []).join('\n'))}</pre>
       `;
+      const canWriteProp = Boolean(p.repo_bound !== undefined ? p.repo_bound : ev.repo_configured);
       $('drawerFoot').innerHTML = `
         ${!evalVerified ? '<div class="pill fail" style="white-space:normal;border-radius:8px;padding:8px 10px;">Eval 门禁信息不完整或未通过，已禁止执行审批写入。</div>' : ''}
-        ${!ev.repo_configured ? '<div class="pill amber" style="white-space:normal;border-radius:8px;padding:8px 10px;">未配置 PRC_REPO_ROOT，无法执行受控写盘。</div>' : ''}
-        <button type="button" class="btn-primary" id="applyProposalBtn" ${(!evalVerified || !ev.repo_configured || !p.target_pre_sha256) ? 'disabled' : ''}>
+        ${!canWriteProp ? '<div class="pill amber" style="white-space:normal;border-radius:8px;padding:8px 10px;">该项目尚未绑定本地 Git 仓库，请先点击顶部「绑定本地仓库」后再安全写入。</div>' : ''}
+        <button type="button" class="btn-primary" id="applyProposalBtn" ${(!evalVerified || !canWriteProp || !p.target_pre_sha256) ? 'disabled' : ''}>
           采纳并安全写入 ${esc(p.target_file)}
         </button>
         <div class="ignore-row">
@@ -2883,7 +3097,7 @@
       wireEvidenceRefJumps($('drawerBody'), p.evidence_refs || [], 'Evolve 规则抽屉');
 
       const setDrawerBusy = (busy) => {
-        if ($('applyProposalBtn')) $('applyProposalBtn').disabled = busy || !evalVerified || !ev.repo_configured || !p.target_pre_sha256;
+        if ($('applyProposalBtn')) $('applyProposalBtn').disabled = busy || !evalVerified || !canWriteProp || !p.target_pre_sha256;
         if ($('ignoreProposalBtn')) $('ignoreProposalBtn').disabled = busy;
         if ($('ignoreReasonSelect')) $('ignoreReasonSelect').disabled = busy;
       };
@@ -2895,6 +3109,7 @@
           const res = await apiPost('/api/v1/evolve/apply', {
             proposal_hash: p.proposal_hash,
             expected_pre_sha256: p.target_pre_sha256,
+            project_key: state.nav.evolve.project_key || p.project_key || null,
           });
           if (res.evolve) {
             state.evolve = res.evolve;
@@ -2924,7 +3139,11 @@
         setDrawerBusy(true);
         $('ignoreProposalBtn').textContent = '提交中…';
         try {
-          const res = await apiPost('/api/v1/evolve/ignore', { proposal_hash: p.proposal_hash, reason });
+          const res = await apiPost('/api/v1/evolve/ignore', {
+            proposal_hash: p.proposal_hash,
+            reason,
+            project_key: state.nav.evolve.project_key || null,
+          });
           if (res.evolve) {
             state.evolve = res.evolve;
             updatePendingBadge(state.evolve.pending_proposals?.length || 0);
@@ -2959,6 +3178,9 @@
     state.nav.evolve.drawer_kind = 'rule';
     const aud = r.audit || {};
 
+    const isRecurredActive = Boolean(r.status === 'ACTIVE' && aud.status === 'RECURRED');
+    const canUndoRule = Boolean(r.repo_bound !== undefined ? r.repo_bound : ev.repo_configured);
+
     $('drawerSub').textContent = `规则复核台账 · ${r.target_file} · 生效于 ${r.applied_at || '-'}`;
     $('drawerTitle').textContent = r.rule_id;
     $('drawerBody').innerHTML = `
@@ -2967,6 +3189,12 @@
         <span class="pill ${aud.status === 'RECURRED' ? 'fail' : (aud.status === 'NO_RECURRENCE_OBSERVED' ? 'ok' : 'amber')}">审计结果：${esc(aud.status || 'WATCHING')}</span>
         <span class="pill mono">${esc(r.detector || '-')}</span>
       </div>
+      ${isRecurredActive ? `
+        <div class="guard-insp-fail-box" style="margin-bottom:10px;">
+          <strong>这条规则生效后，同类问题仍复发了 ${safeInt(aud.post_hits, '1')} 次。</strong>
+          说明当前规则可能太宽泛或没抓到根因；建议先安全撤回它，避免规则文件越写越臃肿。
+        </div>
+      ` : ''}
       <div class="d-label">写入内容</div>
       <pre class="diff">${esc((r.rule_lines || []).join('\n'))}</pre>
       <div class="d-label">复发审计明细（绝不把 0 命中夸大为因果有效）</div>
@@ -2987,8 +3215,11 @@
       wireEvidenceRefJumps($('drawerBody'), r.evidence_refs, 'Evolve 台账抽屉');
     }
     $('drawerFoot').innerHTML = r.status === 'ACTIVE' ? `
-      <button type="button" class="btn" id="undoRuleBtn" ${!ev.repo_configured ? 'disabled' : ''}>安全撤销此规则（Safe Undo · 保留后续无关编辑）</button>
-    ` : `<div class="muted" style="font-size:13px;">已于 ${esc(r.reverted_at || '-')} 撤销（模式：${esc(r.revert_mode || '-')}），已停止复发追踪。</div>`;
+      ${!canUndoRule ? '<div class="pill amber" style="white-space:normal;border-radius:8px;padding:8px 10px;">该项目尚未绑定本地 Git 仓库，请先绑定后再执行安全撤销。</div>' : ''}
+      <button type="button" class="${isRecurredActive ? 'btn-primary' : 'btn'}" id="undoRuleBtn" ${!canUndoRule ? 'disabled' : ''}>
+        ${isRecurredActive ? '撤回这条复发失效规则（Safe Undo）' : '安全撤销此规则（Safe Undo · 保留后续无关编辑）'}
+      </button>
+    ` : `<div class="muted" style="font-size:13px;">已于 ${esc(r.reverted_at || '-')} 撤销（模式：${esc(r.revert_mode || '-')}${r.revert_reason === 'recurred_ineffective' ? ' · 原因：复发失效' : ''}），已停止复发追踪。</div>`;
 
     if ($('undoRuleBtn')) {
       $('undoRuleBtn').onclick = async () => {
@@ -2996,7 +3227,11 @@
         bUndo.disabled = true;
         bUndo.textContent = '撤销中…';
         try {
-          const res = await apiPost('/api/v1/evolve/undo', { rule_id: r.rule_id });
+          const res = await apiPost('/api/v1/evolve/undo', {
+            rule_id: r.rule_id,
+            project_key: state.nav.evolve.project_key || r.project_key || null,
+            reason: isRecurredActive ? 'recurred_ineffective' : 'manual',
+          });
           if (res.evolve) {
             state.evolve = res.evolve;
           } else {
@@ -5049,6 +5284,7 @@
       else if (state.guard.newPinModalOpen) { state.guard.newPinModalOpen = false; state.guard.newPinError = ''; renderGuardNewPinModal(); }
       else if (state.guard.logPickerOpen) { state.guard.logPickerOpen = false; renderGuardLogPickerModal(); }
       else if (state.guard.settingsModalOpen) { state.guard.settingsModalOpen = false; renderGuardSettingsModal(); }
+      else if (evolveBindState.open) closeEvolveBindModal();
       else if (!$('discoverModalBackdrop').classList.contains('hidden')) closeDiscoverModal();
       else if (!$('importModalBackdrop').classList.contains('hidden')) closeImportModal();
       else if (!$('healthDrawer').classList.contains('hidden')) closeHealthDrawer(true);

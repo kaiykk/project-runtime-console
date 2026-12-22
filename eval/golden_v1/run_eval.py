@@ -152,6 +152,9 @@ STRICT_NEW_FILES = [
     "docs/D1_WEB_GUARD_UI_CONTRACT.md",
     "packages/guard/monitor.py",
     "tests/test_d1_web_guard_ui.py",
+    # Direction 2 Phase 4a: Multi-Project Evolve Explicit Repo Binding & Safe Cross-Repo Isolation
+    "packages/dreaming/bindings.py",
+    "tests/test_d2_phase4_multi_project_evolve.py",
 ]
 
 MODIFIED_LEGACY_FILES = [

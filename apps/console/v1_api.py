@@ -21,7 +21,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from apps.console.discovery import (
     ALL_DISCOVERY_PROVIDERS,
@@ -37,6 +37,7 @@ from packages.audit import (
     run_project_audit,
 )
 
+from packages.dreaming.bindings import ProjectBindingsStore
 from packages.dreaming.engine import run_dreaming_cycle
 from packages.dreaming.ledger import (
     EvolveLedgerStore,
@@ -90,6 +91,8 @@ _POST_ONLY_PATHS = frozenset({
     "/api/v1/audit/drilldown",
     "/api/v1/evolve/dream",
     "/api/v1/evolve/import-confirmed",
+    "/api/v1/evolve/bindings/bind",
+    "/api/v1/evolve/bindings/unbind",
     "/api/v1/evolve/apply",
     "/api/v1/evolve/undo",
     "/api/v1/evolve/ignore",
@@ -407,9 +410,33 @@ class PrcV1Api:
             })
         return valid_runs, audit_sessions
 
-    def _public_evolve_state(self) -> dict[str, Any]:
+    def _bindings_store(self) -> ProjectBindingsStore:
+        return ProjectBindingsStore(prc_home=self._prc_home())
+
+    def _resolve_evolve_repo(self, project_key: str | None) -> tuple[Path | None, str, str | None]:
+        """Resolve verified `(repo_root, binding_source, resolved_pk)` strictly via `project_key` parity."""
+        pk = str(project_key or "").strip() or None
+        fallback = self._repo_root()
+        if pk and pk != "__all__":
+            resolved, src = self._bindings_store().resolve_bound_repo(pk, fallback_repo_root=fallback)
+            return resolved, src, pk
+        if fallback is not None:
+            fb_ident = resolve_project_identity(raw_cwd=str(fallback), prc_home=self._prc_home(), read_only=True)
+            fb_pk = str(fb_ident.get("project_key") or "") or None
+            return fallback, "env_default", fb_pk if fb_pk != "UNSCOPED" else None
+        return None, "unbound", None
+
+    def _public_evolve_state(self, *, project_key: str | None = None) -> dict[str, Any]:
         store = self._store()
-        repo_root = self._repo_root()
+        bstore = self._bindings_store()
+        default_repo_root = self._repo_root()
+        public_bindings = bstore.list_public_bindings(fallback_repo_root=default_repo_root)
+
+        req_pk = str(project_key or "").strip() or None
+        if req_pk == "__all__":
+            req_pk = None
+        selected_pk: str | None = req_pk
+        selected_repo_root, selected_binding_source, _ = self._resolve_evolve_repo(selected_pk)
 
         proposals_raw: list[dict[str, Any]] = []
         if store.proposals_path.exists() and not store.proposals_path.is_symlink():
@@ -457,21 +484,37 @@ class PrcV1Api:
                 out.append(rc)
             return out
 
-        pending_proposals: list[dict[str, Any]] = []
+        def _prop_pk(p: dict[str, Any]) -> str | None:
+            for k in ("target_project_key", "project_key"):
+                v = p.get(k)
+                if isinstance(v, str) and v.strip() and v.strip() != "UNSCOPED":
+                    return v.strip()
+            return None
+
+        # Gather all pending proposals & rules first so we can compute accurate per-project counts!
+        all_pending: list[dict[str, Any]] = []
         for p in proposals_raw:
             ph = str(p.get("proposal_hash") or "")
             if not ph or ph in ignored_by_hash or ph in applied_hashes or p.get("status") in ("IGNORED", "APPLIED"):
                 continue
+            ppk = _prop_pk(p)
+            prop_repo_root: Path | None = None
+            prop_binding_src = "unbound"
+            if ppk:
+                prop_repo_root, prop_binding_src = bstore.resolve_bound_repo(ppk, fallback_repo_root=default_repo_root)
+            else:
+                prop_repo_root = default_repo_root
+                prop_binding_src = "env_default" if default_repo_root is not None else "unbound"
             target_sha: str | None = None
             target_rel = str(p.get("target_file") or "")
-            if repo_root is not None and target_rel:
+            if prop_repo_root is not None and target_rel:
                 try:
-                    _, tgt_path = resolve_allowed_target(repo_root, target_rel)
+                    _, tgt_path = resolve_allowed_target(prop_repo_root, target_rel)
                     target_sha = compute_target_sha256(tgt_path)
                 except Exception:
                     target_sha = None
             ds = p.get("distinct_sessions")
-            pending_proposals.append({
+            all_pending.append({
                 "proposal_hash": ph,
                 "cluster_key": p.get("cluster_key"),
                 "target_file": target_rel,
@@ -480,6 +523,10 @@ class PrcV1Api:
                 "detector": p.get("detector"),
                 "detector_registered": bool(p.get("detector_registered")),
                 "project_id": p.get("project_id"),
+                "project_key": ppk,
+                "target_project_key": ppk,
+                "repo_bound": prop_repo_root is not None,
+                "binding_source": prop_binding_src,
                 "distinct_sessions": ds if (isinstance(ds, int) and not isinstance(ds, bool)) else None,
                 "evidence_refs": _enrich_refs(p.get("evidence_refs")),
                 "eval_badge": p.get("eval_badge") if isinstance(p.get("eval_badge"), dict) else {},
@@ -487,22 +534,87 @@ class PrcV1Api:
                 "created_at": p.get("created_at"),
             })
 
-        rules_view: list[dict[str, Any]] = []
+        all_rules: list[dict[str, Any]] = []
         for rid, rule in sorted(eff_rules.items(), key=lambda kv: str(kv[1].get("applied_at") or ""), reverse=True):
             audit_res = audit_rule_recurrence(rule, audit_sessions)
-            rules_view.append({
+            rpk = _prop_pk(rule)
+            r_repo_root, _ = (
+                bstore.resolve_bound_repo(rpk, fallback_repo_root=default_repo_root)
+                if rpk
+                else (default_repo_root, "env_default" if default_repo_root is not None else "unbound")
+            )
+            needs_rev = bool(rule.get("status") == "ACTIVE" and audit_res.get("status") == "RECURRED")
+            all_rules.append({
                 "rule_id": rid,
                 "proposal_hash": rule.get("proposal_hash"),
                 "target_file": rule.get("target_file"),
                 "applied_at": rule.get("applied_at"),
                 "reverted_at": rule.get("reverted_at"),
                 "revert_mode": rule.get("revert_mode"),
+                "revert_reason": rule.get("revert_reason"),
                 "status": rule.get("status"),
                 "rule_lines": list(rule.get("rule_lines") or []),
                 "detector": rule.get("detector"),
+                "project_id": rule.get("project_id"),
+                "project_key": rpk,
+                "target_project_key": rpk,
+                "repo_bound": r_repo_root is not None,
+                "needs_revision": needs_rev,
                 "evidence_refs": _enrich_refs(rule.get("evidence_refs")),
                 "audit": audit_res,
             })
+
+        buf_items = read_jsonl(store.buffer_path)
+
+        # Build unified per-project directory across bindings, audit snapshot, registry runs, proposals, rules, buffer
+        proj_map: dict[str, dict[str, Any]] = {}
+
+        def _ensure_proj(pk: str, label: str | None = None) -> dict[str, Any]:
+            if pk not in proj_map:
+                binfo = public_bindings.get(pk)
+                proj_map[pk] = {
+                    "project_key": pk,
+                    "project_label": (binfo.get("project_label") if isinstance(binfo, dict) else None) or label or pk[:12],
+                    "bound": bool(binfo and binfo.get("repo_available")),
+                    "binding_source": str(binfo.get("binding_source") if isinstance(binfo, dict) else "unbound"),
+                    "repo_available": bool(binfo and binfo.get("repo_available")),
+                    "pending_count": 0,
+                    "active_rules_count": 0,
+                    "recurred_rules_count": 0,
+                    "buffer_count": 0,
+                    "confirmed_audit_signals": 0,
+                    "confirmed_audit_sessions": 0,
+                }
+            elif label and proj_map[pk]["project_label"] == pk[:12]:
+                proj_map[pk]["project_label"] = label
+            return proj_map[pk]
+
+        for bpk, binfo in public_bindings.items():
+            _ensure_proj(bpk, binfo.get("project_label"))
+
+        for sess in audit_sessions:
+            spk = str(sess.get("project_key") or "").strip()
+            if spk and spk != "UNSCOPED":
+                _ensure_proj(spk, sess.get("project_id"))
+
+        for p in all_pending:
+            ppk = p.get("project_key")
+            if isinstance(ppk, str) and ppk:
+                _ensure_proj(ppk, p.get("project_id"))["pending_count"] += 1
+
+        for r in all_rules:
+            rpk = r.get("project_key")
+            if isinstance(rpk, str) and rpk:
+                entry_p = _ensure_proj(rpk, r.get("project_id"))
+                if r.get("status") == "ACTIVE":
+                    entry_p["active_rules_count"] += 1
+                if r.get("needs_revision"):
+                    entry_p["recurred_rules_count"] += 1
+
+        for bi in buf_items:
+            bpk = str(bi.get("project_key") or "").strip()
+            if bpk and bpk != "UNSCOPED":
+                _ensure_proj(bpk, bi.get("project_id"))["buffer_count"] += 1
 
         watermark: dict[str, Any] = {}
         if store.watermark_path.exists() and not store.watermark_path.is_symlink():
@@ -513,9 +625,8 @@ class PrcV1Api:
                     "last_committed_at": wm.get("last_committed_at"),
                     "processed_sources_count": len(wm.get("processed_source_ids") or []),
                 }
-        buf_count = len(read_jsonl(store.buffer_path))
 
-        # Surface read-only summary of user-confirmed signals from `0. 体检` so Evolve never looks mysteriously empty!
+        # Surface read-only summary of user-confirmed signals from `0. 体检` across ALL projects!
         audit_confirmed_projects: list[dict[str, Any]] = []
         try:
             astore = self._audit_store()
@@ -523,14 +634,19 @@ class PrcV1Api:
             aid_latest = aidx.get("latest_audit_id")
             asnap = astore.load_snapshot(aid_latest) if isinstance(aid_latest, str) and aid_latest else None
             if isinstance(asnap, dict):
-                repo_pk = (
-                    resolve_project_identity(raw_cwd=str(repo_root), prc_home=self._prc_home(), read_only=True)["project_key"]
-                    if repo_root is not None
+                default_repo_pk = (
+                    resolve_project_identity(raw_cwd=str(default_repo_root), prc_home=self._prc_home(), read_only=True)["project_key"]
+                    if default_repo_root is not None
                     else None
                 )
                 for card in asnap.get("projects") or []:
                     if not isinstance(card, dict):
                         continue
+                    pk = str(card.get("project_key") or "").strip()
+                    lbl = str(card.get("project_label") or "")
+                    psrc = str(card.get("project_source") or "")
+                    if pk and pk != "UNSCOPED":
+                        _ensure_proj(pk, lbl)
                     conf_sessions: list[dict[str, Any]] = []
                     conf_sig_total = 0
                     for fs in card.get("flagged_sessions") or []:
@@ -552,38 +668,74 @@ class PrcV1Api:
                                 "confirmed_count": len(ver_sigs),
                             })
                     if conf_sessions:
-                        lbl = str(card.get("project_label") or "")
-                        pk = str(card.get("project_key") or "")
-                        psrc = str(card.get("project_source") or "")
-                        # Strict `project_key` parity ONLY — zero basename fallback! (P0-01)
-                        matches_repo = bool(
-                            repo_root is not None
-                            and repo_pk
-                            and repo_pk != "UNSCOPED"
-                            and pk == repo_pk
+                        if pk and pk != "UNSCOPED":
+                            pe = _ensure_proj(pk, lbl)
+                            pe["confirmed_audit_signals"] = conf_sig_total
+                            pe["confirmed_audit_sessions"] = len(conf_sessions)
+                        matches_default = bool(
+                            default_repo_root is not None
+                            and default_repo_pk
+                            and default_repo_pk != "UNSCOPED"
+                            and pk == default_repo_pk
                             and psrc in ("git_common_dir", "cwd_dir")
                         )
+                        bound_path, bsrc = bstore.resolve_bound_repo(pk, fallback_repo_root=default_repo_root)
+                        is_bound = bool(bound_path is not None and psrc in ("git_common_dir", "cwd_dir"))
                         audit_confirmed_projects.append({
                             "project_key": pk,
                             "project_label": lbl,
                             "confirmed_signal_count": conf_sig_total,
                             "sessions_count": len(conf_sessions),
-                            "matches_current_repo": matches_repo,
+                            "matches_current_repo": matches_default,
+                            "bound": is_bound,
+                            "binding_source": bsrc if is_bound else "unbound",
                             "sessions": conf_sessions[:12],
                         })
         except Exception:
             audit_confirmed_projects = []
 
+        # Scope lists strictly when a specific `project_key` is selected!
+        if selected_pk:
+            pending_proposals = [p for p in all_pending if p.get("project_key") == selected_pk]
+            rules_view = [r for r in all_rules if r.get("project_key") == selected_pk]
+            buf_count = sum(1 for bi in buf_items if str(bi.get("project_key") or "").strip() == selected_pk)
+            scoped_audit_confirmed = [ap for ap in audit_confirmed_projects if ap.get("project_key") == selected_pk]
+            sel_meta = proj_map.get(selected_pk) or {}
+            sel_label = sel_meta.get("project_label") or (selected_repo_root.name if selected_repo_root else selected_pk[:12])
+        else:
+            pending_proposals = all_pending
+            rules_view = all_rules
+            buf_count = len(buf_items)
+            scoped_audit_confirmed = audit_confirmed_projects
+            sel_label = default_repo_root.name if default_repo_root is not None else None
+
+        projects_list = sorted(
+            proj_map.values(),
+            key=lambda x: (
+                0 if (x["pending_count"] > 0 or x["recurred_rules_count"] > 0 or x["confirmed_audit_signals"] > 0) else 1,
+                0 if x["bound"] else 1,
+                str(x["project_label"]).lower(),
+            ),
+        )
+
         return {
-            "repo_configured": repo_root is not None,
-            "repo_label": repo_root.name if repo_root is not None else None,
+            "repo_configured": selected_repo_root is not None,
+            "repo_label": selected_repo_root.name if selected_repo_root is not None else sel_label,
+            "selected_project_key": selected_pk,
+            "selected_project_label": sel_label,
+            "selected_project_bound": selected_repo_root is not None,
+            "selected_binding_source": selected_binding_source,
+            "projects": projects_list,
+            "bindings": list(public_bindings.values()),
             "pending_proposals": pending_proposals,
             "rules": rules_view,
+            "recurred_rules_count": sum(1 for r in rules_view if r.get("needs_revision")),
             "ignored_count": len(ignored_by_hash),
             "buffer_count": buf_count,
             "watermark": watermark,
             "ignore_reasons": sorted(IGNORE_REASONS_ALL),
-            "audit_confirmed_projects": audit_confirmed_projects,
+            "audit_confirmed_projects": scoped_audit_confirmed,
+            "all_audit_confirmed_projects": audit_confirmed_projects,
         }
 
     # ---------- HTTP Dispatch ----------
@@ -592,9 +744,19 @@ class PrcV1Api:
     def _is_localhost_host(host_header: str | None) -> bool:
         return _parse_localhost_host(host_header) is not None
 
-    def handle_get(self, path: str, *, host_header: str | None = None) -> tuple[int, dict[str, Any]]:
+    def handle_get(
+        self,
+        path: str,
+        *,
+        host_header: str | None = None,
+        query_string: str = "",
+    ) -> tuple[int, dict[str, Any]]:
         if not self._is_localhost_host(host_header):
             return _public_error(403, "non_localhost_host_rejected", "Request Host header must be a valid localhost address.")
+        if "?" in path:
+            path, inline_qs = path.split("?", 1)
+            query_string = inline_qs or query_string
+        qparams = parse_qs(query_string, keep_blank_values=False)
 
         if path == "/api/v1/bootstrap":
             try:
@@ -651,8 +813,9 @@ class PrcV1Api:
 
         if path == "/api/v1/evolve":
             try:
+                req_pk = (qparams.get("project_key") or [None])[0]
                 with self._evolve_lock:
-                    return 200, self._public_evolve_state()
+                    return 200, self._public_evolve_state(project_key=req_pk)
             except RegistryCorruptError:
                 return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
             except Exception:
@@ -786,9 +949,13 @@ class PrcV1Api:
         if path == "/api/v1/audit/drilldown":
             return self._handle_audit_drilldown(payload)
         if path == "/api/v1/evolve/dream":
-            return self._handle_dream()
+            return self._handle_dream(payload)
         if path == "/api/v1/evolve/import-confirmed":
             return self._handle_evolve_import_confirmed(payload)
+        if path == "/api/v1/evolve/bindings/bind":
+            return self._handle_evolve_bind(payload)
+        if path == "/api/v1/evolve/bindings/unbind":
+            return self._handle_evolve_unbind(payload)
         if path == "/api/v1/evolve/apply":
             return self._handle_apply(payload)
         if path == "/api/v1/evolve/undo":
@@ -1432,14 +1599,69 @@ class PrcV1Api:
         except Exception:
             return _public_error(500, "drilldown_failed", "Failed to open session for drilldown.")
 
+    def _handle_evolve_bind(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Explicitly bind a verified local Git repository to a `project_key` (Phase 4a)."""
+        repo_path = str(payload.get("repo_path") or "").strip()
+        expected_pk = str(payload.get("project_key") or "").strip() or None
+        if not repo_path:
+            return _public_error(400, "repo_path_required", "Local Git repository path is required.")
+        with self._evolve_lock:
+            try:
+                binding = self._bindings_store().bind_project(
+                    repo_path=repo_path,
+                    expected_project_key=expected_pk,
+                )
+            except FileNotFoundError:
+                return _public_error(404, "repo_path_not_found", "The specified local directory does not exist.")
+            except PermissionError:
+                return _public_error(
+                    403,
+                    "project_key_mismatch",
+                    "The selected Git repository does not match the target project identity; cross-repo binding rejected.",
+                )
+            except EvolveSecurityError:
+                return _public_error(403, "evolve_security_rejected", "Repository path failed symlink or security verification.")
+            except ValueError as exc:
+                code = str(exc.args[0]) if exc.args else "invalid_repo_path"
+                if "NOT_A_GIT_WORKTREE" in code:
+                    return _public_error(400, "not_a_git_worktree", "Selected directory is not a valid Git repository.")
+                return _public_error(400, "invalid_repo_path", "Selected directory cannot be bound as a project repository.")
+            except Exception:
+                return _public_error(500, "bind_project_failed", "Failed to bind local repository.")
+
+            ev_state = self._public_evolve_state(project_key=binding["project_key"])
+            return 200, {"ok": True, "binding": binding, "evolve": ev_state}
+
+    def _handle_evolve_unbind(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Remove an explicit local repository binding for `project_key` (Phase 4a)."""
+        pk = str(payload.get("project_key") or "").strip()
+        if not pk:
+            return _public_error(400, "project_key_required", "project_key is required.")
+        with self._evolve_lock:
+            try:
+                removed = self._bindings_store().unbind_project(pk)
+            except EvolveSecurityError:
+                return _public_error(403, "evolve_security_rejected", "Bindings store failed security check.")
+            except Exception:
+                return _public_error(500, "unbind_project_failed", "Failed to remove repository binding.")
+            ev_state = self._public_evolve_state(project_key=pk)
+            return 200, {"ok": True, "removed": removed, "evolve": ev_state}
+
     def _handle_evolve_import_confirmed(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        """Import confirmed sessions from `0. 体检` strictly for the currently configured repo, then run Dreaming."""
-        repo_root = self._repo_root()
-        if repo_root is None:
-            return _public_error(400, "repo_root_not_configured", "Set PRC_REPO_ROOT before importing confirmed audit sessions into Evolve.")
+        """Import confirmed sessions from `0. 体检` strictly for a bound project repo, then run Dreaming."""
         project_key = str(payload.get("project_key") or "").strip()
         if not project_key:
             return _public_error(400, "project_key_required", "project_key is required.")
+
+        target_repo, _bsrc, _ = self._resolve_evolve_repo(project_key)
+        if target_repo is None:
+            if self._repo_root() is None and not self._bindings_store().list_public_bindings():
+                return _public_error(400, "repo_root_not_configured", "Bind a local repository before importing confirmed audit sessions into Evolve.")
+            return _public_error(
+                403,
+                "cross_repo_import_blocked",
+                "Selected project is not bound to a verified local repository; bind its Git repo first.",
+            )
 
         try:
             astore = self._audit_store()
@@ -1452,7 +1674,7 @@ class PrcV1Api:
             if card is None:
                 return _public_error(404, "project_not_found", "Requested project was not found in the latest audit snapshot.")
 
-            repo_pk = resolve_project_identity(raw_cwd=str(repo_root), prc_home=self._prc_home(), read_only=True)["project_key"]
+            repo_pk = resolve_project_identity(raw_cwd=str(target_repo), prc_home=self._prc_home(), read_only=True)["project_key"]
             psrc = str(card.get("project_source") or "")
             if (
                 not repo_pk
@@ -1463,7 +1685,7 @@ class PrcV1Api:
                 return _public_error(
                     403,
                     "cross_repo_import_blocked",
-                    "Selected project does not match the currently configured target repository; cross-repo Evolve requires exact project_key binding.",
+                    "Selected project does not match the bound repository; exact project_key binding required.",
                 )
 
             imported_count = 0
@@ -1479,7 +1701,6 @@ class PrcV1Api:
                 )
                 if not has_conf:
                     continue
-                # Strictly forbid silent drifted import into Evolve! (P0-03)
                 entry = astore.resolve_private_drilldown_entry(
                     provider=str(fs.get("provider") or ""),
                     logical_root_session_key=str(fs.get("logical_root_session_key") or ""),
@@ -1516,19 +1737,29 @@ class PrcV1Api:
         except Exception:
             return _public_error(500, "import_confirmed_failed", "Failed to import confirmed audit sessions.")
 
-        st_d, dream_body = self._handle_dream()
+        st_d, dream_body = self._handle_dream({"project_key": project_key})
         if st_d != 200:
             return st_d, dream_body
         dream_body["imported_confirmed_sessions"] = imported_count
         return 200, dream_body
 
-    def _handle_dream(self) -> tuple[int, dict[str, Any]]:
+    def _handle_dream(self, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        req_pk = str((payload or {}).get("project_key") or "").strip() or None
+        if req_pk == "__all__":
+            req_pk = None
+        target_repo, _, _ = self._resolve_evolve_repo(req_pk)
+
         with self._evolve_lock:
             store = self._store()
             try:
                 valid_runs, audit_sessions = self._load_registered_runs_split()
                 valid_source_ids = {str(r.get("source_id") or "") for r in valid_runs}
-                # P1-10 + P0-04: Preserve full 5-tuple `(project_key, bundle_sha256, event_id, field, quote_sha16)`!
+                # Scope runs strictly to `req_pk` when requested so Project A never advances watermark on Project B!
+                scoped_runs = (
+                    [r for r in valid_runs if r.get("project_key") == req_pk]
+                    if req_pk
+                    else valid_runs
+                )
                 confirmed_keys: set[tuple[str, str, str, str, str]] = set()
                 try:
                     for (pk, _sk, bsha, eid, fld, qsha), crec in self._audit_store().load_confirmations_map().items():
@@ -1538,10 +1769,10 @@ class PrcV1Api:
                     confirmed_keys = set()
 
                 res = run_dreaming_cycle(
-                    runs=valid_runs,
+                    runs=scoped_runs,
                     post_apply_sessions=audit_sessions,
                     store=store,
-                    repo_root=self._repo_root(),
+                    repo_root=target_repo,
                     allow_remote_cli=False,
                     manual_trigger=True,
                     valid_source_ids=valid_source_ids,
@@ -1559,7 +1790,7 @@ class PrcV1Api:
             evolve_state: dict[str, Any] | None = None
             refresh_error: str | None = None
             try:
-                evolve_state = self._public_evolve_state()
+                evolve_state = self._public_evolve_state(project_key=req_pk)
             except Exception:
                 refresh_error = "evolve_state_refresh_failed"
 
@@ -1580,11 +1811,11 @@ class PrcV1Api:
             }
 
     def _handle_apply(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        repo_root = self._repo_root()
-        if repo_root is None:
-            return _public_error(400, "repo_root_not_configured", "Set PRC_REPO_ROOT to enable controlled rule writes.")
         prop_hash = str(payload.get("proposal_hash") or "").strip()
         expected_sha = str(payload.get("expected_pre_sha256") or "").strip()
+        req_pk = str(payload.get("project_key") or "").strip() or None
+        if req_pk == "__all__":
+            req_pk = None
         if not prop_hash or not expected_sha:
             return _public_error(400, "missing_apply_fields", "proposal_hash and expected_pre_sha256 are required.")
 
@@ -1592,6 +1823,8 @@ class PrcV1Api:
             try:
                 store = self._store()
                 if not store.proposals_path.exists() or store.proposals_path.is_symlink():
+                    if self._repo_root() is None and not self._bindings_store().list_public_bindings():
+                        return _public_error(400, "repo_root_not_configured", "Bind a local repository to enable controlled rule writes.")
                     return _public_error(404, "proposals_store_missing", "Proposals store is unavailable.")
                 doc = json.loads(store.proposals_path.read_text(encoding="utf-8"))
                 proposals_list = doc.get("proposals") if isinstance(doc, dict) and isinstance(doc.get("proposals"), list) else []
@@ -1601,6 +1834,17 @@ class PrcV1Api:
                 )
                 if prop is None:
                     return _public_error(404, "proposal_not_found", "Requested proposal was not found.")
+
+                prop_pk = str(prop.get("target_project_key") or prop.get("project_key") or "").strip() or None
+                if prop_pk == "UNSCOPED":
+                    prop_pk = None
+                if req_pk and prop_pk and req_pk != prop_pk:
+                    return _public_error(403, "evolve_security_rejected", "Proposal belongs to a different project; cross-repo write rejected.")
+
+                eff_pk = prop_pk or req_pk
+                repo_root, _, _ = self._resolve_evolve_repo(eff_pk)
+                if repo_root is None:
+                    return _public_error(400, "repo_root_not_configured", "Bind a local repository for this project to enable controlled rule writes.")
 
                 ignored_hashes = {
                     rec.get("proposal_hash")
@@ -1626,7 +1870,7 @@ class PrcV1Api:
             except OptimisticLockConflictError:
                 return _public_error(409, "optimistic_lock_conflict", "Target file changed before apply; reload and review before retrying.")
             except EvolveSecurityError:
-                return _public_error(403, "evolve_security_rejected", "Controlled write rejected by target allowlist or symlink security guard.")
+                return _public_error(403, "evolve_security_rejected", "Controlled write rejected by target allowlist or project binding guard.")
             except ValueError:
                 return _public_error(400, "invalid_proposal", "Proposal failed validation before commit.")
             except Exception:
@@ -1651,7 +1895,7 @@ class PrcV1Api:
 
             evolve_state: dict[str, Any] | None = None
             try:
-                evolve_state = self._public_evolve_state()
+                evolve_state = self._public_evolve_state(project_key=req_pk)
             except Exception:
                 refresh_error = refresh_error or "evolve_state_refresh_failed"
 
@@ -1666,30 +1910,46 @@ class PrcV1Api:
             }
 
     def _handle_undo(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        repo_root = self._repo_root()
-        if repo_root is None:
-            return _public_error(400, "repo_root_not_configured", "Set PRC_REPO_ROOT to enable Safe Undo.")
         rule_id = str(payload.get("rule_id") or "").strip()
+        req_pk = str(payload.get("project_key") or "").strip() or None
+        if req_pk == "__all__":
+            req_pk = None
+        undo_reason = str(payload.get("reason") or "manual").strip() or "manual"
         if not rule_id:
             return _public_error(400, "rule_id_required", "rule_id is required.")
 
         with self._evolve_lock:
             try:
-                rev = self._store().undo_rule(rule_id=rule_id, repo_root=repo_root)
+                store = self._store()
+                rules = store.load_effective_rules()
+                entry = rules.get(rule_id)
+                if entry is None:
+                    if self._repo_root() is None and not self._bindings_store().list_public_bindings():
+                        return _public_error(400, "repo_root_not_configured", "Bind a local repository to enable Safe Undo.")
+                    return _public_error(404, "rule_not_found", "Requested rule_id was not found in the ledger.")
+                rule_pk = str(entry.get("target_project_key") or entry.get("project_key") or "").strip() or None
+                if rule_pk == "UNSCOPED":
+                    rule_pk = None
+                if req_pk and rule_pk and req_pk != rule_pk:
+                    return _public_error(403, "evolve_security_rejected", "Rule belongs to a different project; cross-repo undo rejected.")
+                repo_root, _, _ = self._resolve_evolve_repo(rule_pk or req_pk)
+                if repo_root is None:
+                    return _public_error(400, "repo_root_not_configured", "Bind a local repository for this project to enable Safe Undo.")
+
+                rev = store.undo_rule(rule_id=rule_id, repo_root=repo_root, reason=undo_reason)
             except KeyError:
                 return _public_error(404, "rule_not_found", "Requested rule_id was not found in the ledger.")
             except (OptimisticLockConflictError, UndoConflictError):
                 return _public_error(409, "undo_conflict", "Managed rule block or target file conflicted with Safe Undo.")
             except EvolveSecurityError:
-                return _public_error(403, "evolve_security_rejected", "Safe Undo rejected by target allowlist or symlink guard.")
+                return _public_error(403, "evolve_security_rejected", "Safe Undo rejected by target allowlist or project binding guard.")
             except Exception:
                 return _public_error(500, "undo_failed", "Safe Undo failed before commit.")
 
-            # --- Post-commit isolation: undo & REVERTED ledger entry are ALREADY DURABLY COMMITTED ---
             evolve_state: dict[str, Any] | None = None
             refresh_error: str | None = None
             try:
-                evolve_state = self._public_evolve_state()
+                evolve_state = self._public_evolve_state(project_key=req_pk)
             except Exception:
                 refresh_error = "evolve_state_refresh_failed"
 
@@ -1698,6 +1958,7 @@ class PrcV1Api:
                 "committed": True,
                 "rule_id": rev["rule_id"],
                 "revert_mode": rev["revert_mode"],
+                "revert_reason": rev.get("revert_reason"),
                 "status": rev["status"],
                 "evolve": evolve_state,
                 "refresh_error": refresh_error,
@@ -1707,6 +1968,9 @@ class PrcV1Api:
         prop_hash = str(payload.get("proposal_hash") or "").strip()
         reason = str(payload.get("reason") or "").strip()
         note = payload.get("note")
+        req_pk = str(payload.get("project_key") or "").strip() or None
+        if req_pk == "__all__":
+            req_pk = None
         if not prop_hash or reason not in IGNORE_REASONS_ALL:
             return _public_error(400, "invalid_ignore_request", "Valid proposal_hash and ignore reason are required.")
 
@@ -1756,7 +2020,6 @@ class PrcV1Api:
             except Exception:
                 return _public_error(500, "ignore_failed", "Failed to record ignore decision.")
 
-            # --- Post-commit isolation: ignore_feedback.jsonl is ALREADY DURABLY COMMITTED ---
             refresh_error: str | None = None
             try:
                 if store.proposals_path.exists() and not store.proposals_path.is_symlink():
@@ -1779,7 +2042,7 @@ class PrcV1Api:
 
             evolve_state: dict[str, Any] | None = None
             try:
-                evolve_state = self._public_evolve_state()
+                evolve_state = self._public_evolve_state(project_key=req_pk)
             except Exception:
                 refresh_error = refresh_error or "evolve_state_refresh_failed"
 

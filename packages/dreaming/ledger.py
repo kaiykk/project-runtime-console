@@ -403,6 +403,8 @@ class EvolveLedgerStore:
                 rules[rid]["status"] = "REVERTED"
                 rules[rid]["reverted_at"] = ev.get("reverted_at")
                 rules[rid]["revert_mode"] = ev.get("revert_mode")
+                if ev.get("revert_reason"):
+                    rules[rid]["revert_reason"] = ev.get("revert_reason")
         return rules
 
     def apply_proposal(
@@ -560,6 +562,7 @@ class EvolveLedgerStore:
         *,
         rule_id: str,
         repo_root: Path,
+        reason: str = "manual",
     ) -> dict[str, Any]:
         """Safe Undo: exact snapshot restore or surgical block removal preserving concurrent user edits."""
         rules = self.load_effective_rules()
@@ -628,6 +631,9 @@ class EvolveLedgerStore:
             atomic_write_bytes(target_path, restored_bytes, mode=cur_mode, expected_sha256=cur_sha)
             after_sha = _sha256_bytes(restored_bytes)
 
+        clean_reason = str(reason or "manual").strip() or "manual"
+        if clean_reason not in ("manual", "recurred_ineffective", "superseded"):
+            clean_reason = "manual"
         revert_event = {
             "schema_version": "prc.ledger_event.v1",
             "action": "REVERTED",
@@ -637,6 +643,7 @@ class EvolveLedgerStore:
             "status": "REVERTED",
             "reverted_at": _utc_now(),
             "revert_mode": revert_mode,
+            "revert_reason": clean_reason,
             "pre_undo_sha256": cur_sha,
             "post_undo_sha256": after_sha,
         }
