@@ -135,6 +135,14 @@ STRICT_NEW_FILES = [
     "apps/console/weekly_audit.py",
     "tests/test_d2_phase1_foundation.py",
     "tests/test_d2_phase2_audit_engine.py",
+    # V2 Direction 1: Anti-Drift Guard & 5-Minute Early Artifact Outside Judge (`packages/guard/`)
+    "packages/guard/__init__.py",
+    "packages/guard/pin.py",
+    "packages/guard/slice_judge.py",
+    "packages/guard/checker.py",
+    "packages/guard/cli.py",
+    "skills/prc-guard/SKILL.md",
+    "tests/test_d1_guard_mainline.py",
 ]
 
 MODIFIED_LEGACY_FILES = [
