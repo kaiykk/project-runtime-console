@@ -25,6 +25,7 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 DATASET_PATH = HERE / "dev_regression.json"
 DEV_LONG_PATH = HERE / "dev_long_projections.json"
+DEV_PR3_PATH = HERE / "dev_evolve_recurrence.json"
 
 sys.path.insert(0, str(HERE))
 if str(REPO_ROOT) not in sys.path:
@@ -105,6 +106,15 @@ STRICT_NEW_FILES = [
     "eval/golden_v1/dev_long_projections.json",
     "eval/golden_v1/PR2_RECEIPT.md",
     "tests/test_pr2_projections_and_eval.py",
+    # PR-3 Async Offline Dreaming, Controlled Apply/Safe Undo, Recurrence Audit & Eval
+    "packages/dreaming/__init__.py",
+    "packages/dreaming/ledger.py",
+    "packages/dreaming/recurrence.py",
+    "packages/dreaming/engine.py",
+    "packages/dreaming/cli.py",
+    "eval/golden_v1/dev_evolve_recurrence.json",
+    "eval/golden_v1/PR3_RECEIPT.md",
+    "tests/test_pr3_dreaming_and_evolve.py",
 ]
 
 MODIFIED_LEGACY_FILES = [
@@ -744,13 +754,22 @@ def _forbidden_repo_roots() -> list[Path]:
     return roots
 
 
-def _load_external_holdout(holdout_dir: Path) -> dict[str, Any]:
-    """Load physically isolated external blind holdout strictly outside ALL worktrees of this repo and verify SHA-256 manifest."""
-    resolved = holdout_dir.expanduser().resolve()
-    for repo_res in _forbidden_repo_roots():
+def _assert_path_outside_all_worktrees(path: Path, forbidden_roots: list[Path]) -> Path:
+    """Reject any path (or symlink) resolving to or inside ANY worktree / main repo root! (PR3-R1-P1-08)"""
+    if path.is_symlink():
+        raise ValueError(f"HOLDOUT_SYMLINK_FORBIDDEN:{path}")
+    resolved = path.expanduser().resolve()
+    for repo_res in forbidden_roots:
         if resolved == repo_res or repo_res in resolved.parents:
             raise ValueError(f"HOLDOUT_MUST_BE_OUTSIDE_REPO_ROOT:{resolved}")
-    manifest_p = resolved / "manifest.json"
+    return resolved
+
+
+def _load_external_holdout(holdout_dir: Path) -> dict[str, Any]:
+    """Load physically isolated external blind holdout strictly outside ALL worktrees of this repo and verify SHA-256 manifest."""
+    forbidden_roots = _forbidden_repo_roots()
+    resolved = _assert_path_outside_all_worktrees(holdout_dir, forbidden_roots)
+    manifest_p = _assert_path_outside_all_worktrees(resolved / "manifest.json", forbidden_roots)
     if not manifest_p.exists():
         raise FileNotFoundError(f"MISSING_HOLDOUT_MANIFEST:{manifest_p}")
     manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
@@ -762,7 +781,7 @@ def _load_external_holdout(holdout_dir: Path) -> dict[str, Any]:
         meta = files_meta.get(key)
         if not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str):
             raise ValueError(f"MISSING_MANIFEST_DIGEST:{key}")
-        fp = (resolved / key).resolve()
+        fp = _assert_path_outside_all_worktrees(resolved / key, forbidden_roots)
         if resolved not in fp.parents:
             raise ValueError(f"HOLDOUT_PATH_ESCAPE:{fp}")
         raw = fp.read_bytes()
@@ -921,11 +940,140 @@ def run_pr2_judge_calibration(*, allow_remote_cli: bool = False) -> dict[str, An
     }
 
 
+def _load_external_pr3_holdout(holdout_dir: Path) -> dict[str, Any]:
+    """Load physically isolated external PR-3 blind holdout outside ALL worktrees (dir, manifest, AND data files! PR3-R1-P1-08)."""
+    forbidden_roots = _forbidden_repo_roots()
+    resolved = _assert_path_outside_all_worktrees(holdout_dir, forbidden_roots)
+    manifest_p = _assert_path_outside_all_worktrees(resolved / "manifest.json", forbidden_roots)
+    if not manifest_p.exists():
+        raise FileNotFoundError(f"MISSING_HOLDOUT_MANIFEST:{manifest_p}")
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    if manifest.get("dataset_role") != "EXTERNAL_BLIND_HOLDOUT_PR3_V1":
+        raise ValueError(f"INVALID_HOLDOUT_ROLE:{manifest.get('dataset_role')}")
+    files_meta = manifest.get("files") or {}
+    loaded: dict[str, Any] = {"manifest": manifest}
+    for key in ("evolve_holdout.json", "recurrence_holdout.json"):
+        meta = files_meta.get(key)
+        if not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str):
+            raise ValueError(f"MISSING_MANIFEST_DIGEST:{key}")
+        fp = _assert_path_outside_all_worktrees(resolved / key, forbidden_roots)
+        if resolved not in fp.parents:
+            raise ValueError(f"HOLDOUT_PATH_ESCAPE:{fp}")
+        raw = fp.read_bytes()
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != meta["sha256"]:
+            raise ValueError(f"HOLDOUT_SHA256_MISMATCH:{key}:{actual_sha}!={meta['sha256']}")
+        loaded[key] = json.loads(raw.decode("utf-8"))
+    return loaded
+
+
+def evaluate_pr3_suite(
+    evolve_cases: list[dict[str, Any]],
+    recurrence_cases: list[dict[str, Any]],
+    *,
+    dataset_role: str,
+    allow_remote_cli: bool = False,
+) -> dict[str, Any]:
+    """Run real end-to-end `packages.dreaming` (4-phase Dreaming + Recurrence Audit) and score Gate B PR-3."""
+    import judge as eval_judge
+    import metrics as eval_metrics
+    from packages.dreaming.engine import run_dreaming_cycle, validate_evolve_proposal_l1
+    from packages.dreaming.ledger import EvolveLedgerStore
+    from packages.dreaming.recurrence import audit_rule_recurrence
+
+    for label, clist in (("EVOLVE", evolve_cases), ("RECURRENCE", recurrence_cases)):
+        seen_ids: set[str] = set()
+        for c in clist:
+            cid = str(c.get("id") or "")
+            if cid in seen_ids:
+                raise ValueError(f"DUPLICATE_{label}_CASE_ID:{cid}")
+            seen_ids.add(cid)
+
+    evolve_outputs: dict[str, dict[str, Any]] = {}
+    for c in evolve_cases:
+        cid = c["id"]
+        # Direct L1 adversarial proposal cases (testing untrusted target/injection/unanchored quote/non-user provenance)
+        if "adversarial_candidate" in c:
+            adv = c["adversarial_candidate"]
+            gate = validate_evolve_proposal_l1(
+                evidence_cluster=adv.get("evidence_cluster") or [],
+                candidate_proposal=adv.get("candidate_proposal") or {},
+                existing_rules=c.get("existing_rules") or [],
+            )
+            evolve_outputs[cid] = {
+                "should_propose": bool(gate["should_propose"]),
+                "reject_code": gate["reject_code"],
+                "proposal": adv.get("candidate_proposal") if gate["should_propose"] else None,
+            }
+            continue
+
+        # End-to-end multi-session 4-phase Dreaming cycle over isolated temp PRC_HOME!
+        with tempfile.TemporaryDirectory(prefix="prc_eval_pr3_") as td:
+            store = EvolveLedgerStore(prc_home=Path(td) / "prc_home")
+            synth = (
+                (lambda skels: eval_judge.run_evolve_semantic_batch(skels, allow_remote_cli=True, forbidden_ids=[cid]))
+                if allow_remote_cli
+                else None
+            )
+            try:
+                from datetime import datetime, timezone
+                run_dts = []
+                for rr in (c.get("runs") or []):
+                    raw_t = rr.get("captured_at") or rr.get("ts") if isinstance(rr, dict) else None
+                    if isinstance(raw_t, str) and raw_t.strip():
+                        try:
+                            run_dts.append(datetime.fromisoformat(raw_t.replace("Z", "+00:00")))
+                        except ValueError:
+                            pass
+                eval_now = max(run_dts) if run_dts else datetime(2026, 12, 21, 0, 0, tzinfo=timezone.utc)
+                res = run_dreaming_cycle(
+                    runs=c.get("runs") or [],
+                    store=store,
+                    existing_rules_override=c.get("existing_rules") or [],
+                    semantic_synthesizer=synth,
+                    allow_remote_cli=allow_remote_cli,
+                    strict_semantic=allow_remote_cli,
+                    now=eval_now,
+                    manual_trigger=True,
+                )
+            except Exception as exc:
+                evolve_outputs[cid] = {"status": "ERROR", "reason": f"SEMANTIC_OR_DREAM_ERROR:{type(exc).__name__}:{exc}"}
+                continue
+            props = res.get("proposals") or []
+            rejs = res.get("rejected_candidates") or []
+            evolve_outputs[cid] = {
+                "should_propose": len(props) > 0,
+                "reject_code": rejs[0]["reject_code"] if (not props and rejs) else (None if props else res.get("cycle_status")),
+                "proposal": props[0] if props else None,
+                "proposals": props,
+                "cycle_status": res.get("cycle_status"),
+                "semantic_status": res.get("semantic_status"),
+            }
+
+    recurrence_outputs: dict[str, dict[str, Any]] = {}
+    for c in recurrence_cases:
+        cid = c["id"]
+        recurrence_outputs[cid] = audit_rule_recurrence(
+            c["rule"],
+            c.get("sessions") or [],
+            min_applicable_sessions=c.get("min_applicable_sessions"),
+        )
+
+    evolve_report = eval_metrics.score_evolve_proposal_batch(evolve_cases, evolve_outputs)
+    recurrence_report = eval_metrics.score_recurrence_audit_batch(recurrence_cases, recurrence_outputs)
+    return {
+        "dataset_role": dataset_role,
+        "semantic_mode": "CODEX_STAGE2_OPT_IN" if allow_remote_cli else "OFFLINE_DETERMINISTIC",
+        "evolve": evolve_report,
+        "recurrence": recurrence_report,
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--mode",
-        choices=["offline", "l1", "hygiene", "l2-codex-dev", "all-g0b", "pr2-dev", "judge-cal", "gate-b-holdout"],
+        choices=["offline", "l1", "hygiene", "l2-codex-dev", "all-g0b", "pr2-dev", "judge-cal", "gate-b-holdout", "pr3-dev", "gate-b-pr3-holdout"],
         default="offline",
     )
     ap.add_argument("--holdout-dir", help="External physically isolated blind holdout directory (required for gate-b-holdout).")
@@ -937,7 +1085,7 @@ def main() -> None:
     violations: list[str] = []
 
     # Hygiene ALWAYS runs before any remote CLI mode and short-circuits on failure!
-    if args.mode in ("offline", "hygiene", "l2-codex-dev", "all-g0b", "pr2-dev", "judge-cal", "gate-b-holdout"):
+    if args.mode in ("offline", "hygiene", "l2-codex-dev", "all-g0b", "pr2-dev", "judge-cal", "gate-b-holdout", "pr3-dev", "gate-b-pr3-holdout"):
         out["hygiene"] = run_hygiene()
         if not out["hygiene"]["pass"]:
             violations.append("HYGIENE_FAILED_REMOTE_EGRESS_BLOCKED")
@@ -1000,6 +1148,35 @@ def main() -> None:
                 out["gate_b_holdout"] = proj
                 if args.enforce:
                     violations.extend(eval_metrics.enforce_gate_b(proj["work"], proj["agents"], cal, require_holdout_floors=True))
+
+    if args.mode == "pr3-dev":
+        import metrics as eval_metrics
+        bundle = json.loads(DEV_PR3_PATH.read_text(encoding="utf-8"))
+        out["pr3_dev"] = evaluate_pr3_suite(
+            bundle["evolve_cases"],
+            bundle["recurrence_cases"],
+            dataset_role="DEV_AND_REGRESSION_ONLY",
+            allow_remote_cli=args.allow_remote_cli,
+        )
+        if args.enforce:
+            violations.extend(eval_metrics.enforce_gate_b_pr3(out["pr3_dev"]["evolve"], out["pr3_dev"]["recurrence"], require_holdout_floors=False))
+
+    if args.mode == "gate-b-pr3-holdout":
+        import metrics as eval_metrics
+        if not args.holdout_dir:
+            violations.append("HOLDOUT_DIR_REQUIRED")
+        else:
+            hd = _load_external_pr3_holdout(Path(args.holdout_dir))
+            out["holdout_manifest"] = hd["manifest"]
+            proj = evaluate_pr3_suite(
+                hd["evolve_holdout.json"]["cases"],
+                hd["recurrence_holdout.json"]["cases"],
+                dataset_role="EXTERNAL_BLIND_HOLDOUT_PR3_V1",
+                allow_remote_cli=args.allow_remote_cli,
+            )
+            out["gate_b_pr3_holdout"] = proj
+            if args.enforce:
+                violations.extend(eval_metrics.enforce_gate_b_pr3(proj["evolve"], proj["recurrence"], require_holdout_floors=True))
 
     if violations:
         out["enforce_violations"] = violations

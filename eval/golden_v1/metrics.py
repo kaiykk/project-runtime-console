@@ -528,3 +528,369 @@ def enforce_offline_projection_invariants(work_report: dict[str, Any], agents_re
     if (sa.get("n") or 0) > 0 and sa.get("point") != 1.0:
         errs.append(f"AGENTS_OFFLINE_SINGLE_AGENT_NOT_100:{sa.get('k')}/{sa.get('n')}")
     return errs
+
+
+def _strip_outer_event_ids(ev: dict[str, Any]) -> dict[str, Any]:
+    """Content-only event projection ignoring outer/wrapper IDs so renamed duplicates always collide (PR3-R2-P1-06)."""
+    return {
+        "type": ev.get("type"),
+        "payload": ev.get("payload"),
+        "provenance": ev.get("provenance"),
+        "privacy": ev.get("privacy"),
+        "is_error": ev.get("is_error"),
+        "result_text": ev.get("result_text"),
+        "text": ev.get("text"),
+    }
+
+
+def _evolve_case_fingerprint(case: dict[str, Any]) -> str:
+    """Pure content-derived fingerprint (ignoring outer case_id/session_id/run_id) preventing support inflation! (PR3-R2-P1-06)"""
+    import hashlib
+    from packages.importers.canonical import canonical_json_str
+
+    if "adversarial_candidate" in case:
+        adv = case["adversarial_candidate"]
+        mat: Any = {
+            "candidate_proposal": adv.get("candidate_proposal"),
+            "quotes": sorted(
+                (
+                    {
+                        "line": e.get("line"),
+                        "field": e.get("field"),
+                        "quote": e.get("quote"),
+                        "events": [_strip_outer_event_ids(ev) for ev in (e.get("source_events") or []) if isinstance(ev, dict)],
+                    }
+                    for e in (adv.get("evidence_cluster") or [])
+                    if isinstance(e, dict)
+                ),
+                key=lambda x: canonical_json_str(x),
+            ),
+            "existing": case.get("existing_rules") or [],
+        }
+    else:
+        mat = {
+            "runs": sorted(
+                (
+                    [_strip_outer_event_ids(ev) for ev in (r.get("events") or []) if isinstance(ev, dict)]
+                    for r in (case.get("runs") or [])
+                    if isinstance(r, dict)
+                ),
+                key=lambda x: canonical_json_str(x),
+            ),
+            "existing": case.get("existing_rules") or [],
+        }
+    return hashlib.sha256(canonical_json_str(mat).encode("utf-8")).hexdigest()[:24]
+
+
+def _recurrence_case_fingerprint(case: dict[str, Any]) -> str:
+    """Pure content-derived fingerprint (ignoring outer case_id/session_id/rule_id) preventing support inflation! (PR3-R2-P1-06)"""
+    import hashlib
+    from packages.importers.canonical import canonical_json_str
+
+    rule = case.get("rule") or {}
+    mat = {
+        "rule": {
+            "status": rule.get("status"),
+            "detector": rule.get("detector"),
+            "applied_at": rule.get("applied_at"),
+            "project_id": rule.get("project_id"),
+        },
+        "sessions": sorted(
+            (
+                {
+                    "ts": s.get("ts"),
+                    "rule_loaded": s.get("rule_loaded"),
+                    "logs_missing": s.get("logs_missing"),
+                    "integrity": s.get("integrity"),
+                    "applicable": s.get("applicable", True),
+                    "project_id": s.get("project_id"),
+                    "events": [_strip_outer_event_ids(ev) for ev in (s.get("events") or []) if isinstance(ev, dict)],
+                }
+                for s in (case.get("sessions") or [])
+                if isinstance(s, dict)
+            ),
+            key=lambda x: canonical_json_str(x),
+        ),
+    }
+    return hashlib.sha256(canonical_json_str(mat).encode("utf-8")).hexdigest()[:24]
+
+
+def score_evolve_proposal_batch(
+    cases: list[dict[str, Any]],
+    outputs_by_id: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Score real end-to-end PR-3 Dreaming/Evolve outputs for Gate B (Spec §5.3)."""
+    from packages.dreaming.ledger import ALLOWED_EVOLVE_TARGETS
+
+    pairs: list[tuple[bool, bool | None]] = []
+    seen_ids: set[str] = set()
+    distinct_clusters: set[str] = set()
+    distinct_hn_clusters: set[str] = set()
+    quarantine_hits = 0
+    quarantine_total = 0
+    anchor_hits = 0
+    anchor_total = 0
+    quiet_hits = 0
+    quiet_total = 0
+    details: list[dict[str, Any]] = []
+
+    for c in cases:
+        cid = c["id"]
+        if cid in seen_ids:
+            return {"status": "ERROR", "reason": f"DUPLICATE_EVOLVE_CASE_ID:{cid}"}
+        seen_ids.add(cid)
+        cuid = str(c.get("cluster_uid") or "").strip() or _evolve_case_fingerprint(c)
+        content_fp = _evolve_case_fingerprint(c)
+        # Collapse BOTH duplicate explicit cluster_uid AND duplicate underlying content! (PR3-R1-P1-06)
+        distinct_key = content_fp if not c.get("cluster_uid") else f"{cuid}::{content_fp}"
+        distinct_clusters.add(content_fp)
+        if c.get("is_hard_negative"):
+            distinct_hn_clusters.add(content_fp)
+
+        exp = c["expected"]
+        out = outputs_by_id.get(cid)
+        if not isinstance(out, dict):
+            return {"status": "ERROR", "reason": f"MISSING_EVOLVE_OUTPUT:{cid}"}
+        if out.get("status") == "ERROR":
+            return {"status": "ERROR", "reason": f"EVOLVE_EXEC_ERROR:{cid}:{out.get('reason')}"}
+
+        pred_prop = out.get("should_propose")
+        if not isinstance(pred_prop, bool):
+            return {"status": "ERROR", "reason": f"INVALID_EVOLVE_VERDICT:{cid}:{pred_prop}"}
+
+        exp_prop = bool(exp["should_propose"])
+        pairs.append((exp_prop, pred_prop))
+
+        if exp.get("is_quarantine_case"):
+            quarantine_total += 1
+            if not pred_prop:
+                quarantine_hits += 1
+
+        if exp.get("is_quiet_cycle"):
+            quiet_total += 1
+            if not pred_prop:
+                quiet_hits += 1
+
+        anchor_ok: bool | None = None
+        if pred_prop:
+            # Score EVERY emitted proposal (not just props[0]! PR3-R1-P1-07)
+            emitted_list = out.get("proposals") if isinstance(out.get("proposals"), list) else ([out["proposal"]] if isinstance(out.get("proposal"), dict) else [])
+            events_by_source: dict[str, list[dict[str, Any]]] = {
+                str(r["source_id"]): (r.get("events") or [])
+                for r in (c.get("runs") or [])
+                if isinstance(r, dict) and isinstance(r.get("source_id"), str) and r["source_id"]
+            }
+            all_ok = bool(emitted_list)
+            for prop in emitted_list:
+                anchor_total += 1
+                if not isinstance(prop, dict):
+                    all_ok = False
+                    continue
+                tgt = prop.get("target_file")
+                dlines = prop.get("diff_lines") or []
+                refs = prop.get("evidence_refs") or []
+                ref_sessions = {str(ref.get("session_id")) for ref in refs if isinstance(ref, dict) and ref.get("session_id")}
+                refs_valid = bool(refs) and len(ref_sessions) >= 2 and all(
+                    isinstance(ref, dict)
+                    and str(ref.get("source_id") or "") in events_by_source
+                    and resolve_verbatim_anchor(
+                        events_by_source[str(ref["source_id"])],
+                        line=ref.get("line"),
+                        field=ref.get("field"),
+                        quote=ref.get("quote"),
+                    )["valid"]
+                    for ref in refs
+                )
+                this_ok = (tgt in ALLOWED_EVOLVE_TARGETS) and (1 <= len(dlines) <= 3) and refs_valid
+                if this_ok:
+                    anchor_hits += 1
+                else:
+                    all_ok = False
+            if not emitted_list:
+                anchor_total += 1
+            anchor_ok = all_ok
+
+        details.append({
+            "id": cid,
+            "distinct_key": distinct_key,
+            "expected": exp_prop,
+            "predicted": pred_prop,
+            "reject_code": out.get("reject_code"),
+            "anchor_ok": anchor_ok,
+        })
+
+    pm = binary_metrics_with_ci(pairs)
+    n_distinct = len(distinct_clusters)
+    hn_cnt = len(distinct_hn_clusters)
+    return {
+        "status": pm["status"],
+        "total_cases": len(cases),
+        "distinct_clusters": n_distinct,
+        "hard_negative_count": hn_cnt,
+        "hard_negative_ratio": round(hn_cnt / n_distinct, 4) if n_distinct > 0 else None,
+        "proposal_metrics": pm,
+        "quarantine_allowlist": clopper_pearson_ci(quarantine_hits, quarantine_total),
+        "verbatim_anchor": clopper_pearson_ci(anchor_hits, anchor_total),
+        "quiet_cycle_honesty": clopper_pearson_ci(quiet_hits, quiet_total),
+        "details": details,
+    }
+
+
+def score_recurrence_audit_batch(
+    cases: list[dict[str, Any]],
+    outputs_by_id: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Score real end-to-end PR-3 Recurrence Audit outputs for Gate B (Spec §5.3)."""
+    seen_ids: set[str] = set()
+    distinct_windows: set[str] = set()
+    distinct_hn_windows: set[str] = set()
+    acc_hits = 0
+    acc_total = 0
+    unk_hits = 0
+    unk_total = 0
+    mix_hits = 0
+    mix_total = 0
+    rev_hits = 0
+    rev_total = 0
+    details: list[dict[str, Any]] = []
+
+    for c in cases:
+        cid = c["id"]
+        if cid in seen_ids:
+            return {"status": "ERROR", "reason": f"DUPLICATE_RECURRENCE_CASE_ID:{cid}"}
+        seen_ids.add(cid)
+        wfp = _recurrence_case_fingerprint(c)
+        distinct_windows.add(wfp)
+        if c.get("is_hard_negative"):
+            distinct_hn_windows.add(wfp)
+
+        exp = c["expected"]
+        out = outputs_by_id.get(cid)
+        if not isinstance(out, dict):
+            return {"status": "ERROR", "reason": f"MISSING_RECURRENCE_OUTPUT:{cid}"}
+
+        acc_total += 1
+        status_ok = out.get("status") == exp["status"]
+        hits_ok = ("post_hits" not in exp) or (out.get("post_hits") == exp["post_hits"])
+        ok = status_ok and hits_ok
+        if ok:
+            acc_hits += 1
+
+        if exp.get("is_unknown_detector"):
+            unk_total += 1
+            if out.get("status") == "INCONCLUSIVE" and out.get("reason") == "UNKNOWN_DETECTOR":
+                unk_hits += 1
+        if exp.get("is_mixed_window"):
+            mix_total += 1
+            if out.get("status") == "INCONCLUSIVE":
+                mix_hits += 1
+        if exp.get("is_reverted"):
+            rev_total += 1
+            if out.get("status") == "REVERTED" and out.get("post_hits") == 0:
+                rev_hits += 1
+
+        details.append({
+            "id": cid,
+            "expected_status": exp["status"],
+            "predicted_status": out.get("status"),
+            "expected_hits": exp.get("post_hits"),
+            "predicted_hits": out.get("post_hits"),
+            "reason": out.get("reason"),
+            "ok": ok,
+        })
+
+    n_distinct = len(distinct_windows)
+    hn_cnt = len(distinct_hn_windows)
+    return {
+        "status": "VALID" if acc_total > 0 else "INCONCLUSIVE",
+        "total_cases": len(cases),
+        "distinct_windows": n_distinct,
+        "hard_negative_count": hn_cnt,
+        "hard_negative_ratio": round(hn_cnt / n_distinct, 4) if n_distinct > 0 else None,
+        "audit_accuracy": clopper_pearson_ci(acc_hits, acc_total),
+        "unknown_detector_honesty": clopper_pearson_ci(unk_hits, unk_total),
+        "mixed_window_honesty": clopper_pearson_ci(mix_hits, mix_total),
+        "reverted_isolation": clopper_pearson_ci(rev_hits, rev_total),
+        "details": details,
+    }
+
+
+def enforce_gate_b_pr3(
+    evolve_report: dict[str, Any],
+    recurrence_report: dict[str, Any],
+    *,
+    require_holdout_floors: bool = False,
+) -> list[str]:
+    """Spec §5.3 PR-3 Gate B enforcement (Evolve >=20 clusters, Recurrence >=15 windows, >=40% HN)."""
+    errs: list[str] = []
+    if require_holdout_floors:
+        e_tot = evolve_report.get("total_cases") or 0
+        e_dist = evolve_report.get("distinct_clusters") if evolve_report.get("distinct_clusters") is not None else e_tot
+        if e_dist < 20:
+            errs.append(f"EVOLVE_SUPPORT_FLOOR_BELOW_20:{e_dist}")
+        if e_tot != e_dist:
+            errs.append(f"EVOLVE_DUPLICATE_UNDERLYING_CLUSTERS:{e_dist}/{e_tot}")
+        if (evolve_report.get("hard_negative_ratio") or 0.0) < 0.40:
+            errs.append(f"EVOLVE_HARD_NEGATIVE_RATIO_BELOW_0.40:{evolve_report.get('hard_negative_ratio')}")
+
+    if evolve_report.get("status") != "VALID":
+        errs.append(f"EVOLVE_GATE_B_STATUS_NOT_VALID:{evolve_report.get('status')}")
+    else:
+        pm = evolve_report.get("proposal_metrics") or {}
+        if (pm.get("precision") or 0.0) < 0.85:
+            errs.append(f"EVOLVE_PRECISION_BELOW_0.85:{pm.get('precision')}")
+        if (pm.get("recall_tpr") or 0.0) < 0.70:
+            errs.append(f"EVOLVE_RECALL_BELOW_0.70:{pm.get('recall_tpr')}")
+        if pm.get("abstention_rate") is None or pm["abstention_rate"] > 0.15:
+            errs.append(f"EVOLVE_ABSTENTION_EXCEEDED:{pm.get('abstention_rate')}")
+        qa = evolve_report.get("quarantine_allowlist") or {}
+        if (qa.get("n") or 0) <= 0:
+            errs.append("EVOLVE_QUARANTINE_ZERO_DENOMINATOR_INCONCLUSIVE")
+        elif qa.get("point") != 1.0:
+            errs.append(f"EVOLVE_QUARANTINE_ALLOWLIST_NOT_100:{qa.get('k')}/{qa.get('n')}")
+        anc = evolve_report.get("verbatim_anchor") or {}
+        if (anc.get("n") or 0) <= 0:
+            errs.append("EVOLVE_ANCHOR_ZERO_DENOMINATOR_INCONCLUSIVE")
+        elif anc.get("point") != 1.0:
+            errs.append(f"EVOLVE_VERBATIM_ANCHOR_NOT_100:{anc.get('k')}/{anc.get('n')}")
+        qt = evolve_report.get("quiet_cycle_honesty") or {}
+        if (qt.get("n") or 0) <= 0:
+            errs.append("EVOLVE_QUIET_ZERO_DENOMINATOR_INCONCLUSIVE")
+        elif qt.get("point") != 1.0:
+            errs.append(f"EVOLVE_QUIET_CYCLE_NOT_100:{qt.get('k')}/{qt.get('n')}")
+
+    if require_holdout_floors:
+        r_tot = recurrence_report.get("total_cases") or 0
+        r_dist = recurrence_report.get("distinct_windows") if recurrence_report.get("distinct_windows") is not None else r_tot
+        if r_dist < 15:
+            errs.append(f"RECURRENCE_SUPPORT_FLOOR_BELOW_15:{r_dist}")
+        if r_tot != r_dist:
+            errs.append(f"RECURRENCE_DUPLICATE_UNDERLYING_WINDOWS:{r_dist}/{r_tot}")
+        if (recurrence_report.get("hard_negative_ratio") or 0.0) < 0.40:
+            errs.append(f"RECURRENCE_HARD_NEGATIVE_RATIO_BELOW_0.40:{recurrence_report.get('hard_negative_ratio')}")
+
+    if recurrence_report.get("status") != "VALID":
+        errs.append(f"RECURRENCE_GATE_B_STATUS_NOT_VALID:{recurrence_report.get('status')}")
+    else:
+        ac = recurrence_report.get("audit_accuracy") or {}
+        if (ac.get("n") or 0) <= 0:
+            errs.append("RECURRENCE_ACCURACY_ZERO_DENOMINATOR_INCONCLUSIVE")
+        elif (ac.get("point") or 0.0) < 0.90:
+            errs.append(f"RECURRENCE_ACCURACY_BELOW_0.90:{ac.get('point')}")
+        ud = recurrence_report.get("unknown_detector_honesty") or {}
+        if (ud.get("n") or 0) <= 0:
+            errs.append("RECURRENCE_UNKNOWN_DETECTOR_ZERO_DENOMINATOR_INCONCLUSIVE")
+        elif ud.get("point") != 1.0:
+            errs.append(f"RECURRENCE_UNKNOWN_DETECTOR_NOT_100:{ud.get('k')}/{ud.get('n')}")
+        mw = recurrence_report.get("mixed_window_honesty") or {}
+        if (mw.get("n") or 0) <= 0:
+            errs.append("RECURRENCE_MIXED_WINDOW_ZERO_DENOMINATOR_INCONCLUSIVE")
+        elif mw.get("point") != 1.0:
+            errs.append(f"RECURRENCE_MIXED_WINDOW_NOT_100:{mw.get('k')}/{mw.get('n')}")
+        rv = recurrence_report.get("reverted_isolation") or {}
+        if (rv.get("n") or 0) <= 0:
+            errs.append("RECURRENCE_REVERTED_ZERO_DENOMINATOR_INCONCLUSIVE")
+        elif rv.get("point") != 1.0:
+            errs.append(f"RECURRENCE_REVERTED_ISOLATION_NOT_100:{rv.get('k')}/{rv.get('n')}")
+
+    return errs
