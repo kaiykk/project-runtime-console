@@ -759,12 +759,16 @@ class PrcV1Api:
         for bi in scoped_buf[:20]:
             bpk = str(bi.get("project_key") or "").strip() or None
             blbl = (proj_map.get(bpk, {}).get("project_label") if bpk else None) or bi.get("project_id") or "全局"
+            raw_q = str(bi.get("quote") or "").strip()
+            if not raw_q or raw_q.startswith("Created At:"):
+                ck_b = str(bi.get("cluster_key") or "")
+                raw_q = "同类工具报错连续重试 ≥3 次（再在另一次对话出现将自动提炼规则）" if "strategy_loop" in ck_b else "单次摩擦线索（等待跨对话复现）"
             buffer_preview.append({
                 "project_key": bpk,
                 "project_label": blbl,
                 "cluster_key": bi.get("cluster_key"),
                 "session_id": bi.get("session_id"),
-                "quote": str(bi.get("quote") or "")[:160],
+                "quote": raw_q[:160],
             })
 
         for pv in proj_map.values():

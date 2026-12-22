@@ -2818,7 +2818,6 @@
   function renderEvolve(root) {
     renderEvolveBindModal();
     const ev = state.evolve || { pending_proposals: [], rules: [], projects: [], active_projects: [], buffer_count: 0, watermark: {}, library: {} };
-    const tab = state.nav.evolve.tab || 'pending';
     const selPk = state.nav.evolve.project_key || '';
     const allProjects = Array.isArray(ev.projects) ? ev.projects : [];
     const activeProjects = Array.isArray(ev.active_projects) ? ev.active_projects : allProjects.filter((x) => x.has_activity || x.bound);
@@ -2826,6 +2825,11 @@
     const selProj = selPk ? allProjects.find((x) => x.project_key === selPk) : null;
     const pending = ev.pending_proposals || [];
     const rules = ev.rules || [];
+    if (!state.nav.evolve.tab_user_picked && pending.length === 0 && rules.length > 0) {
+      state.nav.evolve.tab = 'ledger';
+    }
+    const tab = state.nav.evolve.tab || 'pending';
+    const unimportedAuditConfirmed = (ev.audit_confirmed_projects || []).filter((ap) => !ap.already_imported);
     const recurredCount = Number(ev.recurred_rules_count || 0);
     const libInfo = ev.library || { index_label: '~/.prc/rules/INDEX.md', total_active_rules: 0 };
 
@@ -2907,21 +2911,20 @@
           <button type="button" class="btn" id="runDreamBtn">${selProj ? `为「${esc(selProj.project_label)}」整理新经验` : '运行离线整理（Dreaming）'}</button>
         </div>
 
-        ${(ev.audit_confirmed_projects || []).length ? `
+        ${unimportedAuditConfirmed.length ? `
           <div class="health-cov-bar" id="evolveAuditBridge" style="margin-bottom:18px;">
             <div class="health-cov-top" style="margin-bottom:8px;">
-              <div><strong>来自「0. 体检」的已核实纠偏线索</strong>（无需绑定 Git，可直接提炼进本机规则库）</div>
-              <span class="pill blue">${safeInt(ev.audit_confirmed_projects.length, '0')} 个项目</span>
+              <div><strong>来自「0. 体检」的待导入线索</strong>（导入后自动从此处清空，无需绑定 Git）</div>
+              <span class="pill blue">${safeInt(unimportedAuditConfirmed.length, '0')} 个待处理</span>
             </div>
-            ${ev.audit_confirmed_projects.map((ap) => `
+            ${unimportedAuditConfirmed.map((ap) => `
               <div class="health-clean-row" style="padding:9px 0;border-top:1px solid var(--hairline-soft);">
                 <div class="health-clean-left">
                   <strong>${esc(ap.project_label)}</strong>
                   <span class="pill fail">已核实 ${safeInt(ap.confirmed_signal_count, '0')} 条纠偏 · ${safeInt(ap.sessions_count, '0')} 会话</span>
-                  ${ap.already_imported ? '<span class="pill ok">✓ 已导入</span>' : ''}
                 </div>
                 <div class="health-clean-right">
-                  <button type="button" class="${ap.already_imported ? 'btn' : 'btn-primary'}" style="padding:5px 12px;font-size:12px;" data-import-conf-pk="${esc(ap.project_key)}" data-import-conf-bound="${ap.bound ? '1' : '0'}">${ap.already_imported ? '重新整理线索' : '导入并提炼经验'}</button>
+                  <button type="button" class="btn-primary" style="padding:5px 12px;font-size:12px;" data-import-conf-pk="${esc(ap.project_key)}" data-import-conf-bound="${ap.bound ? '1' : '0'}">导入并提炼经验</button>
                   <button type="button" class="btn" data-back-health-pk="${esc(ap.project_key)}">回 0. 体检</button>
                 </div>
               </div>
@@ -3130,6 +3133,7 @@
     root.querySelectorAll('[data-etab]').forEach((btn) => {
       btn.onclick = () => {
         state.nav.evolve.tab = btn.dataset.etab;
+        state.nav.evolve.tab_user_picked = true;
         renderSurface();
       };
     });
