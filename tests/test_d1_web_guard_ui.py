@@ -421,6 +421,100 @@ class TestWebGuardMonitor(unittest.TestCase):
 
             self.assertEqual(console_errors, [], f"Unexpected console errors: {console_errors}")
 
+    def test_04_zero_form_quick_attach_running_task_e2e(self) -> None:
+        """Zero-form 1-click flow: open Guard -> click '选择正在运行的任务' -> click '监控这个任务 →' -> live WATCHING!"""
+        try:
+            from playwright.sync_api import sync_playwright
+        except Exception:
+            self.skipTest("Playwright not installed")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "quick_repo"
+            prc_home = base / "prc_home"
+            codex_dir = base / "codex_sessions"
+            _init_repo(repo)
+            codex_dir.mkdir(parents=True, exist_ok=True)
+            # Create a freshly active Codex session belonging to quick_repo!
+            sess_file = codex_dir / "rollout-2026-12-22T05-45-00-active01.jsonl"
+            now_iso = "2026-12-22T05:45:00Z"
+            lines = [
+                json.dumps({"timestamp": now_iso, "type": "session_meta", "payload": {"id": "active01", "cwd": str(repo)}}),
+                json.dumps({"timestamp": now_iso, "type": "event_msg", "payload": {"type": "user_message", "message": "帮我实现 Phase 4 多项目 Evolve 显式仓库绑定"}}),
+                json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "c1", "arguments": '{"cmd":"pytest -q"}'}}),
+                json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "Process exited with code 0\nOutput:\n12 passed"}}),
+            ]
+            sess_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            shot_dir_env = os.environ.get("PRC_GUARD_SHOT_DIR")
+            shot_dir = Path(shot_dir_env) if shot_dir_env else None
+            if shot_dir:
+                shot_dir.mkdir(parents=True, exist_ok=True)
+
+            srv, _api = console_server.create_server(
+                0,
+                prc_home=prc_home,
+                repo_root=repo,
+                codex_dir=codex_dir,
+                claude_dir=base / "n2",
+                antigravity_dir=base / "n3",
+                dsh_dir=base / "n4",
+                gemini_dir=base / "n5",
+                pi_dir=base / "n6",
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base_url = f"http://127.0.0.1:{port}"
+            console_errors: list[str] = []
+
+            try:
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(headless=True)
+                    page = browser.new_page(viewport={"width": 1280, "height": 860})
+                    page.on("pageerror", lambda err: console_errors.append(str(err)))
+                    page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+
+                    page.goto(base_url, wait_until="networkidle")
+                    page.click("#navGuard")
+                    page.wait_for_selector("#guardQuickPickBtn")
+                    if shot_dir:
+                        page.screenshot(path=str(shot_dir / "t08_01_empty.png"))
+
+                    # 1-Click open Running Task Picker -> zero form fields!
+                    with page.expect_response(lambda r: r.url.endswith("/api/v1/guard/discover-logs") and r.status == 200):
+                        page.click("#guardQuickPickBtn")
+                    page.wait_for_selector("#guardLogPickerModal:not(.hidden)")
+                    modal_txt = page.locator("#guardLogPickerModal").inner_text()
+                    self.assertIn("活跃中", modal_txt)
+                    self.assertIn("帮我实现 Phase 4 多项目 Evolve 显式仓库绑定", modal_txt)
+                    if shot_dir:
+                        page.screenshot(path=str(shot_dir / "t08_06_quick_picker.png"))
+
+                    # 1-Click attach -> immediately WATCHING with live stage tree + paired Git worktree!
+                    with page.expect_response(lambda r: r.url.endswith("/api/v1/guard/quick-attach") and r.status == 200):
+                        page.locator("#guardLogPickerModal button", has_text="监控这个任务 →").first.click()
+                    page.wait_for_selector("#guardCanvas")
+                    body_txt = page.locator("body").inner_text()
+                    self.assertIn("观察器：监控中", body_txt)
+                    self.assertIn("Git：可用", body_txt)
+                    self.assertIn("日志：已连接", body_txt)
+                    self.assertIn("不可变 1/1", body_txt)
+                    geo = judge_ui_geometry(page, spec=PRC_6TAB_CONSOLE_SPEC)
+                    self.assertTrue(geo["pass"], geo)
+                    if shot_dir:
+                        page.screenshot(path=str(shot_dir / "t08_07_quick_attached.png"))
+
+                    # Stop watch cleanly
+                    with page.expect_response(lambda r: r.url.endswith("/api/v1/guard/watch") and r.status == 200):
+                        page.click("#guardWatchToggleBtn")
+                    browser.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            self.assertEqual(console_errors, [], f"Unexpected console errors: {console_errors}")
+
 
 if __name__ == "__main__":
     unittest.main()

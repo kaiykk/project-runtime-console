@@ -3520,14 +3520,76 @@
     }
   }
 
+  function formatAgoZh(sec) {
+    if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '';
+    if (sec < 60) return '刚刚';
+    if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)} 小时前`;
+    return `${Math.floor(sec / 86400)} 天前`;
+  }
+
+  function providerDisplayName(prov) {
+    const map = {
+      antigravity: 'Antigravity',
+      codex: 'Codex',
+      claude_code: 'Claude Code',
+      dsh: 'DSH',
+      gemini_cli: 'Gemini CLI',
+      pi: 'Pi',
+      prc_events: 'Pi 实时流',
+    };
+    return map[String(prov || '').toLowerCase()] || String(prov || 'Agent');
+  }
+
   async function runGuardDiscoverLogs() {
+    state.guard.logPickerOpen = true;
+    state.guard.pickerLoading = true;
+    renderGuardLogPickerModal();
     try {
-      const res = await apiPost('/api/v1/guard/discover-logs', { days: 7 });
+      const [res] = await Promise.all([
+        apiPost('/api/v1/guard/discover-logs', { days: 7 }),
+        refreshGuardWorktrees(),
+      ]);
       state.guard.logs = Array.isArray(res.logs) ? res.logs : [];
-      state.guard.logPickerOpen = true;
-      renderGuard($('surfaceRoot'));
     } catch (err) {
-      showToast(`扫描候选日志失败：${err.message}`, 'err');
+      showToast(`扫描运行中任务失败：${err.message}`, 'err');
+    } finally {
+      state.guard.pickerLoading = false;
+      renderGuardLogPickerModal();
+    }
+  }
+
+  async function runGuardQuickAttach(opts = {}) {
+    state.guard.busy = true;
+    state.guard.logPickerOpen = false;
+    renderGuard($('surfaceRoot'));
+    try {
+      const res = await apiPost('/api/v1/guard/quick-attach', {
+        log_ref_id: opts.log_ref_id || null,
+        worktree_id: opts.worktree_id || null,
+        interval_sec: Number(state.guard.intervalSec || 5),
+        notify: Boolean(state.guard.notifyEnabled),
+      });
+      if (Array.isArray(res.pins)) state.guard.pins = res.pins;
+      if (res.pin_id) state.guard.selectedPinId = res.pin_id;
+      state.guard.selectedWorktreeId = res.worktree_id || '';
+      state.guard.selectedLogRefId = res.log_ref_id || '';
+      state.guard.snapshot = res.snapshot || null;
+      state.guard.snapshotVersion = Number(res.snapshot?.snapshot_version || 0);
+      state.guard.observerState = res.snapshot?.observer_state || 'WATCHING';
+      syncGuardTopDot();
+      ensureGuardPolling();
+      const modeTip = res.mode === 'hybrid_git_and_log'
+        ? '已直连运行中任务与对应仓库工作树，开始实时监控'
+        : res.mode === 'log_only_live'
+          ? '已直连运行中任务日志，开始实时监控进度与行为'
+          : '已直连仓库工作树，开始实时监控';
+      showToast(modeTip, 'ok');
+    } catch (err) {
+      showToast(`绑定监控失败：${err.message}`, 'err');
+    } finally {
+      state.guard.busy = false;
+      renderGuard($('surfaceRoot'));
     }
   }
 
@@ -3696,6 +3758,7 @@
         }),
       ]),
       gEl('div', { className: 'guard-modal-body' }, [
+        gEl('div', { className: 'guard-warn-box', text: '提示：大多数情况无需填写此表——直接点「选择正在运行的任务」即可零配置开监。仅当需要给目录加禁区红线时使用。' }),
         gEl('div', { className: 'guard-form-row' }, [
           gEl('div', { className: 'guard-field' }, [gEl('label', { for: 'pinIdInput', text: 'Pin ID（同项目并发唯一）' }), pinIdInp]),
           gEl('div', { className: 'guard-field' }, [gEl('label', { for: 'pinWorktreeSelect', text: '目标工作树 (worktree_id)' }), wtSel]),
@@ -3736,45 +3799,115 @@
     }
     bg.classList.remove('hidden');
 
-    const rows = state.guard.logs.length
-      ? state.guard.logs.map((lg) => gEl('div', { className: 'guard-cand-row' }, [
-          gEl('div', {}, [
-            gEl('div', { style: 'font-weight:700;', text: `${lg.label} (${lg.log_source_kind === 'live_pi_run' ? '真字节增量' : 'stat 缓存'})` }),
-            gEl('div', { className: 'mono', style: 'color:var(--muted);', text: `${lg.log_ref_id} · ${safeInt(lg.size_kb, '0')} KiB · ${lg.preview || ''}` }),
-          ]),
-          gEl('button', {
-            type: 'button', className: 'btn btn-primary', text: '绑定此来源',
-            onClick: () => {
-              state.guard.selectedLogRefId = lg.log_ref_id;
-              state.guard.logPickerOpen = false;
-              renderGuardLogPickerModal();
-              runGuardCheckOnce();
-            },
-          }),
-        ]))
-      : [gEl('div', { className: 'muted', text: '近 7 天内未发现可绑定的原生会话或 live Pi 流，可保持仅 Git 护栏运行。' })];
+    const bodyNodes = [];
+    if (state.guard.pickerLoading) {
+      bodyNodes.push(gEl('div', { className: 'muted', style: 'padding:16px 0;text-align:center;', text: '正在扫描本机最近活跃的 Agent 任务…' }));
+    } else {
+      bodyNodes.push(gEl('div', { className: 'guard-picker-sec' }, [
+        gEl('span', { text: `本机最近活跃的任务（共 ${state.guard.logs.length} 个 · 越新的排越前）` }),
+        gEl('button', { type: 'button', className: 'guard-mini-btn', text: '刷新列表', onClick: runGuardDiscoverLogs }),
+      ]));
+
+      if (state.guard.logs.length) {
+        for (const lg of state.guard.logs.slice(0, 24)) {
+          const ago = formatAgoZh(lg.updated_ago_sec);
+          const isAct = Boolean(lg.is_recently_active);
+          const topBadges = [];
+          if (isAct) {
+            topBadges.push(gEl('span', { className: 'pill ok' }, [
+              gEl('span', { className: 'guard-active-dot' }),
+              ` 活跃中 · ${ago || '刚刚'}`,
+            ]));
+          } else if (ago) {
+            topBadges.push(gEl('span', { className: 'pill muted', text: ago }));
+          }
+          topBadges.push(gEl('span', { className: 'pill blue', text: providerDisplayName(lg.provider) }));
+          topBadges.push(gEl('strong', { text: lg.project_id || '未归属项目' }));
+          if (lg.log_source_kind === 'live_pi_run') {
+            topBadges.push(gEl('span', { className: 'pill muted', text: '真字节增量流' }));
+          }
+
+          const hasCustomPin = Boolean(state.guard.selectedPinId && state.guard.pins.some((p) => p.pin_id === state.guard.selectedPinId && !p.ephemeral));
+          const actionBtns = [
+            gEl('button', {
+              type: 'button',
+              className: isAct ? 'btn btn-primary' : 'btn',
+              text: '监控这个任务 →',
+              onClick: () => runGuardQuickAttach({ log_ref_id: lg.log_ref_id }),
+            }),
+          ];
+          if (hasCustomPin) {
+            actionBtns.unshift(gEl('button', {
+              type: 'button',
+              className: 'guard-mini-btn blue',
+              text: '绑到当前基线',
+              onClick: () => {
+                state.guard.selectedLogRefId = lg.log_ref_id;
+                state.guard.logPickerOpen = false;
+                renderGuardLogPickerModal();
+                runGuardCheckOnce();
+              },
+            }));
+          }
+
+          bodyNodes.push(gEl('div', { className: 'guard-cand-row' + (isAct ? ' active' : '') }, [
+            gEl('div', { className: 'guard-cand-main' }, [
+              gEl('div', { className: 'guard-cand-top' }, topBadges),
+              gEl('div', { className: 'guard-cand-prev', text: lg.preview || lg.label || '（无首句摘要）' }),
+            ]),
+            gEl('div', { style: 'display:flex;align-items:center;gap:6px;flex:none;' }, actionBtns),
+          ]));
+        }
+      } else {
+        bodyNodes.push(gEl('div', { className: 'muted', style: 'padding:10px 0;', text: '近 7 天未发现本机 Agent 会话，可直接从下方选择 Git 工作树监控。' }));
+      }
+
+      if (state.guard.worktrees.length) {
+        bodyNodes.push(gEl('div', { className: 'guard-picker-sec', style: 'margin-top:8px;' }, [
+          gEl('span', { text: '或者只盯当前仓库的 Git 工作树（无需日志）' }),
+        ]));
+        for (const wt of state.guard.worktrees) {
+          bodyNodes.push(gEl('div', { className: 'guard-cand-row' }, [
+            gEl('div', { className: 'guard-cand-main' }, [
+              gEl('div', { className: 'guard-cand-top' }, [
+                gEl('span', { className: 'pill muted', text: wt.is_main ? '主仓库' : '工作树' }),
+                gEl('strong', { text: wt.label }),
+                gEl('span', { className: 'mono', style: 'color:var(--muted);font-size:11px;', text: wt.branch }),
+              ]),
+            ]),
+            gEl('button', {
+              type: 'button', className: 'btn', text: '仅盯此工作树',
+              onClick: () => runGuardQuickAttach({ worktree_id: wt.worktree_id }),
+            }),
+          ]));
+        }
+      }
+    }
 
     bg.appendChild(gEl('div', { className: 'guard-modal' }, [
       gEl('div', { className: 'guard-modal-head' }, [
-        gEl('strong', { id: 'logPickerTitle', text: '显式选择绑定日志（原生发现 + live Pi 流）' }),
+        gEl('strong', { id: 'logPickerTitle', text: '选择正在运行的任务（点一下立即开始监控）' }),
         gEl('button', {
           type: 'button', className: 'btn', text: '关闭 ✕',
           onClick: () => { state.guard.logPickerOpen = false; renderGuardLogPickerModal(); },
         }),
       ]),
-      gEl('div', { className: 'guard-modal-body' }, [
-        gEl('div', { style: 'color:var(--body);', text: '绑定后仅跟踪所选不透明 ID 与文件指纹；文件被替换或失联时自动降级，绝不自动切换至其他日志。' }),
-        ...rows,
-      ]),
+      gEl('div', { className: 'guard-modal-body' }, bodyNodes),
       gEl('div', { className: 'guard-modal-foot' }, [
         gEl('button', {
-          type: 'button', className: 'btn', text: '保持仅 Git 护栏',
-          onClick: () => {
-            state.guard.selectedLogRefId = '';
+          type: 'button', className: 'btn', text: '高级：手写目录红线…',
+          onClick: async () => {
             state.guard.logPickerOpen = false;
             renderGuardLogPickerModal();
-            if (state.guard.selectedPinId) runGuardCheckOnce();
+            await refreshGuardWorktrees();
+            state.guard.newPinError = '';
+            state.guard.newPinModalOpen = true;
+            renderGuardNewPinModal();
           },
+        }),
+        gEl('button', {
+          type: 'button', className: 'btn', text: '关闭',
+          onClick: () => { state.guard.logPickerOpen = false; renderGuardLogPickerModal(); },
         }),
       ]),
     ]));
@@ -3791,19 +3924,28 @@
 
     if (!state.guard.pins.length) {
       page.appendChild(gEl('section', { id: 'guardEmptyState', className: 'guard-empty' }, [
-        gEl('span', { className: 'pill blue', text: '只读实时防跑偏监控 · 零历史会话独立可用' }),
-        gEl('h2', { style: 'margin:4px 0 0;font-size:18px;', text: '新建首个 3 行任务基线，开始实时盯防工作树' }),
-        gEl('p', { style: 'margin:0;color:var(--body);max-width:520px;', text: '无需导入历史会话，即可基于 Task Pin 与 Git 差异实时监控禁止目录、不可变基线与测试删除/跳过；后续可按需显式绑定具体原生日志或 live Pi 流。' }),
+        gEl('span', { className: 'pill blue', text: '只读实时防跑偏监控 · 零表单一键直连' }),
+        gEl('h2', { style: 'margin:4px 0 0;font-size:18px;', text: '直接选择正在运行的任务，开始实时监控' }),
+        gEl('p', { style: 'margin:0;color:var(--body);max-width:520px;', text: '点一下即可从本机 6 个 Agent 工具（Antigravity / Codex / Claude Code / DSH / Gemini / Pi）里选中正在跑的任务，零配置开启实时进度流程图与防打转告警。' }),
         gEl('button', {
-          id: 'openNewPinBtn', type: 'button', className: 'btn btn-primary',
-          text: '＋ 新建 3 行任务基线',
-          onClick: async () => {
-            await refreshGuardWorktrees();
-            state.guard.newPinError = '';
-            state.guard.newPinModalOpen = true;
-            renderGuardNewPinModal();
-          },
+          id: 'guardQuickPickBtn', type: 'button', className: 'btn btn-primary',
+          style: 'padding:9px 18px;font-size:13.5px;',
+          text: state.guard.busy ? '正在连接任务…' : '🔍 选择正在运行的任务',
+          disabled: state.guard.busy,
+          onClick: runGuardDiscoverLogs,
         }),
+        gEl('div', { className: 'guard-empty-links' }, [
+          gEl('button', {
+            id: 'openNewPinBtn', type: 'button', className: 'guard-link-btn',
+            text: '高级：自定义目录红线与 10 项基线规则',
+            onClick: async () => {
+              await refreshGuardWorktrees();
+              state.guard.newPinError = '';
+              state.guard.newPinModalOpen = true;
+              renderGuardNewPinModal();
+            },
+          }),
+        ]),
       ]));
       return;
     }
@@ -3878,13 +4020,13 @@
 
     page.appendChild(gEl('section', { id: 'guardControlBar', className: 'guard-ctrl' }, [
       gEl('div', { className: 'guard-ctrl-group' }, [
+        gEl('button', {
+          id: 'guardDiscoverLogBtn', type: 'button', className: 'btn btn-primary', text: '🔍 选择/切换任务…',
+          onClick: runGuardDiscoverLogs,
+        }),
         pinSel,
         wtSel,
         logSel,
-        gEl('button', {
-          id: 'guardDiscoverLogBtn', type: 'button', className: 'btn', text: '显式选择日志…',
-          onClick: runGuardDiscoverLogs,
-        }),
       ]),
       gEl('div', { className: 'guard-ctrl-group' }, [
         intSel,
@@ -3903,7 +4045,7 @@
           onClick: toggleGuardWatch,
         }),
         gEl('button', {
-          id: 'openNewPinBtn', type: 'button', className: 'btn', text: '＋ 新建基线',
+          id: 'openNewPinBtn', type: 'button', className: 'btn', text: '⚙ 高级规则',
           onClick: async () => {
             await refreshGuardWorktrees();
             state.guard.newPinError = '';
@@ -3916,7 +4058,7 @@
 
     // 4-Dimensional Status Strip (Zero False-Green)
     const obsLabel = { IDLE: '待机', CHECKING: '检查中', WATCHING: '监控中', STOPPED: '已停止', DISCONNECTED: '已断开' }[obs] || obs;
-    const gitCovMap = { AVAILABLE: ['ok', 'Git：可用'], DEGRADED: ['amber', 'Git：部分降级'], UNAVAILABLE: ['fail', 'Git：不可用'] }[sc.git] || ['muted', 'Git：未知'];
+    const gitCovMap = { AVAILABLE: ['ok', 'Git：可用'], NOT_BOUND: ['muted', 'Git：未绑定（仅日志监控）'], DEGRADED: ['amber', 'Git：部分降级'], UNAVAILABLE: ['fail', 'Git：不可用'] }[sc.git] || ['muted', 'Git：未知'];
     const logCovMap = { NOT_ATTACHED: ['muted', '日志：未连接'], AVAILABLE: ['ok', '日志：已连接'], PARTIAL: ['amber', '日志：部分覆盖'], STALE: ['amber', '日志：已陈旧'], UNAVAILABLE: ['fail', '日志：不可用'] }[sc.log] || ['muted', String(sc.log)];
     const verdictMap = {
       NO_ANOMALY_OBSERVED: [h.isCleanGreen ? 'ok' : 'amber', h.isCleanGreen ? '规则：本次未发现异常' : '规则：未见告警（观察/覆盖未全绿）'],
@@ -4238,7 +4380,8 @@
     const g2Active = activeByG('scope');
     const g3Active = activeByG('behavior');
     const g3Rec = recByG('behavior');
-    const g1Degraded = !snap || sc.git !== 'AVAILABLE' || Boolean(sc.base_commit_fallback) || Number(sc.skipped_diff_files_count || 0) > 0;
+    const gGitUnbound = sc.git === 'NOT_BOUND';
+    const g1Degraded = !snap || (!gGitUnbound && (sc.git !== 'AVAILABLE' || Boolean(sc.base_commit_fallback) || Number(sc.skipped_diff_files_count || 0) > 0));
     const g3LogMissing = sc.log === 'NOT_ATTACHED' || sc.log === 'UNAVAILABLE';
     const g3LogStale = sc.log === 'PARTIAL' || sc.log === 'STALE';
     const g3P0 = g3Active.some((f) => f.severity === 'P0');
@@ -4246,20 +4389,20 @@
     const fenceCards = [
       {
         id: 'fence_baseline', domId: 'fenceBaseline',
-        tone: g1Active.length ? 'fail' : g1Degraded ? 'amber' : 'ok',
-        badge: g1Active.length ? ['fail', `P0 ×${g1Active.length}`] : g1Degraded ? ['amber', snap ? '降级' : '待检'] : null,
+        tone: g1Active.length ? 'fail' : gGitUnbound ? 'muted' : g1Degraded ? 'amber' : 'ok',
+        badge: g1Active.length ? ['fail', `P0 ×${g1Active.length}`] : gGitUnbound ? null : g1Degraded ? ['amber', snap ? '降级' : '待检'] : null,
         eyebrow: '护栏 1 · 基线与测试保护',
-        title: g1Active.length ? g1Active[0].code : `不可变 ${sc.checked_immutable_count || 0}/${sc.total_immutable_count || (activePinMeta.immutable_refs || []).length} 一致`,
-        sub: g1Active.length ? g1Active[0].title : g1Degraded ? '存在基准回退/跳过或尚未采样，覆盖不完整' : '规则：不可变基线 SHA + 测试删减/跳过 · 未发现异常',
+        title: g1Active.length ? g1Active[0].code : gGitUnbound ? '未绑定仓库工作树（仅日志监控）' : `不可变 ${sc.checked_immutable_count || 0}/${sc.total_immutable_count || (activePinMeta.immutable_refs || []).length} 一致`,
+        sub: g1Active.length ? g1Active[0].title : gGitUnbound ? '该任务属于其他仓库，当前仅启用护栏 3 实时行为监控' : g1Degraded ? '存在基准回退/跳过或尚未采样，覆盖不完整' : '规则：不可变基线 SHA + 测试删减/跳过 · 未发现异常',
         list: g1Active,
       },
       {
         id: 'fence_scope', domId: 'fenceScope',
-        tone: g2Active.length ? 'fail' : (!snap || sc.git !== 'AVAILABLE') ? 'amber' : 'ok',
+        tone: g2Active.length ? 'fail' : gGitUnbound ? 'muted' : (!snap || sc.git !== 'AVAILABLE') ? 'amber' : 'ok',
         badge: g2Active.length ? ['fail', `P0 越界 ×${g2Active.length}`] : null,
         eyebrow: '护栏 2 · 修改范围红墙',
-        title: g2Active.length ? `越界：${g2Active[0].file_path || g2Active[0].code}` : (snap ? '0 越界改动（禁区与白名单内）' : '尚未检查工作树改动'),
-        sub: g2Active.length ? '点击查看只读 diff 与条件回退提示' : `禁区：${(activePinMeta.forbidden_globs || []).join(', ') || '未配置'}`,
+        title: g2Active.length ? `越界：${g2Active[0].file_path || g2Active[0].code}` : gGitUnbound ? '未绑定仓库工作树' : (snap ? '0 越界改动（禁区与白名单内）' : '尚未检查工作树改动'),
+        sub: g2Active.length ? '点击查看只读 diff 与条件回退提示' : gGitUnbound ? '仅当任务匹配当前控制台仓库时启用目录红墙' : `禁区：${(activePinMeta.forbidden_globs || []).join(', ') || '未配置（点「⚙ 高级规则」按需加锁）'}`,
         list: g2Active,
       },
       {

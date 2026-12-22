@@ -108,6 +108,14 @@ def _sanitize_public_text(raw: Any, max_len: int = 320) -> str:
     return (cleaned or "")[:max_len]
 
 
+def _clean_preview_text(raw: Any, max_len: int = 110) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    txt = re.sub(r"</?USER_REQUEST>", " ", raw, flags=re.IGNORECASE)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return _sanitize_public_text(txt, max_len)
+
+
 def _extract_pin_meta(pin: dict[str, Any]) -> dict[str, Any]:
     sf = pin.get("scope_fence") if isinstance(pin.get("scope_fence"), dict) else {}
     cc = pin.get("cycle_cap") if isinstance(pin.get("cycle_cap"), dict) else {}
@@ -563,6 +571,7 @@ class GuardMonitorService:
         self._worktrees: dict[str, dict[str, Any]] = {}  # opaque worktree_id -> {path, label, branch, is_main, head_short}
         self._log_refs: dict[str, dict[str, Any]] = {}  # opaque log_ref_id -> {kind, provider, path, child_paths, allowed_root, label, project_id, size_kb, updated_at, preview}
         self._pin_index: dict[str, Path] = {}  # pin_id -> path (refreshed from ~/.prc/guards/ read-only)
+        self._ephemeral_pins: dict[str, dict[str, Any]] = {}  # pin_id -> in-memory live-session watch pin (log-only cross-project)
 
         # Active watcher & snapshot state
         self._binding: dict[str, Any] | None = None
@@ -632,6 +641,27 @@ class GuardMonitorService:
                 continue
         with self._lock:
             self._pin_index = new_index
+            for pid, epin in self._ephemeral_pins.items():
+                if pid in new_index:
+                    continue
+                pm = _extract_pin_meta(epin)
+                pins_public.append({
+                    "pin_id": pid,
+                    "project_key": epin.get("project_key"),
+                    "project_label": _sanitize_public_text(epin.get("project_label") or "", 80) or None,
+                    "worktree_key": None,
+                    "goal_outcome": _sanitize_public_text(epin.get("goal_outcome") or "", 200),
+                    "base_commit": None,
+                    "allowed_globs": pm["allowed_globs"],
+                    "forbidden_globs": pm["forbidden_globs"],
+                    "baseline_refs": pm["baseline_refs"],
+                    "immutable_refs": pm["immutable_refs"],
+                    "tests_preserved": pm["tests_preserved"],
+                    "max_review_rounds": pm["max_review_rounds"],
+                    "max_same_file_cycles": pm["max_same_file_cycles"],
+                    "created_at": epin.get("created_at"),
+                    "ephemeral": True,
+                })
         pins_public.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
         return pins_public
 
@@ -649,20 +679,28 @@ class GuardMonitorService:
             ]
 
     def _public_logs(self) -> list[dict[str, Any]]:
+        now_ts = time.time()
         with self._lock:
-            return [
-                {
-                    "log_ref_id": lid,
-                    "log_source_kind": info["kind"],
-                    "provider": info["provider"],
-                    "label": info["label"],
-                    "project_id": info.get("project_id"),
-                    "size_kb": info.get("size_kb", 0),
-                    "updated_at": info.get("updated_at"),
-                    "preview": info.get("preview", ""),
-                }
-                for lid, info in self._log_refs.items()
-            ]
+            items = list(self._log_refs.items())
+        items.sort(key=lambda kv: float(kv[1].get("mtime_epoch") or 0.0), reverse=True)
+        out: list[dict[str, Any]] = []
+        for lid, info in items:
+            mt = float(info.get("mtime_epoch") or 0.0)
+            ago_sec = max(0, int(now_ts - mt)) if mt > 0 else None
+            out.append({
+                "log_ref_id": lid,
+                "log_source_kind": info["kind"],
+                "provider": info["provider"],
+                "label": info["label"],
+                "project_id": info.get("project_id"),
+                "project_key": info.get("project_key"),
+                "size_kb": info.get("size_kb", 0),
+                "updated_at": info.get("updated_at"),
+                "updated_ago_sec": ago_sec,
+                "is_recently_active": bool(ago_sec is not None and ago_sec <= 900),
+                "preview": info.get("preview", ""),
+            })
+        return out
 
     def get_status(self) -> dict[str, Any]:
         """GET /api/v1/guard/status — strictly zero passive git or chat-dir scanning!"""
@@ -740,7 +778,8 @@ class GuardMonitorService:
                     continue
                 if item.get("ingest_mode") == "live_extension" or item.get("provider") == "pi":
                     lid = "live_" + hashlib.sha256(str(item.get("source_id") or ev_path_str).encode("utf-8")).hexdigest()[:12]
-                    size_kb = max(1, int(ev_p.stat().st_size // 1024))
+                    st_ev = os.lstat(ev_p)
+                    size_kb = max(1, int(st_ev.st_size // 1024))
                     new_refs[lid] = {
                         "kind": "live_pi_run",
                         "provider": "prc_events",
@@ -752,7 +791,8 @@ class GuardMonitorService:
                         "project_key": item.get("project_key"),
                         "size_kb": size_kb,
                         "updated_at": item.get("updated_at"),
-                        "preview": "prc.events.v1 字节增量流",
+                        "mtime_epoch": float(st_ev.st_mtime),
+                        "preview": "prc.events.v1 实时增量流",
                     }
         except Exception:
             pass
@@ -775,17 +815,24 @@ class GuardMonitorService:
                 if not cid or not isinstance(entry, dict):
                     continue
                 lid = f"nat_{cid}"
+                rpath = Path(entry["root_path"]).resolve()
+                try:
+                    mt_ep = float(os.lstat(rpath).st_mtime)
+                except OSError:
+                    mt_ep = 0.0
                 new_refs[lid] = {
                     "kind": "native_candidate",
                     "provider": str(entry.get("provider") or c.get("provider") or "unknown"),
-                    "path": Path(entry["root_path"]).resolve(),
+                    "path": rpath,
                     "child_paths": [Path(x).resolve() for x in (entry.get("child_paths") or [])],
                     "allowed_root": Path(entry["allowed_root"]).resolve(),
-                    "label": _sanitize_public_text(f"{c.get('provider')} · {c.get('project_id') or 'unscoped'}", 80),
+                    "label": _sanitize_public_text(f"{c.get('provider')} · {c.get('project_id') or '未归属项目'}", 80),
                     "project_id": _sanitize_public_text(c.get("project_id") or "", 64) or None,
+                    "project_key": c.get("project_key"),
                     "size_kb": int(c.get("total_size_kb") or 0),
                     "updated_at": c.get("updated_at"),
-                    "preview": _sanitize_public_text(c.get("title_preview") or "", 96),
+                    "mtime_epoch": mt_ep,
+                    "preview": _clean_preview_text(c.get("title_preview") or "", 110),
                 }
         except Exception:
             pass
@@ -852,6 +899,9 @@ class GuardMonitorService:
 
     def _load_pin_by_id(self, pin_id: str) -> tuple[dict[str, Any], str]:
         with self._lock:
+            epin = self._ephemeral_pins.get(pin_id)
+            if isinstance(epin, dict):
+                return dict(epin), hashlib.sha256(json.dumps(epin, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
             p = self._pin_index.get(pin_id)
         if p is None or not p.exists():
             self._load_cached_pins_ro()
@@ -865,14 +915,26 @@ class GuardMonitorService:
     def _evaluate_git_lane(
         self,
         *,
-        wt_path: Path,
+        wt_path: Path | None,
         pin: dict[str, Any],
         initial_dirty: dict[str, dict[str, Any]],
     ) -> dict[str, Any]:
-        """Run read-only Git fence & classify pre-existing vs new dirty files."""
+        """Run read-only Git fence & classify pre-existing vs new dirty files (or honest NOT_BOUND for log-only watch)."""
         now_iso = utc_now_iso()
         pm = _extract_pin_meta(pin)
         imm_total_init = len(pm["immutable_refs"])
+        if wt_path is None:
+            return {
+                "git_cov": "NOT_BOUND",
+                "base_commit_fallback": False,
+                "checked_immutable_count": 0,
+                "total_immutable_count": 0,
+                "skipped_diff_files_count": 0,
+                "initial_dirty": [],
+                "changed_files": [],
+                "findings": [],
+                "checked_at": now_iso,
+            }
         cur_dirty, git_ok = _capture_dirty_snapshot(wt_path)
         if not git_ok:
             return {
@@ -969,7 +1031,7 @@ class GuardMonitorService:
         *,
         log_ref_id: str | None,
         pin: dict[str, Any],
-        wt_path: Path,
+        wt_path: Path | None,
         expected_sig: tuple[int, int, str] | None,
         is_manual: bool,
     ) -> dict[str, Any]:
@@ -1079,8 +1141,8 @@ class GuardMonitorService:
                     events = []
 
         # Honest worktree correlation check (NEVER claim VERIFIED without matching project_key + worktree proof!)
-        corr = "UNVERIFIED"
-        if log_cov in ("AVAILABLE", "PARTIAL", "STALE"):
+        corr = "NOT_BOUND" if wt_path is None else "UNVERIFIED"
+        if wt_path is not None and log_cov in ("AVAILABLE", "PARTIAL", "STALE"):
             if kind == "live_pi_run":
                 pk_wt = resolve_project_identity(raw_cwd=str(wt_path), prc_home=self._prc_home(), read_only=True).get("project_key")
                 if ref.get("project_key") and ref.get("project_key") == pk_wt:
@@ -1257,7 +1319,7 @@ class GuardMonitorService:
                 rule_verdict = "P0_VIOLATION"
             elif any(f["severity"] == "P1" for f in active_findings):
                 rule_verdict = "P1_DRIFT"
-            elif git_cov == "UNAVAILABLE":
+            elif git_cov == "UNAVAILABLE" or (git_cov == "NOT_BOUND" and log_cov in ("NOT_ATTACHED", "UNAVAILABLE")):
                 rule_verdict = "INDETERMINATE"
             else:
                 rule_verdict = "NO_ANOMALY_OBSERVED"
@@ -1332,14 +1394,22 @@ class GuardMonitorService:
         pin_id: str,
         worktree_id: str | None,
         log_ref_id: str | None,
-    ) -> tuple[dict[str, Any], dict[str, Any], Path]:
+        allow_log_only: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any], Path | None]:
         pin, pin_sha = self._load_pin_by_id(pin_id)
-        wid, wt_path = self._resolve_worktree_path(worktree_id)
-        wt_ident = resolve_project_identity(raw_cwd=str(wt_path), prc_home=self._prc_home(), read_only=True)
-        if pin.get("project_key") and wt_ident.get("project_key") != pin.get("project_key"):
-            raise PermissionError("WORKTREE_PROJECT_MISMATCH")
-        wt_fp = compute_worktree_fingerprint(wt_path, prc_home=self._prc_home(), read_only=True)
-        init_dirty, _ = _capture_dirty_snapshot(wt_path)
+        is_ephemeral = bool(pin.get("_ephemeral_log_only"))
+        if is_ephemeral or (allow_log_only and worktree_id is None and log_ref_id):
+            wid = None
+            wt_path = None
+            wt_fp = None
+            init_dirty: dict[str, dict[str, Any]] = {}
+        else:
+            wid, wt_path = self._resolve_worktree_path(worktree_id)
+            wt_ident = resolve_project_identity(raw_cwd=str(wt_path), prc_home=self._prc_home(), read_only=True)
+            if pin.get("project_key") and wt_ident.get("project_key") != pin.get("project_key"):
+                raise PermissionError("WORKTREE_PROJECT_MISMATCH")
+            wt_fp = compute_worktree_fingerprint(wt_path, prc_home=self._prc_home(), read_only=True)
+            init_dirty, _ = _capture_dirty_snapshot(wt_path)
 
         log_kind = None
         log_sig = None
@@ -1357,7 +1427,7 @@ class GuardMonitorService:
             self._binding_gen += 1
             bgen = self._binding_gen
             binding = {
-                "binding_id": "bind_" + hashlib.sha256(f"{bgen}:{pin_id}:{wid}:{time.time_ns()}".encode()).hexdigest()[:12],
+                "binding_id": "bind_" + hashlib.sha256(f"{bgen}:{pin_id}:{wid or 'logonly'}:{time.time_ns()}".encode()).hexdigest()[:12],
                 "binding_gen": bgen,
                 "project_key": pin.get("project_key"),
                 "worktree_id": wid,
@@ -1374,6 +1444,167 @@ class GuardMonitorService:
             self._binding = binding
             self._finding_state = {}
         return binding, pin, wt_path
+
+    def quick_attach(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST /api/v1/guard/quick-attach — Zero-form 1-click direct bind to a running task or worktree."""
+        log_ref_id = str(payload.get("log_ref_id") or "").strip() or None
+        wt_id = str(payload.get("worktree_id") or "").strip() or None
+        interval_sec = max(5, min(60, int(payload.get("interval_sec") or 5)))
+        notify = bool(payload.get("notify", False))
+        if not log_ref_id and not wt_id:
+            raise ValueError("QUICK_ATTACH_TARGET_REQUIRED")
+
+        ts_tag = datetime.now(timezone.utc).strftime("%H%M%S")
+        rand_tag = hashlib.sha256(f"{log_ref_id}:{wt_id}:{time.time_ns()}".encode("utf-8")).hexdigest()[:4]
+        pin_id = f"live_{ts_tag}_{rand_tag}"
+
+        if log_ref_id:
+            with self._lock:
+                ref = self._log_refs.get(log_ref_id)
+            if not isinstance(ref, dict):
+                raise KeyError("LOG_REF_NOT_FOUND")
+            goal = _clean_preview_text(ref.get("preview") or "", 140) or _sanitize_public_text(ref.get("label") or "实时监控运行中任务", 140)
+            if len(goal) < 5:
+                goal = f"监控运行中任务：{goal}"
+
+            # Auto-pair matching local worktree if this running task belongs to the configured PRC_REPO_ROOT!
+            matched_wid: str | None = None
+            matched_wt_path: Path | None = None
+            ref_pk = ref.get("project_key")
+            if self._repo_root() is not None:
+                try:
+                    self.list_worktrees()
+                    with self._lock:
+                        wts_copy = list(self._worktrees.items())
+                    for cand_wid, info in wts_copy:
+                        cand_path: Path = info["path"]
+                        if wt_id and cand_wid != wt_id:
+                            continue
+                        cand_ident = resolve_project_identity(raw_cwd=str(cand_path), prc_home=self._prc_home(), read_only=True)
+                        cand_pk = cand_ident.get("project_key")
+                        cand_lbl = cand_ident.get("project_label")
+                        if (ref_pk and cand_pk == ref_pk) or (
+                            not ref_pk
+                            and ref.get("project_id")
+                            and cand_lbl
+                            and str(ref.get("project_id")).strip().lower() == str(cand_lbl).strip().lower()
+                        ):
+                            matched_wid, matched_wt_path = cand_wid, cand_path
+                            break
+                except Exception:
+                    matched_wid, matched_wt_path = None, None
+
+            if matched_wid and matched_wt_path is not None:
+                imm_refs = ["AGENTS.md"] if (matched_wt_path / "AGENTS.md").is_file() and not (matched_wt_path / "AGENTS.md").is_symlink() else []
+                pin = create_task_pin(
+                    repo_root=matched_wt_path,
+                    pin_id=pin_id,
+                    goal_outcome=goal,
+                    immutable_refs=imm_refs,
+                    tests_preserved=True,
+                    max_review_rounds=2,
+                    max_same_file_cycles=3,
+                    prc_home=self._prc_home(),
+                )
+                saved = save_task_pin(pin, prc_home=self._prc_home(), exclusive=True)
+                with self._lock:
+                    self._pin_index[pin_id] = saved
+                snap = self.start_watch({
+                    "pin_id": pin_id,
+                    "worktree_id": matched_wid,
+                    "log_ref_id": log_ref_id,
+                    "interval_sec": interval_sec,
+                    "notify": notify,
+                })
+                return {
+                    "ok": True,
+                    "mode": "hybrid_git_and_log",
+                    "pin_id": pin_id,
+                    "worktree_id": matched_wid,
+                    "log_ref_id": log_ref_id,
+                    "pins": self._load_cached_pins_ro(),
+                    "snapshot": snap,
+                }
+
+            # Cross-project or repo-less running task -> honest Log-Only Live Watch (zero friction, zero false-green!)
+            epin = {
+                "schema_version": "prc.guard_pin.v1",
+                "pin_id": pin_id,
+                "created_at": utc_now_iso(),
+                "approval_status": "DRAFT",
+                "project_key": ref_pk or "UNSCOPED",
+                "project_label": ref.get("project_id") or "运行中会话",
+                "base_commit": None,
+                "goal_outcome": goal,
+                "baseline_refs": [],
+                "scope_fence": {
+                    "allowed_globs": [],
+                    "forbidden_globs": [],
+                    "tests_preserved": True,
+                    "test_globs": ["tests/**"],
+                },
+                "cycle_cap": {
+                    "max_review_rounds": 2,
+                    "max_same_file_cycles": 3,
+                    "ping_pong_threshold": 6,
+                },
+                "_ephemeral_log_only": True,
+            }
+            with self._lock:
+                self._ephemeral_pins[pin_id] = epin
+            snap = self.start_watch({
+                "pin_id": pin_id,
+                "worktree_id": None,
+                "log_ref_id": log_ref_id,
+                "interval_sec": interval_sec,
+                "notify": notify,
+            })
+            return {
+                "ok": True,
+                "mode": "log_only_live",
+                "pin_id": pin_id,
+                "worktree_id": None,
+                "log_ref_id": log_ref_id,
+                "pins": self._load_cached_pins_ro(),
+                "snapshot": snap,
+            }
+
+        # Worktree-only 1-click quick watch (zero form fields!)
+        wid, wt_path = self._resolve_worktree_path(wt_id)
+        with self._lock:
+            wt_info = self._worktrees.get(wid) or {}
+        wt_lbl = wt_info.get("label") or wt_path.name
+        wt_br = wt_info.get("branch") or "HEAD"
+        imm_refs = ["AGENTS.md"] if (wt_path / "AGENTS.md").is_file() and not (wt_path / "AGENTS.md").is_symlink() else []
+        pin = create_task_pin(
+            repo_root=wt_path,
+            pin_id=pin_id,
+            goal_outcome=f"实时监控工作树 {wt_lbl} ({wt_br})",
+            immutable_refs=imm_refs,
+            tests_preserved=True,
+            max_review_rounds=2,
+            max_same_file_cycles=3,
+            prc_home=self._prc_home(),
+        )
+        saved = save_task_pin(pin, prc_home=self._prc_home(), exclusive=True)
+        with self._lock:
+            self._pin_index[pin_id] = saved
+        snap = self.start_watch({
+            "pin_id": pin_id,
+            "worktree_id": wid,
+            "log_ref_id": None,
+            "interval_sec": interval_sec,
+            "notify": notify,
+        })
+        return {
+            "ok": True,
+            "mode": "git_only_live",
+            "pin_id": pin_id,
+            "worktree_id": wid,
+            "log_ref_id": None,
+            "pins": self._load_cached_pins_ro(),
+            "snapshot": snap,
+        }
 
     def run_check(self, payload: dict[str, Any]) -> dict[str, Any]:
         """POST /api/v1/guard/check — explicit locked Git + optional Log check."""

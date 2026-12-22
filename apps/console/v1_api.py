@@ -95,6 +95,7 @@ _POST_ONLY_PATHS = frozenset({
     "/api/v1/evolve/ignore",
     "/api/v1/guard/worktrees",
     "/api/v1/guard/discover-logs",
+    "/api/v1/guard/quick-attach",
     "/api/v1/guard/pins",
     "/api/v1/guard/check",
     "/api/v1/guard/watch",
@@ -798,6 +799,8 @@ class PrcV1Api:
             return self._handle_guard_worktrees()
         if path == "/api/v1/guard/discover-logs":
             return self._handle_guard_discover_logs(payload)
+        if path == "/api/v1/guard/quick-attach":
+            return self._handle_guard_quick_attach(payload)
         if path == "/api/v1/guard/pins":
             return self._handle_guard_create_pin(payload)
         if path == "/api/v1/guard/check":
@@ -828,6 +831,20 @@ class PrcV1Api:
             return 200, {"ok": True, "days": days, "logs": logs}
         except Exception:
             return _public_error(500, "guard_discover_logs_failed", "Failed to discover explicit log candidates.")
+
+    def _handle_guard_quick_attach(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            res = self._guard_service().quick_attach(payload)
+            return 200, res
+        except KeyError as exc:
+            code = str(exc.args[0]) if exc.args else "target_not_found"
+            return _public_error(404, code.lower(), "Selected running task or worktree was not found; refresh the list and retry.")
+        except PermissionError:
+            return _public_error(403, "worktree_project_mismatch", "Selected worktree does not belong to the task project.")
+        except ValueError:
+            return _public_error(400, "quick_attach_target_required", "Select a running task or worktree to start live monitoring.")
+        except Exception:
+            return _public_error(500, "guard_quick_attach_failed", "Failed to attach live monitor to selected target.")
 
     def _handle_guard_create_pin(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         try:
