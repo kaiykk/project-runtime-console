@@ -261,7 +261,11 @@ def _sample_codex_large_header_multi_agent_jsonl() -> tuple[str, str]:
             "payload": {
                 "type": "function_call_output",
                 "call_id": "call_cx_1",
-                "output": "Exit code: 0\n4 passed in 0.4s",
+                "output": (
+                    "Exit code: 0\n"
+                    + " ".join(f"[step_{i}] {{ok_{i}}}" for i in range(24))
+                    + '\nSummary: {"passed": 4, "status": "ok"}\n'
+                ),
             },
         }),
         json.dumps({
@@ -800,6 +804,7 @@ class Pr4UiAndApiTests(unittest.TestCase):
         )
         self.assertEqual(st_disc, 200)
         self.assertEqual(p_disc["count"], 2)  # Symlink excluded!
+        self.assertEqual(p_disc["provider_counts"], {"codex": 1, "claude_code": 1})
         self._assert_no_host_path_leak(p_disc)
         by_prov = {c["provider"]: c for c in p_disc["candidates"]}
         self.assertEqual(by_prov["codex"]["child_count"], 1)
@@ -873,6 +878,13 @@ class Pr4UiAndApiTests(unittest.TestCase):
         self.assertEqual(len(cli_imp_json["imported"]), 1)
         self.assertEqual(cli_imp_json["imported"][0]["child_files_imported"], 1)
         self._assert_no_host_path_leak(cli_imp_json)
+
+        # 6) Security parity check: >20 non-JSON brackets before an unredacted sensitive JSON MUST still be caught!
+        from packages.importers.canonical import _find_privacy_leaks
+        sens_key = "pass" + "word"
+        probe_secret = " ".join(f"[log_{i}]" for i in range(22)) + f' {{"{sens_key}": "raw_val"}}'
+        leaks = _find_privacy_leaks({"msg": probe_secret})
+        self.assertTrue(any("unredacted_sensitive_field" in x for x in leaks), leaks)
 
     def test_playwright_e2e_v5_four_surfaces_full_regression(self) -> None:
         try:

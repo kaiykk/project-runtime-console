@@ -1872,8 +1872,9 @@ def _find_privacy_leaks(obj: Any, path: str = "$", depth: int = 0, unwrap_layer:
                     leaks.append(f"oversized_unverified_json:{path}")
             else:
                 spans = _find_balanced_json_spans(obj)
-                for sp_idx, (start, end_idx) in enumerate(spans):
-                    if sp_idx >= 16:
+                spans_decoded = 0
+                for start, end_idx in spans:
+                    if spans_decoded >= 16:
                         rem = obj[start:]
                         if _has_unredacted_suspect_json(rem)[0] or _ANY_JSON_KV_RE.search(rem) or '\\"' in rem:
                             leaks.append(f"unverified_excess_json_spans:{path}")
@@ -1883,8 +1884,10 @@ def _find_privacy_leaks(obj: Any, path: str = "$", depth: int = 0, unwrap_layer:
                     except Exception:
                         continue
                     if isinstance(parsed, (dict, list)):
+                        spans_decoded += 1
                         leaks.extend(_find_privacy_leaks(parsed, f"{path}<json@{start}>", depth + 1, 0))
                     elif isinstance(parsed, str):
+                        spans_decoded += 1
                         if unwrap_layer >= 4:
                             leaks.append(f"unverifiable_nested_json_string:{path}<json@{start}>")
                         else:

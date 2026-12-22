@@ -693,13 +693,17 @@ class PrcV1Api:
             with self._discover_lock:
                 self._discovered_candidates = imap
             proj_counts: dict[str, int] = {}
+            prov_counts: dict[str, int] = {"codex": 0, "claude_code": 0}
             for c in candidates:
                 pk = str(c.get("project_id") or "other")
                 proj_counts[pk] = proj_counts.get(pk, 0) + 1
+                pv = str(c.get("provider") or "unknown")
+                prov_counts[pv] = prov_counts.get(pv, 0) + 1
             return 200, {
                 "ok": True,
                 "days": days,
                 "count": len(candidates),
+                "provider_counts": prov_counts,
                 "projects": [{"project_id": k, "count": v} for k, v in sorted(proj_counts.items(), key=lambda kv: (-kv[1], kv[0]))],
                 "candidates": candidates,
             }
@@ -737,7 +741,12 @@ class PrcV1Api:
                 failed.append({"candidate_id": cid, "error": "candidate_import_failed"})
 
         if not imported:
-            return _public_error(400, "discover_import_failed", "Selected sessions could not be imported.")
+            reasons = sorted({str(f.get("error") or "unknown") for f in failed})
+            return _public_error(
+                400,
+                "discover_import_failed",
+                f"Selected sessions could not be imported ({', '.join(reasons) if reasons else 'unknown'}).",
+            )
         return 200, {
             "ok": True,
             "imported_count": len(imported),

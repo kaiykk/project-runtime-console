@@ -1979,6 +1979,7 @@
   const discoverState = {
     candidates: [],
     projects: [],
+    providerCounts: { codex: 0, claude_code: 0 },
     projectFilter: '',
     selectedIds: new Set(),
   };
@@ -2003,8 +2004,17 @@
   function renderDiscoverList() {
     const body = $('discoverModalBody');
     const cands = discoverState.candidates;
+    const pc = discoverState.providerCounts || {};
+    const provBar = `
+      <div class="note" style="margin-top:0;margin-bottom:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <span>已扫描目录：</span>
+        <span class="pill ${pc.codex ? 'blue' : ''}">Codex (${safeInt(pc.codex, '0')})</span>
+        <span class="pill ${pc.claude_code ? 'blue' : ''}">Claude Code (${safeInt(pc.claude_code, '0')})</span>
+        <span class="muted" style="font-size:12px;">若 Claude Code 为 0 表示默认目录近所选天数无新日志；其他工具（Antigravity / DSH / Gemini CLI）可通过手动导入或待接入适配器。</span>
+      </div>`;
+
     if (!cands.length) {
-      body.innerHTML = '<div class="note" style="margin-top:0;">近所选天数内未在默认 Codex / Claude Code 目录发现可用会话；可切换更长天数（如近 14 天）或使用「手动导入」。</div>';
+      body.innerHTML = `${provBar}<div class="note" style="margin-top:0;">近所选天数内未在默认 Codex / Claude Code 目录发现可用会话；可切换更长天数（如近 14 天）或使用「手动导入」。</div>`;
       updateDiscoverFooter();
       return;
     }
@@ -2013,6 +2023,7 @@
       : cands;
 
     body.innerHTML = `
+      ${provBar}
       <div class="discover-proj-strip">
         <button type="button" class="turn-chip ${!discoverState.projectFilter ? 'active' : ''}" data-disc-proj="">全部项目 (${cands.length})</button>
         ${discoverState.projects.map((pr) => `
@@ -2077,6 +2088,7 @@
       const res = await apiPost('/api/v1/discover', { days });
       discoverState.candidates = res.candidates || [];
       discoverState.projects = res.projects || [];
+      discoverState.providerCounts = res.provider_counts || { codex: 0, claude_code: 0 };
       renderDiscoverList();
     } catch (err) {
       body.innerHTML = `<div class="pill fail" style="white-space:normal;padding:10px;">扫描失败：${esc(err.message)}</div>`;
