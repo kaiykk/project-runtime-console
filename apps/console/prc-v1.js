@@ -1,0 +1,1979 @@
+/* PRC v1 Unified 4-Surface Frontend (1:1 Frozen v5 Visual + PRC/FIELD 3-Column, 100% Real /api/v1/*) */
+(() => {
+  'use strict';
+
+  const state = {
+    csrfNonce: '',
+    repoConfigured: false,
+    repoLabel: null,
+    sources: [],
+    currentSurface: 'work',
+    bundle: null,
+    evolve: null,
+    lastDreamCycle: null,
+    modalCopyText: '',
+    nav: {
+      source_id: null,
+      run_id: null,
+      event_id: null,
+      turn_occurrence_id: null,
+      work: { stage_id: null, filter_mode: 'all' },
+      agents: { agent_id: null, scene: 'map', search: '', zoom: 0.9, pan_x: 20, pan_y: 12, fitted: false },
+      trace: {
+        selected_event_id: null,
+        scroll_top: 0,
+        agent_filter: '',
+        errors_only: false,
+        turn_key: '',
+        stage_event_ids: null,
+        stage_label: null,
+        disambig_note: null,
+      },
+      evolve: { tab: 'pending', proposal_hash: null, drawer_open: false, drawer_kind: null },
+    },
+    navStack: [],
+  };
+
+  let runLoadSeq = 0;
+  let runAbortCtrl = null;
+  let eventModalSeq = 0;
+  let eventAbortCtrl = null;
+  let activeDragCleanup = null;
+  let toastTimer = null;
+
+  // Expose serializable Spec §2.2 navigation frame for E2E & diagnostics
+  window.__PRC_STATE__ = () => ({
+    surface: state.currentSurface,
+    nav: JSON.parse(JSON.stringify(state.nav)),
+    navStackDepth: state.navStack.length,
+    sourcesCount: state.sources.length,
+  });
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+  }
+
+  function safeInt(v, fallback = '-') {
+    return Number.isInteger(v) ? String(v) : fallback;
+  }
+
+  function excerpt(s, n = 110) {
+    const x = String(s ?? '').replace(/\s+/g, ' ').trim();
+    return x.length > n ? `${x.slice(0, n)}…` : x;
+  }
+
+  function isEvalBadgeVerified(badge) {
+    return Boolean(
+      badge &&
+      typeof badge === 'object' &&
+      badge.l1_gate === 'PASSED' &&
+      badge.verbatim_anchored === true &&
+      badge.target_whitelisted === true &&
+      badge.provenance_verified === true
+    );
+  }
+
+  function showToast(msg, kind = 'ok') {
+    const area = $('toastArea');
+    clearTimeout(toastTimer);
+    area.className = `toast-banner ${kind}`;
+    area.innerHTML = `<span>${esc(msg)}</span><button type="button" class="toast-close" id="dismissToastBtn">关闭</button>`;
+    const dismiss = () => {
+      clearTimeout(toastTimer);
+      area.className = 'toast-banner hidden';
+      area.innerHTML = '';
+    };
+    $('dismissToastBtn').onclick = dismiss;
+    if (kind === 'ok') {
+      toastTimer = setTimeout(dismiss, 4500);
+    }
+  }
+
+  async function apiGet(url, { signal } = {}) {
+    const resp = await fetch(url, { credentials: 'same-origin', cache: 'no-store', signal });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw Object.assign(new Error(data.message || data.error || `HTTP ${resp.status}`), {
+        status: resp.status,
+        data,
+      });
+    }
+    return data;
+  }
+
+  async function apiPost(url, payload) {
+    const resp = await fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-PRC-CSRF': state.csrfNonce,
+      },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw Object.assign(new Error(data.message || data.error || `HTTP ${resp.status}`), {
+        status: resp.status,
+        data,
+      });
+    }
+    return data;
+  }
+
+  function captureCurrentScroll() {
+    if (state.currentSurface === 'trace') {
+      state.nav.trace.scroll_top = Math.max(0, Math.round(window.scrollY || document.documentElement.scrollTop || 0));
+    }
+  }
+
+  // ---------- Spec §2.2 Unified Cross-Surface Navigation ----------
+  function pushReturnFrame(label) {
+    captureCurrentScroll();
+    state.navStack.push({
+      surface: state.currentSurface,
+      label,
+      nav: JSON.parse(JSON.stringify(state.nav)),
+    });
+    renderReturnBar();
+  }
+
+  async function popReturnFrame() {
+    if (!state.navStack.length) return;
+    const prev = state.navStack[state.navStack.length - 1];
+    const needReload = prev.nav.source_id && prev.nav.source_id !== state.nav.source_id;
+    if (needReload) {
+      const ok = await loadRun(prev.nav.source_id, { keepNav: true });
+      if (!ok) return;
+    }
+    state.navStack.pop();
+    state.nav = prev.nav;
+    state.currentSurface = prev.surface;
+    syncHeader();
+    renderReturnBar();
+    renderSurface({ restoreScroll: state.currentSurface === 'trace', skipAutoFit: true });
+    if (state.currentSurface === 'evolve' && state.nav.evolve.drawer_open && state.nav.evolve.proposal_hash) {
+      openEvolveDrawer(state.nav.evolve.drawer_kind || 'proposal', state.nav.evolve.proposal_hash);
+    } else {
+      closeEvolveDrawer(false);
+    }
+  }
+
+  function renderReturnBar() {
+    const bar = $('returnBar');
+    if (!state.navStack.length) {
+      bar.classList.add('hidden');
+      return;
+    }
+    const top = state.navStack[state.navStack.length - 1];
+    bar.classList.remove('hidden');
+    $('returnBtn').textContent = `← 返回 ${top.label}`;
+    const meta = [];
+    if (top.surface === 'agents') {
+      meta.push(`保留视口 ${Math.round((top.nav.agents?.zoom || 1) * 100)}% · 平移 (${safeInt(top.nav.agents?.pan_x, '0')}, ${safeInt(top.nav.agents?.pan_y, '0')})`);
+    }
+    if (top.surface === 'evolve' && top.nav.evolve?.drawer_open) {
+      meta.push(`保留规则抽屉 (${String(top.nav.evolve.proposal_hash || '').slice(0, 10)})`);
+    }
+    if (top.surface === 'work' && top.nav.work?.stage_id) {
+      meta.push(`保留阶段 ${top.nav.work.stage_id}`);
+    }
+    if (top.surface === 'trace') {
+      meta.push(`保留 Trace 筛选与滚动 (${safeInt(top.nav.trace?.scroll_top, '0')}px)`);
+    }
+    $('returnMeta').textContent = meta.join(' · ');
+  }
+
+  async function jumpToTrace({
+    sourceId = null,
+    eventId = null,
+    agentId = '',
+    turnOcc = '',
+    stageEventIds = null,
+    stageLabel = null,
+    disambigNote = null,
+    fromLabel = '上一视图',
+  }) {
+    captureCurrentScroll();
+    const frameSnapshot = {
+      surface: state.currentSurface,
+      label: fromLabel,
+      nav: JSON.parse(JSON.stringify(state.nav)),
+    };
+    if (sourceId && sourceId !== state.nav.source_id) {
+      const ok = await loadRun(sourceId, { keepNav: true });
+      if (!ok) return;
+    }
+    state.navStack.push(frameSnapshot);
+    renderReturnBar();
+    closeEvolveDrawer(false);
+
+    state.nav.trace.agent_filter = agentId || '';
+    state.nav.trace.errors_only = false;
+    state.nav.trace.turn_key = turnOcc || '';
+    state.nav.trace.stage_event_ids = Array.isArray(stageEventIds) && stageEventIds.length ? [...stageEventIds] : null;
+    state.nav.trace.stage_label = stageLabel || null;
+    state.nav.trace.disambig_note = disambigNote || null;
+    state.nav.trace.scroll_top = 0;
+
+    state.nav.event_id = eventId || null;
+    state.nav.trace.selected_event_id = eventId || null;
+    state.nav.turn_occurrence_id = turnOcc || null;
+    state.currentSurface = 'trace';
+    syncHeader();
+    renderSurface({ scrollToSelectedTrace: Boolean(eventId) });
+  }
+
+  async function jumpToAgents({ sourceId = null, agentId = null, fromLabel = '上一视图' }) {
+    captureCurrentScroll();
+    const frameSnapshot = {
+      surface: state.currentSurface,
+      label: fromLabel,
+      nav: JSON.parse(JSON.stringify(state.nav)),
+    };
+    if (sourceId && sourceId !== state.nav.source_id) {
+      const ok = await loadRun(sourceId, { keepNav: true });
+      if (!ok) return;
+    }
+    state.navStack.push(frameSnapshot);
+    renderReturnBar();
+    closeEvolveDrawer(false);
+    if (agentId) state.nav.agents.agent_id = agentId;
+    state.nav.agents.scene = 'map';
+    state.currentSurface = 'agents';
+    syncHeader();
+    renderSurface();
+  }
+
+  async function jumpToWork({ sourceId = null, stageId = null, eventId = null, line = null, fromLabel = '上一视图' }) {
+    captureCurrentScroll();
+    const frameSnapshot = {
+      surface: state.currentSurface,
+      label: fromLabel,
+      nav: JSON.parse(JSON.stringify(state.nav)),
+    };
+    if (sourceId && sourceId !== state.nav.source_id) {
+      const ok = await loadRun(sourceId, { keepNav: true });
+      if (!ok) return;
+    }
+    state.navStack.push(frameSnapshot);
+    renderReturnBar();
+    closeEvolveDrawer(false);
+    const stages = state.bundle?.work?.stages || [];
+    let targetStageId = stageId;
+    if (!targetStageId && eventId) {
+      const m = stages.find((s) => Array.isArray(s.event_ids) && s.event_ids.includes(eventId));
+      if (m) targetStageId = m.stage_id;
+    }
+    if (!targetStageId && Number.isInteger(line)) {
+      const m = stages.find((s) => Number.isInteger(s.line_start) && Number.isInteger(s.line_end) && line >= s.line_start && line <= s.line_end);
+      if (m) targetStageId = m.stage_id;
+    }
+    if (targetStageId) {
+      state.nav.work.stage_id = targetStageId;
+      state.nav.work.filter_mode = 'all';
+    }
+    state.currentSurface = 'work';
+    syncHeader();
+    renderSurface();
+  }
+
+  async function jumpToEvolveProposal(proposalHash, fromLabel = 'Work 流程图') {
+    pushReturnFrame(fromLabel);
+    state.currentSurface = 'evolve';
+    state.nav.evolve.tab = 'pending';
+    syncHeader();
+    await loadEvolve().catch(() => {});
+    renderSurface();
+    if (proposalHash) openEvolveDrawer('proposal', proposalHash);
+  }
+
+  // ---------- Race-Safe Data Loading ----------
+  async function bootstrap(preferredSourceId = null) {
+    const boot = await apiGet('/api/v1/bootstrap');
+    state.csrfNonce = boot.csrf_nonce || '';
+    state.repoConfigured = Boolean(boot.repo_configured);
+    state.repoLabel = boot.repo_label || null;
+    state.sources = boot.sources || [];
+    updatePendingBadge(boot.evolve_summary?.pending_count || 0);
+    renderRunPicker();
+
+    const targetSid = preferredSourceId || state.nav.source_id || (state.sources[0]?.source_id || null);
+    if (targetSid && state.sources.some((s) => s.source_id === targetSid)) {
+      await loadRun(targetSid);
+    } else {
+      state.bundle = null;
+      state.nav.source_id = null;
+      state.nav.run_id = null;
+    }
+    await loadEvolve();
+    syncHeader();
+    renderSurface();
+  }
+
+  function invalidateEventModal() {
+    eventModalSeq += 1;
+    if (eventAbortCtrl) {
+      eventAbortCtrl.abort();
+      eventAbortCtrl = null;
+    }
+    state.modalCopyText = '';
+    const backdrop = $('eventModalBackdrop');
+    if (backdrop) backdrop.classList.add('hidden');
+  }
+
+  async function loadRun(sourceId, { keepNav = false } = {}) {
+    invalidateEventModal();
+    const seq = ++runLoadSeq;
+    if (runAbortCtrl) runAbortCtrl.abort();
+    runAbortCtrl = new AbortController();
+    const { signal } = runAbortCtrl;
+
+    try {
+      const data = await apiGet(`/api/v1/runs/${encodeURIComponent(sourceId)}/projection`, { signal });
+      if (seq !== runLoadSeq) return false;
+      state.bundle = data;
+      state.nav.source_id = sourceId;
+      state.nav.run_id = data.run_id || null;
+      if (!keepNav) {
+        const stages = data.work?.stages || [];
+        const pivotSt = stages.find((s) => s.move === 'pivot');
+        state.nav.work.stage_id = pivotSt ? pivotSt.stage_id : (stages[0]?.stage_id || null);
+        state.nav.work.filter_mode = 'all';
+        state.nav.agents = {
+          agent_id: data.agents?.agents?.[0]?.agent_id || '__root__',
+          scene: 'map',
+          search: '',
+          zoom: 0.9,
+          pan_x: 20,
+          pan_y: 12,
+          fitted: false,
+        };
+        state.nav.event_id = null;
+        state.nav.turn_occurrence_id = null;
+        state.nav.trace = {
+          selected_event_id: null,
+          scroll_top: 0,
+          agent_filter: '',
+          errors_only: false,
+          turn_key: '',
+          stage_event_ids: null,
+          stage_label: null,
+          disambig_note: null,
+        };
+      }
+      const sel = $('runSelect');
+      if (sel && sel.value !== sourceId) sel.value = sourceId;
+      return true;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return false;
+      if (seq !== runLoadSeq) return false;
+      const sel = $('runSelect');
+      if (sel) sel.value = state.nav.source_id || '';
+      showToast(`加载运行投影失败：${err.message}`, 'err');
+      return false;
+    }
+  }
+
+  async function loadEvolve() {
+    state.evolve = await apiGet('/api/v1/evolve');
+    updatePendingBadge(state.evolve.pending_proposals?.length || 0);
+  }
+
+  function updatePendingBadge(n) {
+    const b = $('evolvePendingBadge');
+    b.textContent = String(n);
+    b.classList.toggle('has-pending', n > 0);
+  }
+
+  function renderRunPicker() {
+    const sel = $('runSelect');
+    if (!state.sources.length) {
+      sel.innerHTML = '<option value="">暂无已注册运行记录</option>';
+      sel.disabled = true;
+      return;
+    }
+    sel.disabled = false;
+    sel.innerHTML = state.sources.map((s) => {
+      const proj = s.project_id ? `${s.project_id} · ` : '';
+      return `<option value="${esc(s.source_id)}">${esc(proj)}${esc(s.provider)} · ${esc(s.run_id)} (${safeInt(s.event_count, '0')})</option>`;
+    }).join('');
+    if (state.nav.source_id) sel.value = state.nav.source_id;
+  }
+
+  function syncHeader() {
+    document.querySelectorAll('.stab').forEach((btn) => {
+      const on = btn.dataset.surface === state.currentSurface;
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-selected', String(on));
+    });
+  }
+
+  // ---------- Render Dispatcher ----------
+  function renderSurface(opts = {}) {
+    if (activeDragCleanup) {
+      activeDragCleanup();
+      activeDragCleanup = null;
+    }
+    const root = $('surfaceRoot');
+    if (state.currentSurface === 'evolve') {
+      renderEvolve(root);
+      return;
+    }
+    if (!state.sources.length || !state.bundle) {
+      renderEmptyOnboarding(root);
+      return;
+    }
+    if (state.currentSurface === 'work') renderWork(root);
+    else if (state.currentSurface === 'agents') renderAgents(root, opts);
+    else if (state.currentSurface === 'trace') renderTrace(root, opts);
+  }
+
+  // ---------- Honest Empty Onboarding ----------
+  function renderEmptyOnboarding(root) {
+    root.innerHTML = `
+      <main class="work-page">
+        <div class="empty-shell" id="emptyOnboarding">
+          <h1 class="empty-title">暂无已注册的运行轨迹</h1>
+          <p class="empty-lead">PRC 默认不扫描本机隐私会话目录。选择下面任一显式采集方式接入首条运行后，1. Work / 2. Agents / 3. Trace / 4. Evolve 四面将立即基于真实规范事件工作。</p>
+          <div class="onboard-cols">
+            <div class="onboard-col">
+              <h3>方式一 · Pi 1.10+ 轻量扩展实时录制</h3>
+              <p>在你希望追踪的项目里按需挂载扩展，自动落盘规范 <code class="mono">prc.events.v1</code> 并实时剥离隐藏思考与凭据。</p>
+              <div class="cmd-snippet">pi -e extensions/prc-pi/index.ts</div>
+            </div>
+            <div class="onboard-col">
+              <h3>方式二 · 手动上传历史会话日志</h3>
+              <p>支持 Claude Code（含子代理日志）、Codex rollout 与 TraceVista 导出文件；加密或缺失内容诚实标记，绝不编造。</p>
+              <button type="button" class="btn-primary" id="emptyImportBtn">上传首份历史日志</button>
+            </div>
+          </div>
+        </div>
+      </main>
+    `;
+    $('emptyImportBtn').onclick = openImportModal;
+  }
+
+  // ---------- Surface 1: Work (Frozen v5 SVG Flowchart + Accordion Story Rail) ----------
+  function resolveDriftRecords(bundle, drift) {
+    const records = bundle.trace?.records || [];
+    if (!drift || drift.verdict !== 'DRIFT') return [];
+    if (drift.anchor_event_id) {
+      const exact = records.filter((r) => r.event_id === drift.anchor_event_id);
+      if (exact.length) return exact;
+    }
+    const onLine = records.filter((r) => r.evidence?.line === drift.anchor_line);
+    if (onLine.length <= 1) return onLine;
+    const quote = String(drift.anchor_quote || '').trim();
+    const field = String(drift.anchor_field || '').trim();
+    const wantsFailure = String(drift.drift_type || '').toLowerCase().includes('failure') || String(drift.drift_type || '').toLowerCase().includes('loop');
+
+    const matchesFieldType = (r) => {
+      if (!field) return true;
+      if (field === 'result_text') return r.type === 'tool_end' || r.type === 'subagent_result';
+      if (field === 'text') return r.type === 'user_input' || r.type === 'assistant_message';
+      if (field === 'dispatch_prompt') return r.type === 'subagent_dispatch';
+      return r.snippet_field === field || (Array.isArray(r.evidence?.verbatim_fields) && r.evidence.verbatim_fields.includes(field));
+    };
+
+    const matchesQuote = (r) => {
+      if (!quote) return true;
+      if (typeof r.snippet !== 'string' || !r.snippet) return false;
+      const snipClean = r.snippet.endsWith('…') ? r.snippet.slice(0, -1) : r.snippet;
+      return r.snippet.includes(quote) || (snipClean.length >= 20 && quote.startsWith(snipClean));
+    };
+
+    let narrowed = onLine.filter((r) => matchesFieldType(r) && matchesQuote(r));
+    if (wantsFailure && narrowed.length > 1) {
+      const errOnly = narrowed.filter((r) => r.is_error === true);
+      if (errOnly.length) narrowed = errOnly;
+    }
+    return narrowed.length ? narrowed : onLine;
+  }
+
+  function renderWorkSvg(stages, selStageId, drift, filterPivots) {
+    const visible = [];
+    if (!filterPivots) {
+      stages.forEach((st, i) => visible.push({ type: 'stage', st, idx: i }));
+    } else {
+      let buf = 0;
+      stages.forEach((st, i) => {
+        if (st.move === 'pivot' || st.error_count > 0) {
+          if (buf > 0) { visible.push({ type: 'fold', count: buf }); buf = 0; }
+          visible.push({ type: 'stage', st, idx: i });
+        } else {
+          buf += 1;
+        }
+      });
+      if (buf > 0) visible.push({ type: 'fold', count: buf });
+    }
+
+    if (!visible.some((v) => v.type === 'stage')) return '';
+
+    const pastels = ['#f4e4dc', '#e1efe2', '#e1ebf7', '#ece4f6', '#f4ebd9'];
+    const kindLabels = { request: '目标', action: '执行', subagent_wave: '子代理波次', outcome: '输出', followup: '追问' };
+    const nodeW = 204, foldW = 116, gap = 42, padX = 18, yMain = 22, nodeH = 62;
+    let curX = padX;
+    const pos = new Map();
+    const items = visible.map((v) => {
+      const w = v.type === 'fold' ? foldW : nodeW;
+      const x = curX;
+      curX += w + gap;
+      if (v.type === 'stage') pos.set(v.idx, { x, y: yMain, w, h: nodeH });
+      return { ...v, x, w };
+    });
+
+    const pivotIdx = stages.findIndex((s) => s.move === 'pivot');
+    const hasReworkEdge = drift?.verdict === 'DRIFT' && pivotIdx > 0 && pos.has(pivotIdx) && pos.has(pivotIdx - 1);
+    const totalW = Math.max(660, curX - gap + padX);
+    const totalH = yMain + nodeH + (hasReworkEdge ? 64 : 24);
+
+    const out = [];
+    out.push(`<svg viewBox="0 0 ${totalW} ${totalH}" width="100%" style="max-width:${totalW}px;height:auto;display:block;overflow:visible">`);
+    out.push(`<defs>
+      <marker id="w-ok" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M0 1 L7 4 L0 7 z" fill="#b8b5aa"/></marker>
+      <marker id="w-drift" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M0 1 L7 4 L0 7 z" fill="#cf2d56"/></marker>
+    </defs>`);
+
+    for (let i = 0; i < items.length - 1; i++) {
+      const a = items[i], b = items[i + 1];
+      out.push(`<line x1="${a.x + a.w + 2}" y1="${yMain + nodeH / 2}" x2="${b.x - 5}" y2="${yMain + nodeH / 2}" stroke="#c8c5ba" stroke-width="1.4" marker-end="url(#w-ok)"/>`);
+    }
+
+    if (hasReworkEdge) {
+      const fp = pos.get(pivotIdx), tp = pos.get(pivotIdx - 1);
+      const fx = fp.x + fp.w / 2, tx = tp.x + tp.w / 2, sy = fp.y + fp.h + 2, ay = fp.y + fp.h + 38;
+      const rwLabel = excerpt(drift.drift_type ? `漂移拐点 · ${drift.drift_type}` : '检测到漂移与返工', 36);
+      out.push(`<path d="M ${fx} ${sy} C ${fx} ${ay}, ${tx} ${ay}, ${tx} ${sy + 4}" fill="none" stroke="#cf2d56" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#w-drift)"/>`);
+      out.push(`<text x="${(fx + tx) / 2}" y="${ay + 15}" text-anchor="middle" font-size="11.5" font-weight="500" fill="#cf2d56">${esc(rwLabel)}</text>`);
+    }
+
+    items.forEach((it) => {
+      if (it.type === 'fold') {
+        const fy = yMain + 15;
+        out.push(`<g data-unfold="1" style="cursor:pointer"><rect x="${it.x}" y="${fy}" width="${it.w}" height="32" rx="16" fill="#fafaf7" stroke="#d8d6ce" stroke-width="1" stroke-dasharray="3 2"/><text x="${it.x + it.w / 2}" y="${fy + 20}" text-anchor="middle" font-size="11.5" fill="#6e6c63">+${safeInt(it.count, '0')} 常规阶段</text></g>`);
+      } else {
+        const st = it.st;
+        const isDrift = st.move === 'pivot';
+        const isSel = st.stage_id === selStageId;
+        const bg = isDrift ? '#fceef2' : pastels[it.idx % pastels.length];
+        const stroke = isSel ? '#22231e' : (isDrift ? '#eab0c0' : '#dddad0');
+        const sw = isSel ? 2 : 1;
+        const label = `${safeInt(st.order)}. ${excerpt(st.title, 15)}`;
+        const sub = `${kindLabels[st.kind] || st.kind} · L${safeInt(st.line_start)}–L${safeInt(st.line_end)}${st.error_count ? ` · ${safeInt(st.error_count, '0')} 错` : ''}`;
+        out.push(`<g data-stage-id="${esc(st.stage_id)}" style="cursor:pointer">
+          <rect x="${it.x}" y="${yMain}" width="${it.w}" height="${nodeH}" rx="10" fill="${bg}" stroke="${stroke}" stroke-width="${sw}"/>
+          <text x="${it.x + it.w / 2}" y="${yMain + 25}" text-anchor="middle" font-size="13" font-weight="600" fill="${isDrift ? '#9c1b3d' : '#22231e'}">${esc(label)}</text>
+          <text x="${it.x + it.w / 2}" y="${yMain + 45}" text-anchor="middle" font-size="11" fill="${isDrift ? '#b43254' : '#6e6c63'}">${esc(sub)}</text>
+        </g>`);
+      }
+    });
+    out.push('</svg>');
+    return out.join('');
+  }
+
+  function renderWork(root) {
+    const b = state.bundle;
+    const w = b.work;
+    const d = w.drift || {};
+    const stages = w.stages || [];
+    const filterPivots = state.nav.work.filter_mode === 'pivots';
+    const ag = b.agents || {};
+    const agentsById = new Map((ag.agents || []).map((a) => [a.agent_id, a]));
+    const selStage = stages.find((s) => s.stage_id === state.nav.work.stage_id) || stages[0] || null;
+    if (selStage) state.nav.work.stage_id = selStage.stage_id;
+
+    // Check if any pending Evolve proposal references the current run/source
+    const pendingProposals = state.evolve?.pending_proposals || [];
+    const linkedProposal = pendingProposals.find((p) =>
+      (p.evidence_refs || []).some((ref) => ref.source_id === state.nav.source_id || ref.run_id === state.nav.run_id)
+    ) || null;
+
+    const verdictPill = d.verdict === 'DRIFT'
+      ? '<span class="pill fail">检测到漂移</span>'
+      : (d.verdict === 'NO_DRIFT' ? '<span class="pill ok">无漂移</span>' : '<span class="pill amber">证据不足</span>');
+    const statusPill = w.outcome?.aborted
+      ? '<span class="pill amber">已中断</span>'
+      : `<span class="pill">${esc(w.run_status)}</span>`;
+
+    const svgHtml = stages.length ? renderWorkSvg(stages, selStage?.stage_id, d, filterPivots) : '';
+    const agentCountLabel = ag.mode === 'multi_agent'
+      ? `看全部 ${(ag.agents || []).length} 个子 Agent 空间分工 →`
+      : '查看单 Agent 4 段取证 →';
+
+    root.innerHTML = `
+      <main class="work-page">
+        <div class="work-head">
+          <div>
+            <h1>${esc(w.initial_goal)}</h1>
+            <p class="work-journey">${esc(d.summary || '基于规范事件投影自动分段，点击任一阶段展开本波子 Agent 与 Trace 证据。')}</p>
+            <div class="work-meta-pills">
+              ${verdictPill}
+              ${statusPill}
+              <span class="pill">结果核验：${w.outcome?.verified_outcome ? '已独立复验' : '未独立复验'}</span>
+              <span class="pill blue">${esc(b.source?.provider || 'unknown')} · ${safeInt(b.trace?.record_count, '0')} 事件 → ${stages.length} 阶段</span>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button type="button" class="btn ${filterPivots ? 'active' : ''}" id="togglePivotFilterBtn">
+              <span class="dot ${filterPivots ? 'fail' : ''}"></span>
+              ${filterPivots ? '已折叠常规阶段 · 显示全部' : '只看跑偏与拐点'}
+            </button>
+            <button type="button" class="btn" id="workToAgentsBtn">${esc(agentCountLabel)}</button>
+            <button type="button" class="btn" id="workToTraceBtn">完整 Trace →</button>
+          </div>
+        </div>
+
+        <section class="flow-card">
+          ${stages.length === 0 ? `
+            <div class="drift-callout neutral" id="workInsufficientNotice">
+              <strong>证据不足（0 有效阶段）</strong>
+              <div class="muted" style="margin-top:4px;font-size:13px;">该运行仅包含元数据或无实质执行事件，PRC 拒绝编造阶段与成功结论。</div>
+            </div>
+          ` : (!svgHtml ? `
+            <div class="drift-callout neutral" id="workNoPivotMatch">
+              <div class="drift-callout-top">
+                <strong>当前运行无匹配漂移或拐点</strong>
+                <button type="button" class="btn" data-unfold="1">显示全部 ${stages.length} 个阶段</button>
+              </div>
+              <div class="muted" style="margin-top:4px;font-size:13px;">未观测到被判定为 pivot 或包含工具报错的阶段。</div>
+            </div>
+          ` : `
+            <div class="flow-scroll" id="workTimeline">${svgHtml}</div>
+          `)}
+
+          ${d.verdict === 'DRIFT' && d.anchor_quote ? `
+            <div class="drift-callout" id="workDriftAnchor">
+              <div class="drift-callout-top">
+                <strong>逐字漂移证据（L1 核验=${d.anchor_verified ? '通过' : '未通过'} · ${esc(d.source)}）</strong>
+                <button type="button" class="link-accent" id="jumpDriftTraceBtn">在 Trace 定位 L${safeInt(d.anchor_line)} →</button>
+              </div>
+              <div class="muted mono" style="font-size:11.5px;margin-top:4px;">pivot_line=L${safeInt(d.pivot_line ?? d.anchor_line)} · anchor=L${safeInt(d.anchor_line)}.${esc(d.anchor_field)}</div>
+              <pre class="drift-quote-pre">${esc(d.anchor_quote)}</pre>
+            </div>
+          ` : ''}
+
+          <div class="flow-foot">
+            <div class="legend">
+              <span class="leg"><span class="swatch drift"></span>跑偏 / 拐点阶段</span>
+              <span class="leg">点击阶段节点展开故事线与本波子 Agent，一键下钻 4 段取证</span>
+            </div>
+            ${linkedProposal ? `<button type="button" class="btn-primary" id="workToEvolveBtn" data-jump-evolve="${esc(linkedProposal.proposal_hash)}">该摩擦已进入 Dreaming 提案 · 去 Evolve 拍板 →</button>` : ''}
+          </div>
+        </section>
+
+        ${stages.length ? `
+          <div class="story-bar">
+            <span>阶段故事线（点选单阶段展开，点击子 Agent 卡片直跳 2. Agents 内部取证）</span>
+            <span>当前选中：第 ${selStage ? safeInt(selStage.order) : '-'} 阶段 · ${esc(selStage?.title || '')}</span>
+          </div>
+          <div class="story-sheet" id="workStorySheet">
+            ${stages.map((st) => {
+              const open = selStage && st.stage_id === selStage.stage_id;
+              const isDrift = st.move === 'pivot';
+              const stageAgents = (st.agent_ids || []).map((aid) => agentsById.get(aid)).filter(Boolean);
+              const moveText = isDrift ? '跑偏 · 拐点' : (st.error_count ? `${safeInt(st.error_count, '0')} 处报错` : `L${safeInt(st.line_start)}–L${safeInt(st.line_end)}`);
+              return `
+                <div class="story-row ${open ? 'open' : ''} ${isDrift ? 'drift' : ''}">
+                  <button type="button" class="story-btn" data-stage-id="${esc(st.stage_id)}" aria-expanded="${open ? 'true' : 'false'}">
+                    <span class="s-num">${safeInt(st.order)}</span>
+                    <span><span class="s-title">${esc(st.title)}</span><span class="s-take">${safeInt(st.event_count, '0')} 条记录${st.file_paths?.length ? ` · 改动 ${st.file_paths.length} 文件` : ''}</span></span>
+                    <span class="s-move ${isDrift ? 'drift' : ''}">${esc(moveText)}</span>
+                  </button>
+                  ${open ? `
+                    <div class="story-detail" id="workStageDetail">
+                      <div class="story-meta">
+                        <div>Turn 槽位：<span class="mono">${esc((st.turn_occurrence_ids || []).join(', ') || '无')}</span></div>
+                        <div>涉及文件：<span class="mono">${esc((st.file_paths || []).join(', ') || '无文件改动')}</span></div>
+                      </div>
+                      <div class="story-actions">
+                        <button type="button" class="btn" id="stageToTraceBtn">查看本阶段 Trace 记录 (${(st.event_ids || []).length}) →</button>
+                      </div>
+                      ${stageAgents.length ? `
+                        <div class="agent-chips">
+                          ${stageAgents.map((a) => {
+                            const st2 = a.inspector?.stage_02_observed_actions || {};
+                            const preview = a.inspector?.stage_01_dispatch?.dispatch_prompt || a.inspector?.stage_03_outcome?.last_agent_message || '';
+                            return `
+                              <button type="button" class="a-chip" data-jump-agent="${esc(a.agent_id)}">
+                                <div class="a-chip-top">
+                                  <strong class="mono">${esc(a.agent_id)}</strong>
+                                  ${st2.failed_commands > 0 ? `<span class="pill fail">${safeInt(st2.failed_commands, '0')} 次报错</span>` : `<span class="pill blue">${safeInt(st2.commands, '0')} 命令</span>`}
+                                </div>
+                                <div class="a-chip-path">${esc(a.dispatch_intent)} · auth=${esc(a.authorization_boundary)}</div>
+                                <div class="a-chip-quote">${esc(preview || '派发正文缺失/加密，进入 Agents 核对 4 段原生取证。')}</div>
+                                <div class="a-chip-go">进入 Agents 展开 4 段原生取证 →</div>
+                              </button>`;
+                          }).join('')}
+                        </div>
+                      ` : ''}
+                    </div>
+                  ` : ''}
+                </div>`;
+            }).join('')}
+          </div>
+        ` : ''}
+      </main>
+    `;
+
+    $('togglePivotFilterBtn').onclick = () => {
+      state.nav.work.filter_mode = filterPivots ? 'all' : 'pivots';
+      renderSurface();
+    };
+    $('workToAgentsBtn').onclick = () => jumpToAgents({ fromLabel: 'Work 流程图' });
+    $('workToTraceBtn').onclick = () => jumpToTrace({ fromLabel: 'Work 流程图' });
+    if ($('workToEvolveBtn') && linkedProposal) {
+      $('workToEvolveBtn').onclick = () => jumpToEvolveProposal(linkedProposal.proposal_hash, 'Work 流程图');
+    }
+    if ($('jumpDriftTraceBtn')) {
+      $('jumpDriftTraceBtn').onclick = () => {
+        const matches = resolveDriftRecords(b, d);
+        if (matches.length === 1) {
+          const rec = matches[0];
+          jumpToTrace({
+            eventId: rec.event_id,
+            agentId: rec.agent_id || '',
+            stageEventIds: [rec.event_id],
+            stageLabel: `漂移锚点 L${safeInt(d.anchor_line)}`,
+            fromLabel: 'Work 漂移拐点',
+          });
+        } else if (matches.length > 1) {
+          jumpToTrace({
+            eventId: null,
+            stageEventIds: matches.map((m) => m.event_id),
+            stageLabel: `漂移锚点 L${safeInt(d.anchor_line)} (${matches.length} 候选)`,
+            disambigNote: `行 L${safeInt(d.anchor_line)} 存在 ${matches.length} 条记录，因存在歧义未预选单条，请核对下方全部候选事件。`,
+            fromLabel: 'Work 漂移拐点',
+          });
+        } else {
+          showToast('未在当前 Trace 中定位到唯一锚点记录，请直接核对完整 Trace。', 'err');
+        }
+      };
+    }
+    if ($('stageToTraceBtn') && selStage) {
+      $('stageToTraceBtn').onclick = () => jumpToTrace({
+        eventId: selStage.event_ids?.[0] || null,
+        stageEventIds: selStage.event_ids || null,
+        stageLabel: `Work 阶段 ${safeInt(selStage.order)}`,
+        fromLabel: `Work 阶段 ${safeInt(selStage.order)}`,
+      });
+    }
+    root.querySelectorAll('[data-stage-id]').forEach((el) => {
+      el.onclick = () => {
+        state.nav.work.stage_id = el.dataset.stageId;
+        renderSurface();
+      };
+    });
+    root.querySelectorAll('[data-unfold]').forEach((el) => {
+      el.onclick = () => {
+        state.nav.work.filter_mode = 'all';
+        renderSurface();
+      };
+    });
+    root.querySelectorAll('[data-jump-agent]').forEach((btn) => {
+      btn.onclick = () => jumpToAgents({ agentId: btn.dataset.jumpAgent, fromLabel: 'Work 阶段' });
+    });
+  }
+
+  // ---------- Surface 2: Agents (Frozen v5 3-Column PRC / FIELD + Single-Agent Honest Mode) ----------
+  function zoneDotClass(z) {
+    if (z.is_unclassified) return 'unclassified';
+    const k = String(z.zone_id || '').toLowerCase();
+    if (k.includes('research') || k.includes('read')) return 'research';
+    if (k.includes('audit') || k.includes('review')) return 'audit';
+    return 'delivery';
+  }
+
+  function renderAgents(root, { skipAutoFit = false } = {}) {
+    const b = state.bundle;
+    const ag = b.agents;
+    const allRecs = b.trace?.records || [];
+
+    // Honest Single-Agent Mode (`agents=[]`) using v5 colored forensic blocks
+    if (ag.mode === 'single_agent') {
+      const s = ag.single_agent_inspector;
+      const devPill = s.deviation !== 'NONE'
+        ? `<span class="pill fail">${esc(s.deviation)}</span>`
+        : '<span class="pill ok">未观测到确定性偏离</span>';
+      const failedCmds = allRecs.filter((r) => r.type === 'tool_end' && r.is_error === true);
+
+      root.innerHTML = `
+        <main class="work-page">
+          <div class="work-head">
+            <div>
+              <h1>Agents · 单代理运行</h1>
+              <p class="work-journey">该运行未观测到子代理派发，原生 <code class="mono">agents=[]</code> 保持空数组诚实语义；下方展示单 Agent 4 段式原生取证链路。</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span class="pill blue">mode: single_agent</span>
+              ${devPill}
+            </div>
+          </div>
+
+          <section class="single-agent-card" id="singleAgentPanel">
+            <div class="iblock">
+              <h3><span>01 · 用户请求与授权边界</span><span class="pill blue">auth=${esc(s.stage_01_request_and_constraints.authorization_boundary)}</span></h3>
+              <div class="quote">${esc(s.stage_01_request_and_constraints.request?.text || '未记录初始用户输入')}</div>
+            </div>
+            <div class="iblock">
+              <h3><span>02 · 实际观测动作</span><span class="pill blue">命令 ${safeInt(s.stage_02_observed_actions.commands, '0')}（失败 ${safeInt(s.stage_02_observed_actions.failed_commands, '0')}）· 改动 ${safeInt(s.stage_02_observed_actions.file_changes_count, '0')}</span></h3>
+              ${failedCmds.length ? `
+                <div class="step-list" style="margin-bottom:10px;">
+                  ${failedCmds.slice(0, 4).map((fc) => `
+                    <button type="button" class="step-btn fail" data-open-ev="${esc(fc.event_id)}">
+                      <span class="step-num">×</span>
+                      <span class="step-txt">
+                        <strong>命令失败 ${Number.isInteger(fc.exit_code) ? `(exit ${safeInt(fc.exit_code)})` : ''} · L${safeInt(fc.evidence?.line)}</strong>
+                        <small>${esc(excerpt(fc.snippet, 120))}</small>
+                      </span>
+                    </button>`).join('')}
+                </div>` : ''}
+              <div class="note">${(s.stage_02_observed_actions.file_changes || []).map((f) => `${esc(f.file_op)} ${esc(f.file_path)} [${esc(f.file_evidence_level)}]`).join('<br/>') || '未观测到文件改动。'}</div>
+            </div>
+            <div class="iblock">
+              <h3><span>03 · 最后回复（≠ 已验证完成）</span><span class="pill amber">${esc(s.stage_03_last_message.epistemic_notice)}</span></h3>
+              <div class="quote">${esc(s.stage_03_last_message.message?.text || '无助手最终文本输出')}</div>
+              <div class="note">认知边界：最后一条原生回复 ≠ 已验证完成。</div>
+            </div>
+            <div class="iblock">
+              <h3><span>04 · Trace 支撑记录</span><button type="button" class="link-accent" id="singleToTraceBtn">在 Trace 核对全部 ${safeInt(s.stage_04_trace_evidence.event_count, '0')} 条记录 →</button></h3>
+              <div class="kv-row"><span>Turn 槽位</span><span class="mono">${esc((s.stage_04_trace_evidence.turn_occurrence_ids || []).join(', ') || '无')}</span></div>
+            </div>
+          </section>
+        </main>
+      `;
+      $('singleToTraceBtn').onclick = () => jumpToTrace({ fromLabel: 'Agents 单代理取证' });
+      root.querySelectorAll('[data-open-ev]').forEach((btn) => {
+        btn.onclick = () => openEventDetailModal(btn.dataset.openEv);
+      });
+      return;
+    }
+
+    // Multi-Agent Full-Bleed 3-Column PRC / FIELD Workspace
+    const agents = ag.agents || [];
+    const zones = ag.zones || [];
+    const byId = new Map(agents.map((a) => [a.agent_id, a]));
+    if (!state.nav.agents.agent_id || (state.nav.agents.agent_id !== '__root__' && !byId.has(state.nav.agents.agent_id))) {
+      state.nav.agents.agent_id = agents[0]?.agent_id || '__root__';
+    }
+    const selId = state.nav.agents.agent_id;
+    const selAgent = selId === '__root__' ? null : byId.get(selId);
+    const scene = state.nav.agents.scene || 'map';
+    const searchQ = (state.nav.agents.search || '').trim().toLowerCase();
+
+    const filteredAgents = agents.filter((a) => {
+      if (!searchQ) return true;
+      const hay = `${a.agent_id} ${a.dispatch_intent} ${a.inspector?.stage_01_dispatch?.dispatch_prompt || ''} ${a.inspector?.stage_03_outcome?.last_agent_message || ''}`.toLowerCase();
+      return hay.includes(searchQ);
+    });
+
+    // Compute exact Root -> Zones SVG spatial geometry (1:1 v5 canvas math)
+    const zoneCount = Math.max(1, zones.length);
+    const zoneW = zoneCount === 1 ? 490 : 344;
+    const gap = 26;
+    const zonesTotalW = zoneCount * zoneW + (zoneCount - 1) * gap;
+    const stageW = Math.max(zoneCount === 1 ? 560 : 820, zonesTotalW + 64);
+    const zonesLeft = Math.round((stageW - zonesTotalW) / 2);
+    const rootLeft = Math.round((stageW - 390) / 2);
+    const zoneCenters = zones.map((_, i) => zonesLeft + i * (zoneW + gap) + zoneW / 2);
+    const maxCards = Math.max(1, ...zones.map((z) => (z.agent_ids || []).length));
+    const stageH = 260 + 130 + maxCards * 124;
+    const rx = rootLeft + 195;
+    const lineagePaths = zoneCenters.map((cx) => `<path d="M ${rx} 164 C ${rx} 190, ${cx} 182, ${cx} 206"/><circle cx="${cx}" cy="206" r="3.5" fill="#7aa6ba"/>`).join('');
+
+    const rootRecs = allRecs.filter((r) => r.agent_id === 'root');
+    const rootFails = rootRecs.filter((r) => r.type === 'tool_end' && r.is_error === true).length;
+
+    const zonesHtml = zones.map((z) => {
+      const zAgents = (z.agent_ids || []).map((aid) => byId.get(aid)).filter(Boolean);
+      const cardsHtml = zAgents.map((a) => {
+        const st1 = a.inspector.stage_01_dispatch;
+        const st2 = a.inspector.stage_02_observed_actions;
+        const st3 = a.inspector.stage_03_outcome;
+        const prev = st1.dispatch_prompt || st2.observed_messages?.[0]?.text || st3.last_agent_message || '缺少明文派发正文';
+        const isSel = selId === a.agent_id;
+        const hasDev = a.deviation && a.deviation !== 'NONE';
+        return `
+          <button type="button" class="node ${isSel ? 'sel' : ''} ${hasDev ? 'deviant' : ''}" data-select-agent="${esc(a.agent_id)}">
+            <span class="topline">
+              <strong class="mono">${esc(a.agent_id)}</strong>
+              <span class="pill ${a.must_be_unclassified ? 'amber' : 'purple'}" style="margin-left:auto">${a.must_be_unclassified ? 'UNCLASSIFIED' : 'DERIVED'}</span>
+            </span>
+            <span class="path-tag">${esc(a.link_basis)} (${esc(a.link_strength)}) · auth=${esc(a.authorization_boundary)}</span>
+            <span class="desc">${esc(excerpt(prev, 92))}</span>
+            <span class="node-bottom">
+              <span class="pill blue">${safeInt(st2.commands, '0')} 命令</span>
+              ${st2.failed_commands > 0 ? `<span class="pill fail">${safeInt(st2.failed_commands, '0')} 次报错</span>` : ''}
+              <span class="pill">改动 ${safeInt(st2.file_changes_count, '0')}</span>
+              ${hasDev ? '<span class="pill fail">偏离</span>' : ''}
+              <span class="spacer"></span><small>取证 →</small>
+            </span>
+          </button>`;
+      }).join('');
+      return `
+        <section class="zone ${z.is_unclassified ? 'unclassified' : ''}" style="width:${zoneW}px">
+          <div class="zh">
+            <i class="gdot ${zoneDotClass(z)}"></i>
+            <h3>${esc(z.label)}</h3>
+            <span class="count">${zAgents.length} agents</span>
+          </div>
+          <p class="zsub">${z.is_unclassified ? '缺少明文派发依据或正文由 Provider 加密，严格锁定未归类，绝不编造任务。' : '基于派发明文与结构化权限特征推导的工作区域（DERIVED ≠ NATIVE）。'}</p>
+          <div>${cardsHtml}</div>
+          <div class="zfoot">${z.is_unclassified ? '诚实门禁：UNAVAILABLE / PROVIDER_ENCRYPTED → UNCLASSIFIED' : '分组依据：Structured Dispatch + Observed Actions → Derived'}</div>
+        </section>`;
+    }).join('');
+
+    const inspectHeadHtml = selAgent ? `
+      <div class="inspect-top">
+        <span class="pill ${selAgent.must_be_unclassified ? 'amber' : 'blue'}">${esc(selAgent.inspector.stage_01_dispatch.dispatch_status)}</span>
+        <span class="mono muted" style="font-size:11px;">auth=${esc(selAgent.authorization_boundary)}</span>
+        ${selAgent.deviation && selAgent.deviation !== 'NONE' ? `<span class="pill fail">${esc(selAgent.deviation)}</span>` : '<span class="pill">未观测到确定性偏离</span>'}
+      </div>
+      <h2 class="mono">${esc(selAgent.agent_id)}</h2>
+      <div class="inspect-sub">${esc(selAgent.dispatch_intent)} · link: ${esc(selAgent.link_basis)} (${esc(selAgent.link_strength)}) · 非验证通过判定</div>
+    ` : `
+      <div class="inspect-top">
+        <span class="pill blue">ROOT · NATIVE</span>
+        <span class="mono muted" style="font-size:11px;">${esc(b.source?.provider || 'unknown')}</span>
+      </div>
+      <h2>Root Agent / 主编排</h2>
+      <div class="inspect-sub">原生根编排 · ${agents.length} 个子代理 · ${rootRecs.length} 条根记录</div>
+    `;
+
+    const inspectBodyHtml = selAgent ? renderChildInspectorHtml(selAgent, allRecs) : renderRootInspectorHtml(b, rootRecs, agents);
+
+    root.innerHTML = `
+      <div class="agents-app">
+        <div class="agents-main">
+          <aside class="rail">
+            <div class="rail-head">
+              <h2>Agent Field</h2>
+              <div class="sub">真实父子血缘 × 4 段原生取证</div>
+              <label class="searchbox">
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="#6e6c63" stroke-width="1.6" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>
+                <input id="agentSearchInput" value="${esc(state.nav.agents.search || '')}" placeholder="搜索子 Agent / 意图 / 文本" />
+              </label>
+            </div>
+            <div class="rail-scroll">
+              <div class="seclabel">视图</div>
+              <button type="button" class="navitem ${scene === 'map' ? 'active' : ''}" data-agent-scene="map"><strong>工作地图</strong></button>
+              <button type="button" class="navitem ${scene === 'lineage' ? 'active' : ''}" data-agent-scene="lineage"><strong>原生血缘（${agents.length + 1}）</strong></button>
+              <div class="seclabel"><span>自动推导工作区</span><span class="pill purple">DERIVED</span></div>
+              ${zones.map((z) => `
+                <button type="button" class="navitem" data-jump-zone="${esc(z.zone_id)}">
+                  <i class="gdot ${zoneDotClass(z)}"></i>
+                  <strong style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(z.label)}</strong>
+                  <small>${(z.agent_ids || []).length}</small>
+                </button>`).join('')}
+              <div class="seclabel"><span>子代理清单</span><span class="pill blue">${filteredAgents.length}</span></div>
+              <button type="button" class="miniitem ${selId === '__root__' ? 'active' : ''}" data-select-agent="__root__">
+                <span>Root 主编排</span><span class="mini-sub">root</span>
+              </button>
+              ${filteredAgents.map((a) => `
+                <button type="button" class="miniitem ${selId === a.agent_id ? 'active' : ''}" data-select-agent="${esc(a.agent_id)}">
+                  <span class="mono">${esc(a.agent_id)}</span>
+                  <span class="mini-sub">${esc(a.dispatch_intent)}</span>
+                </button>`).join('')}
+            </div>
+            <div class="rail-foot">
+              基于已注册规范事件投影，已剥离全部隐藏推理。<b>DERIVED ≠ NATIVE</b>。
+            </div>
+          </aside>
+
+          <section class="field-ws">
+            <div class="field-head">
+              <div>
+                <h2>${scene === 'lineage' ? `原生父子血缘 · ${agents.length + 1} 身份` : '谁被派去做什么？'}</h2>
+                <p>${scene === 'lineage' ? '严格来自规范事件 lineage 链路字段，不编造未证实父子关系。' : `${esc(b.work?.initial_goal || '')} · 点击任一 Agent 在右侧展开 4 段式取证。`}</p>
+              </div>
+              <div class="toolbar">
+                <span class="pill blue">${agents.length + 1} native agents · ${safeInt(ag.unclassified_count, '0')} 未归类</span>
+                <button type="button" class="btn" id="fitBtn">适配画布</button>
+                <button type="button" class="btn ${scene === 'lineage' ? 'active' : ''}" id="lineageBtn">原生血缘</button>
+              </div>
+            </div>
+            <div class="field-body">
+              <div class="canvaswrap ${scene === 'lineage' ? 'hidden' : ''}" id="agentsMapViewport">
+                <div class="stage" id="agentsMapCanvas" style="width:${stageW}px;height:${stageH}px;transform:translate(${Number(state.nav.agents.pan_x) || 0}px, ${Number(state.nav.agents.pan_y) || 0}px) scale(${Number(state.nav.agents.zoom) || 0.9});">
+                  <svg class="lineage" viewBox="0 0 ${stageW} ${stageH}" width="${stageW}" height="${stageH}">
+                    <g stroke="#9ebdce" stroke-width="1.8" fill="none" stroke-dasharray="5 5">${lineagePaths}</g>
+                  </svg>
+                  <button type="button" class="rootnode ${selId === '__root__' ? 'sel' : ''}" style="left:${rootLeft}px" data-select-agent="__root__">
+                    <span class="pill blue">ROOT · NATIVE</span>
+                    <h3>Root Agent / 主编排</h3>
+                    <div class="des">${esc(excerpt(b.work?.initial_goal || '根编排会话', 100))}</div>
+                    <div class="meta">
+                      <span class="pill">${agents.length} 直属子 Agent</span>
+                      <span class="pill blue">${rootRecs.length} 根记录</span>
+                      ${rootFails > 0 ? `<span class="pill fail">${rootFails} 次报错</span>` : ''}
+                    </div>
+                  </button>
+                  <div class="zones-row" style="left:${zonesLeft}px;gap:${gap}px">${zonesHtml}</div>
+                </div>
+                <div class="map-hint">拖动画布 · 滚轮缩放 · 点击任一 Agent 展开 4 段取证</div>
+                <div class="zoom">
+                  <button type="button" id="zoomOutBtn" aria-label="缩小">−</button>
+                  <span class="zoom-readout" id="zoomLabel">${Math.round((state.nav.agents.zoom || 0.9) * 100)}%</span>
+                  <button type="button" id="zoomInBtn" aria-label="放大">＋</button>
+                  <button type="button" id="zoomResetBtn">适配</button>
+                </div>
+              </div>
+
+              <div class="lineage-overlay ${scene === 'lineage' ? 'show' : ''}" id="lineageOverlay">
+                <div style="max-width:860px;margin:0 auto;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+                    <h3 style="margin:0;">全部原生身份（Root + Subagents）</h3>
+                    <button type="button" class="btn" data-agent-scene="map">← 返回工作地图</button>
+                  </div>
+                  <button type="button" class="trace-row ${rootFails > 0 ? 'failed' : ''}" data-select-agent="__root__">
+                    <span class="lno">ROOT</span>
+                    <strong>root</strong>
+                    <span class="prev">${esc(excerpt(b.work?.initial_goal || '', 90))} · ${rootRecs.length} 记录</span>
+                    <span class="go">右侧取证 →</span>
+                  </button>
+                  ${agents.map((a) => `
+                    <button type="button" class="trace-row ${a.inspector.stage_02_observed_actions.failed_commands > 0 ? 'failed' : ''}" data-select-agent="${esc(a.agent_id)}">
+                      <span class="lno">${esc(a.link_strength)}</span>
+                      <strong>${esc(a.agent_id)}</strong>
+                      <span class="prev">${esc(a.link_basis)} · ${esc(a.dispatch_intent)} · auth=${esc(a.authorization_boundary)}</span>
+                      <span class="go">右侧取证 →</span>
+                    </button>`).join('')}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <aside class="inspector" id="agentInspectorPanel">
+            <div class="inspect-head">${inspectHeadHtml}</div>
+            <div class="inspect-scroll">${inspectBodyHtml}</div>
+          </aside>
+        </div>
+
+        <footer class="foot-b">
+          <span>${agents.length + 1} native identities · ${agents.length} subagents · ${zones.length} zones (${safeInt(ag.unclassified_count, '0')} unclassified)</span>
+          <span>NATIVE ≠ VERIFIED OUTCOME · DERIVED ≠ NATIVE · hidden reasoning excluded</span>
+        </footer>
+      </div>
+    `;
+
+    const applyTransform = () => {
+      const c = $('agentsMapCanvas');
+      if (c) c.style.transform = `translate(${state.nav.agents.pan_x}px, ${state.nav.agents.pan_y}px) scale(${state.nav.agents.zoom})`;
+      if ($('zoomLabel')) $('zoomLabel').textContent = `${Math.round(state.nav.agents.zoom * 100)}%`;
+    };
+
+    const fitCanvas = () => {
+      const wrap = $('agentsMapViewport');
+      if (!wrap) return;
+      const w = wrap.clientWidth || 720;
+      const h = wrap.clientHeight || 560;
+      const z = Math.max(0.45, Math.min(0.95, (w - 36) / stageW, (h - 60) / stageH));
+      state.nav.agents.zoom = +z.toFixed(2);
+      state.nav.agents.pan_x = Math.round(Math.max(16, (w - stageW * state.nav.agents.zoom) / 2));
+      state.nav.agents.pan_y = 14;
+      state.nav.agents.fitted = true;
+      applyTransform();
+    };
+
+    if (!skipAutoFit && !state.nav.agents.fitted && scene === 'map') {
+      requestAnimationFrame(fitCanvas);
+    }
+
+    $('fitBtn').onclick = fitCanvas;
+    $('zoomResetBtn').onclick = fitCanvas;
+    $('zoomInBtn').onclick = () => {
+      state.nav.agents.zoom = Math.min(1.8, +(state.nav.agents.zoom + 0.15).toFixed(2));
+      state.nav.agents.fitted = true;
+      applyTransform();
+    };
+    $('zoomOutBtn').onclick = () => {
+      state.nav.agents.zoom = Math.max(0.4, +(state.nav.agents.zoom - 0.15).toFixed(2));
+      state.nav.agents.fitted = true;
+      applyTransform();
+    };
+    $('lineageBtn').onclick = () => {
+      state.nav.agents.scene = state.nav.agents.scene === 'lineage' ? 'map' : 'lineage';
+      renderSurface({ skipAutoFit: true });
+    };
+    $('agentSearchInput').oninput = (e) => {
+      const pos = e.target.selectionStart;
+      state.nav.agents.search = e.target.value;
+      renderSurface({ skipAutoFit: true });
+      const inp = $('agentSearchInput');
+      if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
+    };
+
+    // Mouse drag panning + wheel zoom
+    let dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    const vp = $('agentsMapViewport');
+    const onMouseDown = (e) => {
+      if (e.button !== 0 || e.target.closest('button')) return;
+      dragging = true; sx = e.clientX; sy = e.clientY;
+      ox = state.nav.agents.pan_x; oy = state.nav.agents.pan_y;
+    };
+    const onMouseMove = (e) => {
+      if (!dragging) return;
+      state.nav.agents.pan_x = Math.round(ox + (e.clientX - sx));
+      state.nav.agents.pan_y = Math.round(oy + (e.clientY - sy));
+      state.nav.agents.fitted = true;
+      applyTransform();
+    };
+    const onMouseUp = () => { dragging = false; };
+    const onWheel = (e) => {
+      e.preventDefault();
+      const factor = e.deltaY > 0 ? 0.92 : 1.08;
+      state.nav.agents.zoom = Math.max(0.4, Math.min(1.8, +(state.nav.agents.zoom * factor).toFixed(2)));
+      state.nav.agents.fitted = true;
+      applyTransform();
+    };
+    vp.addEventListener('mousedown', onMouseDown);
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    activeDragCleanup = () => {
+      vp.removeEventListener('mousedown', onMouseDown);
+      vp.removeEventListener('wheel', onWheel);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+
+    root.querySelectorAll('[data-select-agent]').forEach((btn) => {
+      btn.onclick = () => {
+        state.nav.agents.agent_id = btn.dataset.selectAgent;
+        renderSurface({ skipAutoFit: true });
+      };
+    });
+    root.querySelectorAll('[data-agent-scene]').forEach((btn) => {
+      btn.onclick = () => {
+        state.nav.agents.scene = btn.dataset.agentScene;
+        renderSurface({ skipAutoFit: true });
+      };
+    });
+    root.querySelectorAll('[data-jump-zone]').forEach((btn) => {
+      btn.onclick = () => {
+        const z = zones.find((x) => x.zone_id === btn.dataset.jumpZone);
+        if (z && z.agent_ids?.length) {
+          state.nav.agents.agent_id = z.agent_ids[0];
+          state.nav.agents.scene = 'map';
+          renderSurface({ skipAutoFit: true });
+        }
+      };
+    });
+    root.querySelectorAll('[data-open-ev]').forEach((btn) => {
+      btn.onclick = () => openEventDetailModal(btn.dataset.openEv);
+    });
+    if ($('agentToTraceBtn')) {
+      $('agentToTraceBtn').onclick = () => {
+        if (selAgent) {
+          jumpToTrace({
+            agentId: selAgent.agent_id,
+            eventId: selAgent.inspector.stage_04_trace_evidence.event_ids?.[0] || null,
+            fromLabel: `Agents 地图 (${selAgent.agent_id})`,
+          });
+        } else {
+          jumpToTrace({
+            agentId: 'root',
+            eventId: rootRecs[0]?.event_id || null,
+            fromLabel: 'Agents 地图 (Root)',
+          });
+        }
+      };
+    }
+  }
+
+  function renderChildInspectorHtml(a, allRecs) {
+    const st1 = a.inspector.stage_01_dispatch;
+    const st2 = a.inspector.stage_02_observed_actions;
+    const st3 = a.inspector.stage_03_outcome;
+    const st4 = a.inspector.stage_04_trace_evidence;
+    const myFails = allRecs.filter((r) => r.agent_id === a.agent_id && r.type === 'tool_end' && r.is_error === true);
+
+    const s01Body = st1.dispatch_prompt
+      ? `<div class="quote">${esc(st1.dispatch_prompt)}</div>`
+      : `<div class="quote warm">派发正文加密或缺失（${esc(st1.dispatch_status)}）</div>
+         <div class="note">认知边界：缺少父侧明文派发正文，引擎诚实锁定为 <code class="mono">UNCLASSIFIED</code>，绝不编造任务。</div>`;
+
+    const failBtns = myFails.slice(0, 4).map((fc) => `
+      <button type="button" class="step-btn fail" data-open-ev="${esc(fc.event_id)}">
+        <span class="step-num">×</span>
+        <span class="step-txt">
+          <strong>命令失败 ${Number.isInteger(fc.exit_code) ? `(exit ${safeInt(fc.exit_code)})` : ''} · L${safeInt(fc.evidence?.line)}</strong>
+          <small>${esc(excerpt(fc.snippet, 110))}</small>
+        </span>
+      </button>`).join('');
+
+    const actBtns = (st2.observed_messages || []).slice(0, 3).map((m, i) => `
+      <button type="button" class="step-btn" data-open-ev="${esc(m.event_id || '')}">
+        <span class="step-num">${i + 1}</span>
+        <span class="step-txt">
+          <strong>原生执行消息 ${i + 1}${Number.isInteger(m.line) ? ` · L${safeInt(m.line)}` : ''}</strong>
+          <small>${esc(excerpt(m.text, 120))}</small>
+        </span>
+      </button>`).join('');
+
+    return `
+      <div class="iblock">
+        <h3><span>01 · 为什么被派来？</span><span class="pill ${a.must_be_unclassified ? 'amber' : 'blue'}">${esc(st1.dispatch_status)}</span></h3>
+        ${s01Body}
+      </div>
+      <div class="iblock">
+        <h3><span>02 · 实际观察到了什么？</span><span class="pill blue">NATIVE ACTIVITY</span></h3>
+        ${st2.file_changes?.length ? `<div class="note mono" style="margin-top:0;margin-bottom:8px;">${st2.file_changes.map((f) => `${esc(f.file_op)} ${esc(f.file_path)} [${esc(f.file_evidence_level)}]`).join('<br/>')}</div>` : ''}
+        <div class="step-list">${failBtns}${actBtns || (!failBtns ? '<div class="note" style="margin-top:0;">未观测到中间执行消息。</div>' : '')}</div>
+        <div class="stat-bar">
+          <span>命令 ${safeInt(st2.commands, '0')}（失败 ${safeInt(st2.failed_commands, '0')}）</span>
+          <span>文件改动 ${safeInt(st2.file_changes_count, '0')}</span>
+        </div>
+        <button type="button" class="u-btn" id="agentToTraceBtn">打开此 Agent 的 Trace 原文列表（${safeInt(st4.event_count, '0')} 条）→</button>
+      </div>
+      <div class="iblock">
+        <h3><span>03 · 它最后写了什么？</span><span class="pill amber">${esc(st3.epistemic_notice)}</span></h3>
+        <div class="quote">${esc(st3.last_agent_message || '无最终文本回复')}</div>
+        <div class="note">认知边界：最后一条原生回复 ≠ 已验证完成。</div>
+      </div>
+      <div class="iblock">
+        <h3><span>04 · 取证元信息与分组依据</span><span class="pill purple">DERIVED AUDIT</span></h3>
+        <div class="kv-row"><span>任务意图分组</span><b>${esc(a.dispatch_intent)}</b></div>
+        <div class="kv-row"><span>授权边界 (L1)</span><b class="mono">${esc(a.authorization_boundary)}</b></div>
+        <div class="kv-row"><span>血缘链路</span><span class="mono">${esc(a.link_basis)} (${esc(a.link_strength)})</span></div>
+        <div class="kv-row"><span>行号区间</span><span class="mono">L${safeInt(st4.line_start)}–L${safeInt(st4.line_end)} (${safeInt(st4.event_count, '0')} 条)</span></div>
+      </div>
+    `;
+  }
+
+  function renderRootInspectorHtml(bundle, rootRecs, agents) {
+    const fails = rootRecs.filter((r) => r.type === 'tool_end' && r.is_error === true);
+    return `
+      <div class="iblock">
+        <h3><span>01 · 初始用户目标</span><span class="pill blue">ROOT INPUT</span></h3>
+        <div class="quote">${esc(bundle.work?.initial_goal || '无根用户输入')}</div>
+      </div>
+      <div class="iblock">
+        <h3><span>02 · 编排与执行概览</span><span class="pill blue">NATIVE ACTIVITY</span></h3>
+        ${fails.length ? `<div class="step-list">${fails.slice(0, 3).map((fc) => `
+          <button type="button" class="step-btn fail" data-open-ev="${esc(fc.event_id)}">
+            <span class="step-num">×</span>
+            <span class="step-txt"><strong>根命令失败 · L${safeInt(fc.evidence?.line)}</strong><small>${esc(excerpt(fc.snippet, 110))}</small></span>
+          </button>`).join('')}</div>` : '<div class="note" style="margin-top:0;">根代理无失败工具调用。</div>'}
+        <div class="stat-bar"><span>子代理 ${agents.length}</span><span>根记录 ${rootRecs.length}</span></div>
+        <button type="button" class="u-btn" id="agentToTraceBtn">打开 Root 的 Trace 原文列表（${rootRecs.length} 条）→</button>
+      </div>
+      <div class="iblock">
+        <h3><span>03 · 运行收尾状态</span><span class="pill amber">NATIVE ≠ VERIFIED</span></h3>
+        <div class="kv-row"><span>运行状态</span><b>${esc(bundle.work?.run_status || '-')}</b></div>
+        <div class="kv-row"><span>漂移结论</span><b>${esc(bundle.work?.drift?.verdict || '-')}</b></div>
+      </div>
+    `;
+  }
+
+  // ---------- Surface 3: Trace (v5 Clean Card Rows + turn_occurrence_id & Tool Chain Fidelity) ----------
+  function renderTrace(root, { restoreScroll = false, scrollToSelectedTrace = false } = {}) {
+    const b = state.bundle;
+    const tr = b.trace;
+    const allRecs = tr.records || [];
+    const agentIds = Array.from(new Set(allRecs.map((r) => r.agent_id))).sort();
+    // P1-C: Key tool chains strictly by composite `chain_key` (`agent_id::turn_bucket_key::tool_call_id`)
+    const chainsByKey = new Map((tr.tool_chains || []).map((c) => [c.chain_key, c]));
+
+    // P1-C: Build composite `(agent_id, turn_bucket_key)` Turn chips so `t1:occ1 · root` never leaks subagent rows!
+    const compositeTurnsMap = new Map();
+    allRecs.forEach((r) => {
+      const tbKey = r.turn_bucket_key || r.turn_occurrence_id || '';
+      if (!tbKey) return;
+      const compKey = `${r.agent_id}::${tbKey}`;
+      if (!compositeTurnsMap.has(compKey)) {
+        compositeTurnsMap.set(compKey, {
+          comp_key: compKey,
+          turn_key: tbKey,
+          turn_occurrence_id: r.turn_occurrence_id || tbKey,
+          agent_id: r.agent_id,
+          count: 0,
+          error_count: 0,
+        });
+      }
+      const entry = compositeTurnsMap.get(compKey);
+      entry.count += 1;
+      if (r.type === 'tool_end' && r.is_error === true) entry.error_count += 1;
+    });
+    const turns = Array.from(compositeTurnsMap.values());
+
+    const tf = state.nav.trace;
+    const stageIdSet = Array.isArray(tf.stage_event_ids) && tf.stage_event_ids.length ? new Set(tf.stage_event_ids) : null;
+
+    let filtered = allRecs;
+    if (stageIdSet) filtered = filtered.filter((r) => stageIdSet.has(r.event_id));
+    if (tf.agent_filter) filtered = filtered.filter((r) => r.agent_id === tf.agent_filter);
+    if (tf.turn_key) {
+      if (tf.turn_key.includes('::')) {
+        const idx = tf.turn_key.indexOf('::');
+        const tAgent = tf.turn_key.slice(0, idx);
+        const tKey = tf.turn_key.slice(idx + 2);
+        filtered = filtered.filter((r) => r.agent_id === tAgent && (r.turn_bucket_key === tKey || r.turn_occurrence_id === tKey));
+      } else {
+        filtered = filtered.filter((r) => r.turn_bucket_key === tf.turn_key || r.turn_occurrence_id === tf.turn_key);
+      }
+    }
+    if (tf.errors_only) filtered = filtered.filter((r) => r.is_error === true);
+
+    root.innerHTML = `
+      <main class="trace-page">
+        <div class="trace-top">
+          <h1>Trace · ${esc(tf.agent_filter ? `${tf.agent_filter} 原生证据` : '结构化步骤证据')}</h1>
+          <div class="trace-controls">
+            <select id="traceAgentFilter" class="run-picker" style="min-width:140px;max-width:190px;">
+              <option value="">全部 Agent (${agentIds.length})</option>
+              ${agentIds.map((aid) => `<option value="${esc(aid)}" ${tf.agent_filter === aid ? 'selected' : ''}>${esc(aid)}</option>`).join('')}
+            </select>
+            <button type="button" class="btn ${tf.errors_only ? 'active' : ''}" id="traceErrToggleBtn">仅看报错</button>
+          </div>
+        </div>
+        <p class="trace-sub">严格按 <code class="mono">turn_occurrence_id</code> 索引（保留重复 <code class="mono">tool_call_id</code> 配对与文件证据等级，已剥离全部隐藏推理）；当前显示 ${filtered.length} / ${allRecs.length} 条，点击任一行核验逐字原文。</p>
+
+        ${(stageIdSet || tf.disambig_note) ? `
+          <div class="trace-scope-strip">
+            ${stageIdSet ? `<span class="pill amber">范围限定：${esc(tf.stage_label || '阶段证据')} (${stageIdSet.size} 条)</span><button type="button" class="link-accent" id="clearStageScopeBtn">显示全部事件</button>` : ''}
+            ${tf.disambig_note ? `<span class="muted" style="font-size:12.5px;">${esc(tf.disambig_note)}</span>` : ''}
+          </div>
+        ` : ''}
+
+        ${turns.length ? `
+          <div class="turn-strip" id="traceTurnStrip">
+            <button type="button" class="turn-chip ${!tf.turn_key ? 'active' : ''}" data-turn-key="">全部 Turn (${turns.length})</button>
+            ${turns.map((t) => {
+              const active = tf.turn_key === t.comp_key || tf.turn_key === t.turn_key;
+              return `<button type="button" class="turn-chip ${active ? 'active' : ''}" data-turn-key="${esc(t.comp_key)}">${esc(t.turn_occurrence_id)} · ${esc(t.agent_id)}${t.error_count ? ` (${safeInt(t.error_count, '0')}错)` : ''}</button>`;
+            }).join('')}
+          </div>
+        ` : ''}
+
+        <div id="traceRowsList">
+          ${filtered.map((r) => {
+            const isSel = tf.selected_event_id === r.event_id;
+            const cKey = r.tool_call_id ? `${r.agent_id}::${r.turn_bucket_key}::${r.tool_call_id}` : '';
+            const chain = cKey ? chainsByKey.get(cKey) : null;
+            const pills = [];
+            pills.push(`<span class="pill">${esc(r.agent_id)}</span>`);
+            if (r.turn_occurrence_id) pills.push(`<span class="pill mono">${esc(r.turn_occurrence_id)}</span>`);
+            const dispToolName = r.tool_name || chain?.tool_name;
+            if (dispToolName) pills.push(`<span class="pill blue mono">${esc(dispToolName)}</span>`);
+            if (r.tool_call_id) {
+              const resCount = chain ? (chain.results?.length || 0) : 0;
+              pills.push(`<span class="pill mono">call=${esc(r.tool_call_id)}${resCount > 1 ? ` ×${resCount}` : ''}</span>`);
+            }
+            if (Number.isInteger(r.exit_code)) {
+              pills.push(`<span class="pill ${r.exit_code === 0 ? 'ok' : 'fail'} mono">exit=${safeInt(r.exit_code)}</span>`);
+            }
+            if (r.file_path) {
+              pills.push(`<span class="pill purple mono">${esc(r.file_op || 'edit')} ${esc(r.file_path)} [${esc(r.file_evidence_level || 'REQUESTED')}]</span>`);
+            }
+            return `
+              <button type="button" class="trace-row ${r.is_error ? 'failed' : ''} ${isSel ? 'selected' : ''}" data-event-id="${esc(r.event_id)}" data-turn-occ="${esc(r.turn_occurrence_id || '')}">
+                <span class="lno">L${safeInt(r.evidence?.line)}</span>
+                <strong>${esc(r.type)}${r.is_error ? ' (ERR)' : ''}</strong>
+                <span class="trace-row-mid">
+                  <span class="trace-meta-row">${pills.join('')}</span>
+                  <span class="prev">${esc(r.snippet)}</span>
+                </span>
+                <span class="go">原文 ↗</span>
+              </button>`;
+          }).join('') || '<div class="sheet quiet-sheet muted">当前筛选条件下无记录。</div>'}
+        </div>
+      </main>
+    `;
+
+    $('traceAgentFilter').onchange = (e) => { state.nav.trace.agent_filter = e.target.value; renderSurface(); };
+    $('traceErrToggleBtn').onclick = () => { state.nav.trace.errors_only = !state.nav.trace.errors_only; renderSurface(); };
+    if ($('clearStageScopeBtn')) {
+      $('clearStageScopeBtn').onclick = () => {
+        state.nav.trace.stage_event_ids = null;
+        state.nav.trace.stage_label = null;
+        state.nav.trace.disambig_note = null;
+        renderSurface();
+      };
+    }
+    root.querySelectorAll('[data-turn-key]').forEach((btn) => {
+      btn.onclick = () => {
+        const k = btn.dataset.turnKey;
+        state.nav.trace.turn_key = (k && state.nav.trace.turn_key === k) ? '' : k;
+        renderSurface();
+      };
+    });
+    root.querySelectorAll('[data-event-id]').forEach((row) => {
+      row.onclick = () => {
+        state.nav.event_id = row.dataset.eventId;
+        state.nav.trace.selected_event_id = row.dataset.eventId;
+        state.nav.turn_occurrence_id = row.dataset.turnOcc || null;
+        root.querySelectorAll('.trace-row.selected').forEach((r) => r.classList.remove('selected'));
+        row.classList.add('selected');
+        openEventDetailModal(row.dataset.eventId);
+      };
+    });
+
+    if (restoreScroll) {
+      window.scrollTo(0, Number(state.nav.trace.scroll_top) || 0);
+    } else if (scrollToSelectedTrace) {
+      const selRow = root.querySelector('.trace-row.selected');
+      if (selRow && typeof selRow.scrollIntoView === 'function') {
+        selRow.scrollIntoView({ block: 'center', behavior: 'instant' });
+      }
+    }
+  }
+
+  async function openEventDetailModal(eventId) {
+    const reqSourceId = state.nav.source_id;
+    if (!reqSourceId || !eventId) return;
+    const seq = ++eventModalSeq;
+    if (eventAbortCtrl) eventAbortCtrl.abort();
+    eventAbortCtrl = new AbortController();
+
+    state.nav.event_id = eventId;
+    state.nav.trace.selected_event_id = eventId;
+    try {
+      const ev = await apiGet(
+        `/api/v1/runs/${encodeURIComponent(reqSourceId)}/event/${encodeURIComponent(eventId)}`,
+        { signal: eventAbortCtrl.signal }
+      );
+      if (seq !== eventModalSeq || state.nav.source_id !== reqSourceId || ev.event_id !== eventId) return;
+      $('eventModalTag').textContent = `${ev.epistemic?.origin || 'NATIVE'} · ${ev.type}`;
+      $('eventModalTitle').textContent = `${ev.agent_id} · L${safeInt(ev.line)} 原生逐字证据`;
+      $('eventModalSub').textContent = `证据指针：event_id=${ev.event_id} · L${safeInt(ev.line)}@${safeInt(ev.byte_offset)} · turn_occurrence_id=${ev.turn_occurrence_id || '-'}`;
+
+      const entries = Object.entries(ev.fields || {});
+      state.modalCopyText = entries.map(([k, v]) => `[${k}]\n${v}`).join('\n\n') || '(无允许展示的逐字文本字段)';
+
+      const fieldBlocks = entries.map(([k, v]) => `
+        <div>
+          <div class="form-label mono" style="margin-bottom:5px;">${esc(k)} ${(ev.verbatim_fields || []).includes(k) ? '<span class="pill ok">可逐字引用</span>' : ''}</div>
+          <pre class="diff">${esc(v)}</pre>
+        </div>
+      `).join('') || '<div class="muted">该事件无允许展示的逐字文本字段。</div>';
+
+      $('eventModalBody').innerHTML = `
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <span class="pill mono">turn_occurrence_id=${esc(ev.turn_occurrence_id || '-')}</span>
+          <span class="pill">origin=${esc(ev.epistemic?.origin || '-')}</span>
+          <span class="pill">redacted=${String(Boolean(ev.privacy?.redacted))}</span>
+          <span class="pill">encrypted=${String(Boolean(ev.privacy?.encrypted_payload))}</span>
+        </div>
+        ${fieldBlocks}
+      `;
+      $('eventModalBackdrop').classList.remove('hidden');
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (seq !== eventModalSeq) return;
+      showToast(`加载原始记录失败：${err.message}`, 'err');
+    }
+  }
+
+  // ---------- Surface 4: Evolve (Frozen v5 Dreaming Bar + Format C Clean List + Slide-Over Drawer) ----------
+  function renderEvolve(root) {
+    const ev = state.evolve || { pending_proposals: [], rules: [], buffer_count: 0, watermark: {} };
+    const tab = state.nav.evolve.tab || 'pending';
+    const pending = ev.pending_proposals || [];
+    const rules = ev.rules || [];
+
+    const auditStatusMeta = (r) => {
+      if (r.status === 'REVERTED') return { cls: '', dot: '', label: '已撤销 (REVERTED)' };
+      const st = r.audit?.status || 'WATCHING';
+      if (st === 'RECURRED') return { cls: 'fail', dot: 'fail', label: '复发 (RECURRED)' };
+      if (st === 'NO_RECURRENCE_OBSERVED') return { cls: 'ok', dot: 'ok', label: '未观测到复发' };
+      if (st === 'INCONCLUSIVE') return { cls: '', dot: 'watch', label: '证据不足 (INCONCLUSIVE)' };
+      return { cls: '', dot: 'watch', label: '观察中 (WATCHING)' };
+    };
+
+    const cycleNote = state.lastDreamCycle
+      ? (state.lastDreamCycle.cycle_status === 'QUIET_NO_PROPOSALS'
+        ? `最近离线整合：安静周期 · 0 条新提案 · 跨周期缓冲保留 ${safeInt(state.lastDreamCycle.buffered_signals_remaining, '0')} 条`
+        : `最近离线整合：产出 ${safeInt(state.lastDreamCycle.emitted_proposals_count, '0')} 条达标提案 · 处理 ${safeInt(state.lastDreamCycle.processed_sources, '0')} 个来源`)
+      : `已完成 ${safeInt(ev.watermark?.cycle_count, '0')} 次离线 Dreaming 整合 · 跨周期候选缓冲 ${safeInt(ev.buffer_count, '0')} 条`;
+
+    root.innerHTML = `
+      <main class="evolve-page">
+        <h1>规则进化与生效回测</h1>
+        <p class="evolve-lead">借鉴成熟 Dreaming 异步离线整合：后台过 L1 安全与跨会话门禁，白天只留 2 分钟极简拍板${ev.repo_configured ? `（目标仓：${esc(ev.repo_label)}）` : '（只读浏览 · 设置 PRC_REPO_ROOT 开启受控写入）'}。</p>
+
+        <div class="dream-bar">
+          <div><strong>${esc(cycleNote)}</strong></div>
+          <button type="button" class="btn" id="runDreamBtn">运行离线 Dreaming 整合</button>
+        </div>
+
+        <div class="sub-tabs">
+          <button type="button" class="sub-tab ${tab === 'pending' ? 'on' : ''}" data-etab="pending" id="etabPending">待决定规则 <span class="n">${pending.length}</span></button>
+          <button type="button" class="sub-tab ${tab === 'ledger' ? 'on' : ''}" data-etab="ledger" id="etabLedger">规则复核台账 <span class="n">${rules.length}</span></button>
+        </div>
+
+        ${tab === 'pending' ? (
+          pending.length ? `
+            <div class="sheet">
+              <ul class="c-list" id="evolvePendingList">
+                ${pending.map((p) => {
+                  const title = (p.diff_lines?.[0] || '').replace(/^\+\s*/, '').trim() || String(p.cluster_key || '');
+                  const sessLabel = Number.isInteger(p.distinct_sessions) ? `跨 ${p.distinct_sessions} 会话` : '会话数未知';
+                  return `
+                    <li>
+                      <button type="button" class="c-row" data-open-proposal="${esc(p.proposal_hash)}" title="${esc(title)}">
+                        <span class="c-title"><span class="dot"></span><span class="c-title-text">${esc(title)}</span></span>
+                        <span class="c-meta">${esc(sessLabel)} · ${esc(p.target_file)}</span>
+                        <span class="c-cue">详情 →</span>
+                      </button>
+                    </li>`;
+                }).join('')}
+              </ul>
+            </div>
+          ` : `
+            <div class="sheet quiet-sheet" id="evolveQuietNotice">
+              <strong>安静周期 · 当前无待决定规则</strong>
+              <div class="muted" style="margin-top:6px;font-size:13.5px;">
+                当同一类摩擦在 ≥2 个独立会话中反复出现并通过 L1 安全/白名单/逐字证据门禁后，才会生成候选规则。单次偶发信号暂存在跨周期缓冲（当前 ${safeInt(ev.buffer_count, '0')} 条）。
+              </div>
+            </div>
+          `
+        ) : (
+          rules.length ? `
+            <div class="sheet">
+              <ul class="c-list" id="evolveLedgerList">
+                ${rules.map((r) => {
+                  const title = String(r.rule_lines?.[0] || r.rule_id || '').trim();
+                  const m = auditStatusMeta(r);
+                  return `
+                    <li>
+                      <button type="button" class="c-row" data-open-rule="${esc(r.rule_id)}" title="${esc(title)}">
+                        <span class="c-title"><span class="dot ${m.dot}"></span><span class="c-title-text">${esc(title)}</span></span>
+                        <span class="c-meta ${m.cls}">${esc(m.label)}</span>
+                        <span class="c-cue">回测 →</span>
+                      </button>
+                    </li>`;
+                }).join('')}
+              </ul>
+            </div>
+          ` : `
+            <div class="sheet quiet-sheet">
+              <strong>尚无已采纳规则记录</strong>
+              <div class="muted" style="margin-top:6px;font-size:13.5px;">采纳提案后，PRC 会保留 0600 预快照并写入本地 <code class="mono">ledger.jsonl</code>，自动追踪后续会话是否复发。</div>
+            </div>
+          `
+        )}
+        <p class="c-hint">点任意一行在右侧抽屉拍板；点抽屉里的证据链接直接跳回 1. Work 流程图、2. Agents 或 3. Trace 原文并支持无损返回。</p>
+      </main>
+    `;
+
+    $('runDreamBtn').onclick = async () => {
+      const btn = $('runDreamBtn');
+      btn.disabled = true;
+      btn.textContent = '整合中…';
+      try {
+        const res = await apiPost('/api/v1/evolve/dream', {});
+        state.lastDreamCycle = res.cycle;
+        if (res.evolve) {
+          state.evolve = res.evolve;
+          updatePendingBadge(state.evolve.pending_proposals?.length || 0);
+        } else {
+          await loadEvolve().catch(() => {});
+        }
+        const msg = res.cycle.cycle_status === 'QUIET_NO_PROPOSALS'
+          ? `Dreaming 完成：安静周期（0 条新提案，缓冲 ${safeInt(res.cycle.buffered_signals_remaining, '0')} 条）`
+          : `Dreaming 完成：产出 ${safeInt(res.cycle.emitted_proposals_count, '0')} 条通过 L1 门禁的规则提案`;
+        showToast(res.refresh_error ? `${msg}（界面刷新失败，请手动刷新）` : msg, res.refresh_error ? 'err' : 'ok');
+        renderSurface();
+      } catch (err) {
+        showToast(`Dreaming 执行失败：${err.message}`, 'err');
+        renderSurface();
+      }
+    };
+
+    root.querySelectorAll('[data-etab]').forEach((btn) => {
+      btn.onclick = () => {
+        state.nav.evolve.tab = btn.dataset.etab;
+        renderSurface();
+      };
+    });
+    root.querySelectorAll('[data-open-proposal]').forEach((btn) => {
+      btn.onclick = () => openEvolveDrawer('proposal', btn.dataset.openProposal);
+    });
+    root.querySelectorAll('[data-open-rule]').forEach((btn) => {
+      btn.onclick = () => openEvolveDrawer('rule', btn.dataset.openRule);
+    });
+  }
+
+  function renderEvidenceRefsHtml(refs) {
+    return (refs || []).map((ref, i) => {
+      const targetAgent = ref.resolved_agent_id || ref.agent_id || null;
+      return `
+      <div class="d-quote">
+        <p>“${esc(ref.quote)}”</p>
+        <div class="d-quote-foot">
+          <span class="mono">${esc(ref.session_id)} · L${esc(safeInt(ref.line, '?'))}.${esc(ref.field)}</span>
+          <span class="d-quote-jumps">
+            <button type="button" class="link-accent" data-ev-work="${i}">定位 Work</button>
+            ${targetAgent ? `<button type="button" class="link-accent" data-ev-agent="${i}">定位 Agents</button>` : ''}
+            <button type="button" class="link-accent" data-ev-trace="${i}">定位 Trace →</button>
+          </span>
+        </div>
+      </div>
+    `;
+    }).join('');
+  }
+
+  function wireEvidenceRefJumps(container, refs, fromLabel) {
+    container.querySelectorAll('[data-ev-trace]').forEach((btn) => {
+      btn.onclick = () => {
+        const ref = refs[Number(btn.dataset.evTrace)];
+        if (ref) jumpToTrace({ sourceId: ref.source_id, eventId: ref.event_id, fromLabel });
+      };
+    });
+    container.querySelectorAll('[data-ev-work]').forEach((btn) => {
+      btn.onclick = () => {
+        const ref = refs[Number(btn.dataset.evWork)];
+        if (ref) jumpToWork({ sourceId: ref.source_id, eventId: ref.event_id, line: Number.isInteger(ref.line) ? ref.line : null, fromLabel });
+      };
+    });
+    container.querySelectorAll('[data-ev-agent]').forEach((btn) => {
+      btn.onclick = () => {
+        const ref = refs[Number(btn.dataset.evAgent)];
+        if (!ref) return;
+        const rawAgent = ref.resolved_agent_id || ref.agent_id || null;
+        const targetId = rawAgent === 'root' ? '__root__' : rawAgent;
+        jumpToAgents({ sourceId: ref.source_id, agentId: targetId, fromLabel });
+      };
+    });
+  }
+
+  function openEvolveDrawer(kind, key) {
+    const ev = state.evolve || { pending_proposals: [], rules: [] };
+    if (kind === 'proposal') {
+      const p = (ev.pending_proposals || []).find((x) => x.proposal_hash === key);
+      if (!p) return;
+      state.nav.evolve.proposal_hash = p.proposal_hash;
+      state.nav.evolve.drawer_open = true;
+      state.nav.evolve.drawer_kind = 'proposal';
+
+      const badge = (p.eval_badge && typeof p.eval_badge === 'object') ? p.eval_badge : {};
+      const evalVerified = isEvalBadgeVerified(badge);
+      const sessText = Number.isInteger(p.distinct_sessions) ? `跨 ${p.distinct_sessions} 会话` : '会话数未知';
+      const shortTitle = (p.diff_lines?.[0] || '').replace(/^\+\s*/, '').trim() || String(p.cluster_key || '');
+
+      $('drawerSub').textContent = `Dreaming 提案 · ${sessText} · hash=${String(p.proposal_hash).slice(0, 12)}`;
+      $('drawerTitle').textContent = `待决规则 · ${p.target_file}`;
+      $('drawerBody').innerHTML = `
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;" id="drawerEvalBadges">
+          <span class="pill ${badge.l1_gate === 'PASSED' ? 'ok' : 'fail'}">${badge.l1_gate === 'PASSED' ? 'L1 门禁通过' : 'L1 门禁未通过/缺失'}</span>
+          <span class="pill ${badge.target_whitelisted === true ? '' : 'amber'}">${badge.target_whitelisted === true ? '白名单目标已核验' : '目标白名单未核验'}</span>
+          <span class="pill ${badge.verbatim_anchored === true ? '' : 'amber'}">${badge.verbatim_anchored === true ? '逐字证据已锚定' : '逐字证据未核验'}</span>
+          <span class="pill mono">${esc(p.detector || 'unregistered')}</span>
+        </div>
+        <h2>${esc(shortTitle)}</h2>
+        <div class="d-label">跨会话逐字原话证据（${(p.evidence_refs || []).length} 处）</div>
+        ${renderEvidenceRefsHtml(p.evidence_refs || [])}
+        <div class="d-label">拟写入规则 Diff · ${esc(p.target_file)}</div>
+        <pre class="diff">${esc((p.diff_lines || []).join('\n'))}</pre>
+      `;
+      $('drawerFoot').innerHTML = `
+        ${!evalVerified ? '<div class="pill fail" style="white-space:normal;border-radius:8px;padding:8px 10px;">Eval 门禁信息不完整或未通过，已禁止执行审批写入。</div>' : ''}
+        ${!ev.repo_configured ? '<div class="pill amber" style="white-space:normal;border-radius:8px;padding:8px 10px;">未配置 PRC_REPO_ROOT，无法执行受控写盘。</div>' : ''}
+        <button type="button" class="btn-primary" id="applyProposalBtn" ${(!evalVerified || !ev.repo_configured || !p.target_pre_sha256) ? 'disabled' : ''}>
+          采纳并安全写入 ${esc(p.target_file)}
+        </button>
+        <div class="ignore-row">
+          <select id="ignoreReasonSelect" class="form-select" style="height:34px;padding:0 10px;font-size:12.5px;">
+            <option value="not_now">暂不采纳（not_now · 不污染漂移负样本）</option>
+            <option value="duplicate_rule">已有类似规则（duplicate_rule · 不污染负样本）</option>
+            <option value="too_broad">规则过于宽泛（too_broad · 不污染负样本）</option>
+            <option value="normal_debug">正常排错误报（normal_debug · 反哺 Eval 负样本）</option>
+            <option value="one_off_noise">单次偶发噪音（one_off_noise · 反哺 Eval 负样本）</option>
+          </select>
+          <button type="button" class="btn" id="ignoreProposalBtn">忽略</button>
+        </div>
+      `;
+
+      wireEvidenceRefJumps($('drawerBody'), p.evidence_refs || [], 'Evolve 规则抽屉');
+
+      const setDrawerBusy = (busy) => {
+        if ($('applyProposalBtn')) $('applyProposalBtn').disabled = busy || !evalVerified || !ev.repo_configured || !p.target_pre_sha256;
+        if ($('ignoreProposalBtn')) $('ignoreProposalBtn').disabled = busy;
+        if ($('ignoreReasonSelect')) $('ignoreReasonSelect').disabled = busy;
+      };
+
+      $('applyProposalBtn').onclick = async () => {
+        setDrawerBusy(true);
+        $('applyProposalBtn').textContent = '写入并记账中…';
+        try {
+          const res = await apiPost('/api/v1/evolve/apply', {
+            proposal_hash: p.proposal_hash,
+            expected_pre_sha256: p.target_pre_sha256,
+          });
+          if (res.evolve) {
+            state.evolve = res.evolve;
+            updatePendingBadge(state.evolve.pending_proposals?.length || 0);
+          } else {
+            await loadEvolve().catch(() => {});
+          }
+          closeEvolveDrawer(true);
+          state.nav.evolve.tab = 'ledger';
+          if (res.refresh_error) {
+            showToast(`已安全提交写入 ${res.target_file}（${res.rule_id}），但界面状态刷新失败，请点击刷新对账。`, 'err');
+          } else {
+            showToast(`已安全写入 ${res.target_file} 并记入台账（${res.rule_id}）`, 'ok');
+          }
+          renderSurface();
+        } catch (err) {
+          showToast(`写入被拦截（HTTP ${err.status || '?'}）：${err.message}`, 'err');
+          await loadEvolve().catch(() => {});
+          const stillPending = (state.evolve?.pending_proposals || []).some((x) => x.proposal_hash === p.proposal_hash);
+          if (stillPending) openEvolveDrawer('proposal', p.proposal_hash);
+          else { closeEvolveDrawer(true); renderSurface(); }
+        }
+      };
+
+      $('ignoreProposalBtn').onclick = async () => {
+        const reason = $('ignoreReasonSelect').value;
+        setDrawerBusy(true);
+        $('ignoreProposalBtn').textContent = '提交中…';
+        try {
+          const res = await apiPost('/api/v1/evolve/ignore', { proposal_hash: p.proposal_hash, reason });
+          if (res.evolve) {
+            state.evolve = res.evolve;
+            updatePendingBadge(state.evolve.pending_proposals?.length || 0);
+          } else {
+            await loadEvolve().catch(() => {});
+          }
+          closeEvolveDrawer(true);
+          if (res.refresh_error) {
+            showToast(`已提交忽略记录（标签：${reason}），但界面状态刷新失败，请刷新对账。`, 'err');
+          } else {
+            showToast(`已忽略提案（标签：${reason}，反哺漂移负样本=${res.ignore_record?.feeds_drift_negative_set ? '是' : '否'}）`, 'ok');
+          }
+          renderSurface();
+        } catch (err) {
+          showToast(`忽略操作失败（HTTP ${err.status || '?'}）：${err.message}`, 'err');
+          setDrawerBusy(false);
+          $('ignoreProposalBtn').textContent = '忽略';
+        }
+      };
+
+      $('evolveDrawerBackdrop').classList.remove('hidden');
+      $('evolveDrawer').classList.remove('hidden');
+      $('evolveDrawer').setAttribute('aria-hidden', 'false');
+      return;
+    }
+
+    // Ledger rule detail + Safe Undo
+    const r = (ev.rules || []).find((x) => x.rule_id === key);
+    if (!r) return;
+    state.nav.evolve.proposal_hash = r.rule_id;
+    state.nav.evolve.drawer_open = true;
+    state.nav.evolve.drawer_kind = 'rule';
+    const aud = r.audit || {};
+
+    $('drawerSub').textContent = `规则复核台账 · ${r.target_file} · 生效于 ${r.applied_at || '-'}`;
+    $('drawerTitle').textContent = r.rule_id;
+    $('drawerBody').innerHTML = `
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+        <span class="pill ${r.status === 'ACTIVE' ? 'ok' : ''}">账本状态：${esc(r.status)}</span>
+        <span class="pill ${aud.status === 'RECURRED' ? 'fail' : (aud.status === 'NO_RECURRENCE_OBSERVED' ? 'ok' : 'amber')}">审计结果：${esc(aud.status || 'WATCHING')}</span>
+        <span class="pill mono">${esc(r.detector || '-')}</span>
+      </div>
+      <div class="d-label">写入内容</div>
+      <pre class="diff">${esc((r.rule_lines || []).join('\n'))}</pre>
+      <div class="d-label">复发审计明细（绝不把 0 命中夸大为因果有效）</div>
+      <div class="note" style="margin-top:0;">
+        <div>原因码：<code class="mono">${esc(aud.reason || '-')}</code></div>
+        <div class="audit-stat-strip">
+          <span class="audit-stat-item">生效后复发命中：<strong>${safeInt(aud.post_hits, '0')}</strong></span>
+          <span class="audit-stat-item">完整已加载干净会话：<strong>${safeInt(aud.verified_clean_sessions, '0')}</strong></span>
+          <span class="audit-stat-item">缺日志/未确认加载：<strong>${safeInt(aud.incomplete_or_unloaded_sessions, '0')}</strong></span>
+        </div>
+      </div>
+      ${(r.evidence_refs || []).length ? `
+        <div class="d-label">采纳来源逐字证据（${r.evidence_refs.length} 处）</div>
+        ${renderEvidenceRefsHtml(r.evidence_refs)}
+      ` : ''}
+    `;
+    if ((r.evidence_refs || []).length) {
+      wireEvidenceRefJumps($('drawerBody'), r.evidence_refs, 'Evolve 台账抽屉');
+    }
+    $('drawerFoot').innerHTML = r.status === 'ACTIVE' ? `
+      <button type="button" class="btn" id="undoRuleBtn" ${!ev.repo_configured ? 'disabled' : ''}>安全撤销此规则（Safe Undo · 保留后续无关编辑）</button>
+    ` : `<div class="muted" style="font-size:13px;">已于 ${esc(r.reverted_at || '-')} 撤销（模式：${esc(r.revert_mode || '-')}），已停止复发追踪。</div>`;
+
+    if ($('undoRuleBtn')) {
+      $('undoRuleBtn').onclick = async () => {
+        const bUndo = $('undoRuleBtn');
+        bUndo.disabled = true;
+        bUndo.textContent = '撤销中…';
+        try {
+          const res = await apiPost('/api/v1/evolve/undo', { rule_id: r.rule_id });
+          if (res.evolve) {
+            state.evolve = res.evolve;
+          } else {
+            await loadEvolve().catch(() => {});
+          }
+          closeEvolveDrawer(true);
+          if (res.refresh_error) {
+            showToast(`安全撤销已提交（${res.rule_id} · ${res.revert_mode}），但界面状态刷新失败，请刷新对账。`, 'err');
+          } else {
+            showToast(`安全撤销成功（${res.rule_id} · ${res.revert_mode}）`, 'ok');
+          }
+          renderSurface();
+        } catch (err) {
+          showToast(`安全撤销被拦截（HTTP ${err.status || '?'}）：${err.message}`, 'err');
+          await loadEvolve().catch(() => {});
+          openEvolveDrawer('rule', r.rule_id);
+        }
+      };
+    }
+    $('evolveDrawerBackdrop').classList.remove('hidden');
+    $('evolveDrawer').classList.remove('hidden');
+    $('evolveDrawer').setAttribute('aria-hidden', 'false');
+  }
+
+  function closeEvolveDrawer(clearNav = true) {
+    $('evolveDrawerBackdrop').classList.add('hidden');
+    $('evolveDrawer').classList.add('hidden');
+    $('evolveDrawer').setAttribute('aria-hidden', 'true');
+    if (clearNav) {
+      state.nav.evolve.drawer_open = false;
+      state.nav.evolve.proposal_hash = null;
+      state.nav.evolve.drawer_kind = null;
+    }
+  }
+
+  // ---------- Import Modal ----------
+  function syncImportProviderUi() {
+    const prov = $('importProvider')?.value;
+    const subInput = $('importSubFiles');
+    if (!subInput) return;
+    if (prov === 'tracevista') {
+      subInput.value = '';
+      subInput.disabled = true;
+    } else {
+      subInput.disabled = false;
+    }
+  }
+
+  function openImportModal() {
+    $('importError').classList.add('hidden');
+    $('importForm').reset();
+    syncImportProviderUi();
+    $('importModalBackdrop').classList.remove('hidden');
+  }
+
+  function closeImportModal() {
+    $('importModalBackdrop').classList.add('hidden');
+  }
+
+  async function handleImportSubmit(e) {
+    e.preventDefault();
+    const errEl = $('importError');
+    errEl.classList.add('hidden');
+    const provider = $('importProvider').value;
+    const projectId = $('importProject').value.trim();
+    const mainInput = $('importFile');
+    const subInput = $('importSubFiles');
+    const rawText = $('importRawText').value;
+
+    let filename = provider === 'tracevista' ? 'export.agent-state.json' : 'session.jsonl';
+    let content = rawText;
+    if (mainInput.files && mainInput.files[0]) {
+      filename = mainInput.files[0].name;
+      content = await mainInput.files[0].text();
+    }
+    if (!content.trim()) {
+      errEl.textContent = '请选择日志文件或粘贴日志内容。';
+      errEl.classList.remove('hidden');
+      return;
+    }
+
+    const subagentFiles = [];
+    if (subInput.files && subInput.files.length) {
+      for (const f of subInput.files) {
+        subagentFiles.push({ filename: f.name, content: await f.text() });
+      }
+    }
+
+    const btn = $('submitImportBtn');
+    btn.disabled = true;
+    btn.textContent = '验证并导入中…';
+    try {
+      const res = await apiPost('/api/v1/import', {
+        provider,
+        filename,
+        content,
+        project_id: projectId || null,
+        subagent_files: subagentFiles,
+      });
+      await bootstrap(res.source.source_id);
+      closeImportModal();
+      showToast(
+        res.deduplicated
+          ? `该日志已存在（幂等去重，共 ${safeInt(res.event_count, '0')} 条事件）`
+          : `导入成功：${res.source.provider} · ${safeInt(res.event_count, '0')} 条规范事件`,
+        'ok'
+      );
+    } catch (err) {
+      errEl.textContent = `导入失败：${err.message}`;
+      errEl.classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '验证并导入到 PRC';
+    }
+  }
+
+  // ---------- Event Wiring ----------
+  function init() {
+    document.querySelectorAll('.stab').forEach((btn) => {
+      btn.onclick = async () => {
+        const target = btn.dataset.surface;
+        if (target === state.currentSurface) return;
+        captureCurrentScroll();
+        state.currentSurface = target;
+        syncHeader();
+        if (target === 'evolve') {
+          await loadEvolve().catch((err) => showToast(`刷新 Evolve 状态失败：${err.message}`, 'err'));
+        }
+        renderSurface({ restoreScroll: target === 'trace', skipAutoFit: state.nav.agents.fitted });
+      };
+    });
+
+    $('runSelect').onchange = async (e) => {
+      const sid = e.target.value;
+      if (!sid) return;
+      state.navStack = [];
+      renderReturnBar();
+      const ok = await loadRun(sid);
+      if (ok) renderSurface();
+    };
+
+    $('returnBtn').onclick = () => popReturnFrame();
+    $('openImportBtn').onclick = openImportModal;
+    $('importProvider').onchange = syncImportProviderUi;
+    $('closeImportBtn').onclick = closeImportModal;
+    $('cancelImportBtn').onclick = closeImportModal;
+    $('importForm').onsubmit = handleImportSubmit;
+    $('closeDrawerBtn').onclick = () => closeEvolveDrawer(true);
+    $('evolveDrawerBackdrop').onclick = () => closeEvolveDrawer(true);
+    $('closeEventModalBtn').onclick = () => $('eventModalBackdrop').classList.add('hidden');
+    $('eventModalBackdrop').onclick = (e) => { if (e.target === $('eventModalBackdrop')) $('eventModalBackdrop').classList.add('hidden'); };
+    $('copyEventBtn').onclick = () => {
+      navigator.clipboard?.writeText(state.modalCopyText).catch(() => {});
+      $('copyEventBtn').textContent = '已复制 ✓';
+      setTimeout(() => { if ($('copyEventBtn')) $('copyEventBtn').textContent = '复制全文'; }, 1000);
+    };
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (!$('eventModalBackdrop').classList.contains('hidden')) $('eventModalBackdrop').classList.add('hidden');
+      else if (!$('importModalBackdrop').classList.contains('hidden')) closeImportModal();
+      else if (!$('evolveDrawer').classList.contains('hidden')) closeEvolveDrawer(true);
+    });
+
+    bootstrap().catch((err) => {
+      showToast(`初始化失败：${err.message}`, 'err');
+    });
+  }
+
+  init();
+})();

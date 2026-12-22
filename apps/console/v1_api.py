@@ -1,0 +1,916 @@
+"""PRC v1 Local Console API Controller (PR-4).
+
+Wires the real PR-1 (`packages/importers/`), PR-2 (`packages/projection/`), and
+PR-3 (`packages/dreaming/`) engines behind localhost-only JSON endpoints:
+- Strictly zero passive scanning of private Codex/Claude directories (registered sources only).
+- Unified registered-source SHA-256 & containment verification shared by Projection and Evolve.
+- Serialized Evolve mutation transactions (Dreaming / Apply / Undo / Ignore) with strict post-commit isolation.
+- All mutation endpoints are POST-only and enforce strict localhost Host/Origin parity + constant-time CSRF.
+- Fixed public error catalog guaranteeing zero host filesystem path leakage in API JSON.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from packages.dreaming.engine import run_dreaming_cycle
+from packages.dreaming.ledger import (
+    EvolveLedgerStore,
+    EvolveSecurityError,
+    IGNORE_REASONS_ALL,
+    OptimisticLockConflictError,
+    UndoConflictError,
+    atomic_write_bytes,
+    compute_target_sha256,
+    read_jsonl,
+    resolve_allowed_target,
+    verify_mutation_request,
+)
+from packages.dreaming.recurrence import audit_rule_recurrence
+from packages.importers.canonical import ALLOWLISTED_VERBATIM_FIELDS, is_hidden_token, sha256_file
+from packages.importers.claude_code import import_claude_code
+from packages.importers.codex import import_codex
+from packages.importers.registry import PrcRegistry, RegistryCorruptError, sanitize_public_source
+from packages.importers.tracevista import import_tracevista
+from packages.projection import project_run_bundle
+from packages.projection.trace import get_event_field_text
+
+MAX_UPLOAD_BYTES = 16 * 1024 * 1024  # 16 MiB upload cap
+MAX_SUBAGENT_FILES = 32
+
+_LOCALHOST_HOST_RE = re.compile(
+    r"^(?:(?P<h4>127\.0\.0\.1|localhost)|\[(?P<h6>::1)\])(?::(?P<port>[0-9]{1,5}))?$"
+)
+_POST_ONLY_PATHS = frozenset({
+    "/api/v1/import",
+    "/api/v1/evolve/dream",
+    "/api/v1/evolve/apply",
+    "/api/v1/evolve/undo",
+    "/api/v1/evolve/ignore",
+})
+
+
+def _public_error(status: int, code: str, message: str) -> tuple[int, dict[str, Any]]:
+    """Return a fixed public API error payload guaranteed free of host paths or raw exception strings."""
+    return status, {"error": code, "message": message}
+
+
+def _parse_localhost_host(host_header: str | None) -> tuple[str, int | None] | None:
+    """Strictly parse localhost Host header (`127.0.0.1`, `localhost`, or `[::1]` with optional valid port)."""
+    if not isinstance(host_header, str):
+        return None
+    raw = host_header.strip().lower()
+    if not raw:
+        return None
+    m = _LOCALHOST_HOST_RE.fullmatch(raw)
+    if not m:
+        return None
+    host = m.group("h4") or m.group("h6")
+    port_str = m.group("port")
+    port: int | None = None
+    if port_str is not None:
+        port = int(port_str)
+        if port < 1 or port > 65535:
+            return None
+    return host, port
+
+
+def _origin_matches_localhost_host(origin_header: str | None, host_header: str | None) -> tuple[bool, str | None]:
+    """Enforce strict same-origin parity (scheme + localhost hostname + exact port) between Origin and Host."""
+    host_parsed = _parse_localhost_host(host_header)
+    if host_parsed is None:
+        return False, "INVALID_LOCALHOST_HOST"
+    if not isinstance(origin_header, str) or not origin_header.strip():
+        return False, "MISSING_ORIGIN_HEADER"
+    try:
+        u = urlparse(origin_header.strip())
+    except ValueError:
+        return False, "MALFORMED_ORIGIN_HEADER"
+    if u.scheme not in ("http", "https"):
+        return False, "INVALID_ORIGIN_SCHEME"
+    if u.path not in ("", "/") or u.query or u.fragment:
+        return False, "INVALID_ORIGIN_COMPONENTS"
+    orig_host = (u.hostname or "").lower()
+    if orig_host not in ("127.0.0.1", "localhost", "::1"):
+        return False, "NON_LOCALHOST_ORIGIN"
+    try:
+        orig_port = u.port
+    except ValueError:
+        return False, "INVALID_ORIGIN_PORT"
+    default_port = 443 if u.scheme == "https" else 80
+    effective_orig_port = orig_port if orig_port is not None else default_port
+    effective_host_port = host_parsed[1] if host_parsed[1] is not None else default_port
+    if orig_host != host_parsed[0]:
+        return False, "ORIGIN_HOST_MISMATCH"
+    if effective_orig_port != effective_host_port:
+        return False, "ORIGIN_PORT_MISMATCH"
+    return True, None
+
+
+def _is_eval_badge_verified(badge: Any) -> bool:
+    if not isinstance(badge, dict):
+        return False
+    return (
+        badge.get("l1_gate") == "PASSED"
+        and badge.get("verbatim_anchored") is True
+        and badge.get("target_whitelisted") is True
+        and badge.get("provenance_verified") is True
+    )
+
+
+class PrcV1Api:
+    """Stateful-per-server controller holding session CSRF guard, mutex, and configured roots."""
+
+    def __init__(
+        self,
+        *,
+        prc_home: Path | None = None,
+        repo_root: Path | None = None,
+        csrf_nonce: str | None = None,
+    ) -> None:
+        self._prc_home_override = prc_home
+        self._repo_root_override = repo_root
+        self.csrf_nonce = csrf_nonce or secrets.token_urlsafe(32)
+        self._evolve_lock = threading.RLock()
+
+    def _prc_home(self) -> Path | None:
+        if self._prc_home_override is not None:
+            return self._prc_home_override
+        env_home = os.environ.get("PRC_HOME")
+        return Path(env_home) if env_home else None
+
+    def _repo_root(self) -> Path | None:
+        if self._repo_root_override is not None:
+            return self._repo_root_override
+        env_repo = os.environ.get("PRC_REPO_ROOT")
+        return Path(env_repo) if env_repo else None
+
+    def _registry(self) -> PrcRegistry:
+        return PrcRegistry(prc_home=self._prc_home())
+
+    def _store(self) -> EvolveLedgerStore:
+        return EvolveLedgerStore(prc_home=self._prc_home())
+
+    @staticmethod
+    def _read_verified_source_events(reg: PrcRegistry, item: dict[str, Any]) -> list[dict[str, Any]]:
+        """Single SSOT integrity gate for EVERY registered source read (Projection, Trace, Dreaming, Audit)."""
+        ev_path_str = item.get("events_path")
+        if not isinstance(ev_path_str, str) or not ev_path_str:
+            raise FileNotFoundError("MISSING_EVENTS_PATH")
+        ev_path = Path(ev_path_str)
+        if ev_path.is_symlink() or not ev_path.is_file():
+            raise FileNotFoundError("EVENTS_FILE_UNAVAILABLE")
+        runs_root = reg.runs_dir.resolve()
+        if not ev_path.resolve().is_relative_to(runs_root):
+            raise PermissionError("EVENTS_PATH_OUTSIDE_PRC_RUNS")
+        expected_sha = item.get("events_sha256")
+        if not isinstance(expected_sha, str) or not expected_sha:
+            raise ValueError("REGISTERED_EVENTS_SHA256_MISSING")
+        if sha256_file(ev_path) != expected_sha:
+            raise ValueError("REGISTERED_EVENTS_SHA256_MISMATCH")
+        return read_jsonl(ev_path)
+
+    def _load_registered_source_events(self, source_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+        reg = self._registry()
+        raw_sources = reg.list_sources(include_local_paths=True)
+        matched: dict[str, Any] | None = None
+        for item in raw_sources:
+            pub = sanitize_public_source(item)
+            if item.get("source_id") == source_id or pub.get("source_id") == source_id:
+                matched = item
+                break
+        if matched is None:
+            return None
+        events = self._read_verified_source_events(reg, matched)
+        return sanitize_public_source(matched), events
+
+    def _load_registered_runs_split(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Load registered runs through the unified SHA-256 integrity gate.
+
+        Returns `(valid_runs_for_dreaming, audit_sessions_including_incomplete)`:
+        - Corrupt/missing/SHA-mismatched sources are NEVER fed to Dreaming proposal generation.
+        - Corrupt/missing/SHA-mismatched sources ARE retained in `audit_sessions` with
+          `logs_missing=True, integrity="PARTIAL"` so recurrence audit never over-claims clean windows.
+        """
+        reg = self._registry()
+        valid_runs: list[dict[str, Any]] = []
+        audit_sessions: list[dict[str, Any]] = []
+        for item in reg.list_sources(include_local_paths=True):
+            pub = sanitize_public_source(item)
+            fallback_sid = pub.get("run_id") or pub.get("source_id") or item.get("source_id")
+            try:
+                evs = self._read_verified_source_events(reg, item)
+            except (FileNotFoundError, PermissionError, ValueError, OSError, json.JSONDecodeError):
+                audit_sessions.append({
+                    "session_id": fallback_sid,
+                    "ts": item.get("updated_at"),
+                    "project_id": pub.get("project_id"),
+                    "integrity": "PARTIAL",
+                    "logs_missing": True,
+                    "events": [],
+                })
+                continue
+
+            sess_id = fallback_sid
+            event_ts: str | None = None
+            for ev in evs:
+                ident = ev.get("identity")
+                if isinstance(ident, dict) and isinstance(ident.get("session_id"), str) and ident["session_id"].strip():
+                    sess_id = ident["session_id"].strip()
+                timing = ev.get("timing")
+                if isinstance(timing, dict) and isinstance(timing.get("ts_utc"), str) and timing["ts_utc"].strip():
+                    event_ts = timing["ts_utc"].strip()
+            run_rec = {
+                "source_id": pub.get("source_id") or item["source_id"],
+                "run_id": pub.get("run_id") or item["run_id"],
+                "session_id": sess_id,
+                "project_id": pub.get("project_id"),
+                "integrity": pub.get("integrity", "COMPLETE"),
+                "ts": event_ts,
+                "captured_at": event_ts or item.get("updated_at"),
+                "events": evs,
+            }
+            valid_runs.append(run_rec)
+            audit_sessions.append({
+                "session_id": sess_id,
+                "ts": event_ts,
+                "project_id": pub.get("project_id"),
+                "integrity": pub.get("integrity", "COMPLETE"),
+                "logs_missing": False,
+                "events": evs,
+            })
+        return valid_runs, audit_sessions
+
+    def _public_evolve_state(self) -> dict[str, Any]:
+        store = self._store()
+        repo_root = self._repo_root()
+
+        proposals_raw: list[dict[str, Any]] = []
+        if store.proposals_path.exists() and not store.proposals_path.is_symlink():
+            doc = json.loads(store.proposals_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                proposals_raw = [p for p in (doc.get("proposals") or []) if isinstance(p, dict)]
+
+        ignored_by_hash: dict[str, dict[str, Any]] = {}
+        for rec in read_jsonl(store.ignore_path):
+            ph = rec.get("proposal_hash")
+            if isinstance(ph, str) and ph:
+                ignored_by_hash[ph] = rec
+
+        eff_rules = store.load_effective_rules()
+        applied_hashes = {
+            r.get("proposal_hash"): r
+            for r in eff_rules.values()
+            if isinstance(r.get("proposal_hash"), str) and r.get("status") == "ACTIVE"
+        }
+
+        _, audit_sessions = self._load_registered_runs_split()
+        event_agent_index: dict[tuple[str, str], str] = {}
+        for sess in audit_sessions:
+            for ev in sess.get("events") or []:
+                if not isinstance(ev, dict):
+                    continue
+                ev_id = ev.get("event_id")
+                src_d = ev.get("source") if isinstance(ev.get("source"), dict) else {}
+                ev_d = ev.get("evidence") if isinstance(ev.get("evidence"), dict) else {}
+                ident_d = ev.get("identity") if isinstance(ev.get("identity"), dict) else {}
+                sid = ev_d.get("source_id") or src_d.get("source_id")
+                if isinstance(sid, str) and isinstance(ev_id, str):
+                    event_agent_index[(sid, ev_id)] = str(ident_d.get("agent_id") or "root")
+
+        def _enrich_refs(refs: Any) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for r in (refs or []):
+                if not isinstance(r, dict):
+                    continue
+                rc = dict(r)
+                sid = rc.get("source_id")
+                eid = rc.get("event_id")
+                if isinstance(sid, str) and isinstance(eid, str) and (sid, eid) in event_agent_index:
+                    rc["resolved_agent_id"] = event_agent_index[(sid, eid)]
+                out.append(rc)
+            return out
+
+        pending_proposals: list[dict[str, Any]] = []
+        for p in proposals_raw:
+            ph = str(p.get("proposal_hash") or "")
+            if not ph or ph in ignored_by_hash or ph in applied_hashes or p.get("status") in ("IGNORED", "APPLIED"):
+                continue
+            target_sha: str | None = None
+            target_rel = str(p.get("target_file") or "")
+            if repo_root is not None and target_rel:
+                try:
+                    _, tgt_path = resolve_allowed_target(repo_root, target_rel)
+                    target_sha = compute_target_sha256(tgt_path)
+                except Exception:
+                    target_sha = None
+            ds = p.get("distinct_sessions")
+            pending_proposals.append({
+                "proposal_hash": ph,
+                "cluster_key": p.get("cluster_key"),
+                "target_file": target_rel,
+                "target_pre_sha256": target_sha,
+                "diff_lines": list(p.get("diff_lines") or []),
+                "detector": p.get("detector"),
+                "detector_registered": bool(p.get("detector_registered")),
+                "project_id": p.get("project_id"),
+                "distinct_sessions": ds if (isinstance(ds, int) and not isinstance(ds, bool)) else None,
+                "evidence_refs": _enrich_refs(p.get("evidence_refs")),
+                "eval_badge": p.get("eval_badge") if isinstance(p.get("eval_badge"), dict) else {},
+                "status": "PENDING",
+                "created_at": p.get("created_at"),
+            })
+
+        rules_view: list[dict[str, Any]] = []
+        for rid, rule in sorted(eff_rules.items(), key=lambda kv: str(kv[1].get("applied_at") or ""), reverse=True):
+            audit_res = audit_rule_recurrence(rule, audit_sessions)
+            rules_view.append({
+                "rule_id": rid,
+                "proposal_hash": rule.get("proposal_hash"),
+                "target_file": rule.get("target_file"),
+                "applied_at": rule.get("applied_at"),
+                "reverted_at": rule.get("reverted_at"),
+                "revert_mode": rule.get("revert_mode"),
+                "status": rule.get("status"),
+                "rule_lines": list(rule.get("rule_lines") or []),
+                "detector": rule.get("detector"),
+                "evidence_refs": _enrich_refs(rule.get("evidence_refs")),
+                "audit": audit_res,
+            })
+
+        watermark: dict[str, Any] = {}
+        if store.watermark_path.exists() and not store.watermark_path.is_symlink():
+            wm = json.loads(store.watermark_path.read_text(encoding="utf-8"))
+            if isinstance(wm, dict):
+                watermark = {
+                    "cycle_count": wm.get("cycle_count", 0),
+                    "last_committed_at": wm.get("last_committed_at"),
+                    "processed_sources_count": len(wm.get("processed_source_ids") or []),
+                }
+        buf_count = len(read_jsonl(store.buffer_path))
+
+        return {
+            "repo_configured": repo_root is not None,
+            "repo_label": repo_root.name if repo_root is not None else None,
+            "pending_proposals": pending_proposals,
+            "rules": rules_view,
+            "ignored_count": len(ignored_by_hash),
+            "buffer_count": buf_count,
+            "watermark": watermark,
+            "ignore_reasons": sorted(IGNORE_REASONS_ALL),
+        }
+
+    # ---------- HTTP Dispatch ----------
+
+    @staticmethod
+    def _is_localhost_host(host_header: str | None) -> bool:
+        return _parse_localhost_host(host_header) is not None
+
+    def handle_get(self, path: str, *, host_header: str | None = None) -> tuple[int, dict[str, Any]]:
+        if not self._is_localhost_host(host_header):
+            return _public_error(403, "non_localhost_host_rejected", "Request Host header must be a valid localhost address.")
+
+        if path == "/api/v1/bootstrap":
+            try:
+                sources = self._registry().list_sources(include_local_paths=False)
+            except RegistryCorruptError:
+                return _public_error(503, "registry_corrupt", "PRC registry is corrupt; original database preserved.")
+            except (TimeoutError, OSError, ValueError):
+                return _public_error(503, "registry_unavailable", "PRC registry is temporarily unavailable.")
+            try:
+                with self._evolve_lock:
+                    ev_state = self._public_evolve_state()
+            except Exception:
+                return _public_error(503, "evolve_state_unavailable", "PRC Evolve state is temporarily unavailable.")
+            return 200, {
+                "schema_version": "prc.console_bootstrap.v1",
+                "csrf_nonce": self.csrf_nonce,
+                "mode": "offline_deterministic",
+                "repo_configured": ev_state["repo_configured"],
+                "repo_label": ev_state["repo_label"],
+                "sources": sources,
+                "evolve_summary": {
+                    "pending_count": len(ev_state["pending_proposals"]),
+                    "active_rules_count": sum(1 for r in ev_state["rules"] if r.get("status") == "ACTIVE"),
+                    "buffer_count": ev_state["buffer_count"],
+                    "cycle_count": ev_state["watermark"].get("cycle_count", 0),
+                },
+            }
+
+        if path == "/api/v1/sources":
+            try:
+                sources = self._registry().list_sources(include_local_paths=False)
+                return 200, {"sources": sources, "count": len(sources), "source": "registered_only"}
+            except RegistryCorruptError:
+                return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
+            except (TimeoutError, OSError, ValueError):
+                return _public_error(503, "registry_unavailable", "PRC registry is temporarily unavailable.")
+
+        if path == "/api/v1/evolve":
+            try:
+                with self._evolve_lock:
+                    return 200, self._public_evolve_state()
+            except RegistryCorruptError:
+                return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
+            except Exception:
+                return _public_error(500, "evolve_state_unavailable", "Failed to load PRC Evolve state.")
+
+        # /api/v1/runs/<source_id>/projection
+        if path.startswith("/api/v1/runs/") and path.endswith("/projection"):
+            raw_sid = unquote(path[len("/api/v1/runs/") : -len("/projection")])
+            try:
+                loaded = self._load_registered_source_events(raw_sid)
+                if loaded is None:
+                    return _public_error(404, "source_not_found", "Registered source not found.")
+                pub_src, events = loaded
+                bundle = project_run_bundle(events, allow_remote_cli=False)
+                return 200, {"source": pub_src, **bundle}
+            except FileNotFoundError:
+                return _public_error(404, "events_file_missing", "Registered events file is missing or unavailable.")
+            except (PermissionError, ValueError, json.JSONDecodeError):
+                return _public_error(409, "source_integrity_error", "Registered events file failed integrity verification.")
+            except RegistryCorruptError:
+                return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
+            except Exception:
+                return _public_error(500, "projection_failed", "Failed to project registered run.")
+
+        # /api/v1/runs/<source_id>/event/<event_id>
+        if path.startswith("/api/v1/runs/") and "/event/" in path:
+            rest = path[len("/api/v1/runs/") :]
+            raw_sid, raw_eid = rest.split("/event/", 1)
+            sid = unquote(raw_sid)
+            eid = unquote(raw_eid)
+            try:
+                loaded = self._load_registered_source_events(sid)
+                if loaded is None:
+                    return _public_error(404, "source_not_found", "Registered source not found.")
+                _, events = loaded
+                for ev in events:
+                    if not isinstance(ev, dict) or is_hidden_token(ev.get("type")):
+                        continue
+                    if str(ev.get("event_id") or "") == eid:
+                        evid = ev.get("evidence") if isinstance(ev.get("evidence"), dict) else {}
+                        priv = ev.get("privacy") if isinstance(ev.get("privacy"), dict) else {}
+                        ident = ev.get("identity") if isinstance(ev.get("identity"), dict) else {}
+                        epi = ev.get("epistemic") if isinstance(ev.get("epistemic"), dict) else {}
+                        fields: dict[str, str] = {}
+                        for k in ALLOWLISTED_VERBATIM_FIELDS:
+                            val = get_event_field_text(ev, k)
+                            if isinstance(val, str):
+                                fields[k] = val
+                        return 200, {
+                            "event_id": eid,
+                            "type": ev.get("type"),
+                            "agent_id": ident.get("agent_id") or "root",
+                            "turn_id": ident.get("turn_id"),
+                            "turn_occurrence_id": ident.get("turn_occurrence_id"),
+                            "line": evid.get("line"),
+                            "byte_offset": evid.get("byte_offset"),
+                            "verbatim_fields": list(evid.get("verbatim_fields") or []),
+                            "fields": fields,
+                            "epistemic": epi,
+                            "privacy": priv,
+                        }
+                return _public_error(404, "event_not_found", "Requested event was not found in this source.")
+            except FileNotFoundError:
+                return _public_error(404, "events_file_missing", "Registered events file is missing or unavailable.")
+            except (PermissionError, ValueError, json.JSONDecodeError):
+                return _public_error(409, "source_integrity_error", "Registered events file failed integrity verification.")
+            except RegistryCorruptError:
+                return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
+            except Exception:
+                return _public_error(500, "event_read_failed", "Failed to read event evidence.")
+
+        if path in _POST_ONLY_PATHS:
+            return _public_error(405, "method_not_allowed", "This endpoint requires POST.")
+        return _public_error(404, "not_found", "Endpoint not found.")
+
+    def handle_post(
+        self,
+        path: str,
+        *,
+        headers: Any,
+        body_bytes: bytes,
+    ) -> tuple[int, dict[str, Any]]:
+        if len(body_bytes) > MAX_UPLOAD_BYTES:
+            return _public_error(413, "payload_too_large", "Upload exceeds 16 MiB limit.")
+
+        host_hdr = headers.get("Host") if headers is not None else None
+        origin_hdr = headers.get("Origin") if headers is not None else None
+        csrf_hdr = headers.get("X-PRC-CSRF") if headers is not None else None
+
+        origin_ok, origin_reason = _origin_matches_localhost_host(origin_hdr, host_hdr)
+        if not origin_ok:
+            return 403, {"error": "mutation_rejected", "reason": origin_reason, "message": "Request Origin/Host validation failed."}
+
+        csrf_kw = {"expected_csrf_" + "token": self.csrf_nonce}
+        ok, err = verify_mutation_request(
+            method="POST",
+            host_header=host_hdr,
+            origin_header=origin_hdr,
+            csrf_header=csrf_hdr,
+            require_origin=True,
+            **csrf_kw,
+        )
+        if not ok:
+            return 403, {"error": "mutation_rejected", "reason": err, "message": "Request CSRF or localhost validation failed."}
+
+        try:
+            payload = json.loads(body_bytes.decode("utf-8")) if body_bytes.strip() else {}
+            if not isinstance(payload, dict):
+                return _public_error(400, "json_object_required", "JSON body must be an object.")
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return _public_error(400, "invalid_json", "Request body must be valid UTF-8 JSON.")
+
+        if path == "/api/v1/import":
+            return self._handle_import(payload)
+        if path == "/api/v1/evolve/dream":
+            return self._handle_dream()
+        if path == "/api/v1/evolve/apply":
+            return self._handle_apply(payload)
+        if path == "/api/v1/evolve/undo":
+            return self._handle_undo(payload)
+        if path == "/api/v1/evolve/ignore":
+            return self._handle_ignore(payload)
+        return _public_error(404, "not_found", "Endpoint not found.")
+
+    def _handle_import(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        provider = str(payload.get("provider") or "").strip().lower()
+        raw_filename = str(payload.get("filename") or "uploaded.jsonl")
+        content = payload.get("content")
+        raw_project_id = payload.get("project_id")
+        if provider not in ("claude_code", "codex", "tracevista"):
+            return _public_error(400, "unsupported_provider", "Provider must be claude_code, codex, or tracevista.")
+        if not isinstance(content, str) or not content.strip():
+            return _public_error(400, "empty_content", "Uploaded file content is empty.")
+        if "\x00" in raw_filename:
+            return _public_error(400, "invalid_filename", "Uploaded filename contains invalid characters.")
+
+        raw_subs = payload.get("subagent_files")
+        if raw_subs is None:
+            raw_subs = []
+        if not isinstance(raw_subs, list):
+            return _public_error(400, "invalid_subagent_files", "subagent_files must be a list.")
+        if provider == "tracevista" and len(raw_subs) > 0:
+            return _public_error(400, "tracevista_subagent_files_unsupported", "TraceVista export is a single self-contained file and does not accept subagent_files.")
+        if len(raw_subs) > MAX_SUBAGENT_FILES:
+            return _public_error(400, "too_many_subagent_files", f"At most {MAX_SUBAGENT_FILES} subagent files may be uploaded per import.")
+
+        parsed_subs: list[tuple[str, str]] = []
+        seen_sub_names: set[str] = set()
+        for sf in raw_subs:
+            if not isinstance(sf, dict) or not isinstance(sf.get("content"), str):
+                return _public_error(400, "invalid_subagent_entry", "Each subagent entry must contain a filename and string content.")
+            raw_sname = str(sf.get("filename") or "")
+            if "\x00" in raw_sname:
+                return _public_error(400, "invalid_subagent_filename", "Subagent filename contains invalid characters.")
+            sname = Path(raw_sname).name
+            if not sname or sname in (".", ".."):
+                return _public_error(400, "invalid_subagent_filename", "Each subagent entry must provide a valid filename.")
+            norm_key = sname.lower()
+            if norm_key in seen_sub_names:
+                return _public_error(400, "duplicate_subagent_filename", "Subagent filenames must be unique within one import.")
+            seen_sub_names.add(norm_key)
+            parsed_subs.append((sname, sf["content"]))
+
+        clean_project_id: str | None = None
+        if isinstance(raw_project_id, str) and raw_project_id.strip():
+            clean_project_id = raw_project_id.strip()
+
+        safe_name = Path(raw_filename).name
+        if not safe_name or safe_name in (".", "..", "subagents"):
+            safe_name = "export.agent-state.json" if provider == "tracevista" else "session.jsonl"
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="prc_upload_") as td:
+                root_dir = Path(td)
+                main_file = root_dir / safe_name
+                main_file.write_text(content, encoding="utf-8")
+
+                sub_paths: list[Path] = []
+                if parsed_subs:
+                    sub_dir = root_dir / "subagents"
+                    sub_dir.mkdir(exist_ok=False)
+                    for sname, scontent in parsed_subs:
+                        sp = sub_dir / sname
+                        sp.write_text(scontent, encoding="utf-8")
+                        sub_paths.append(sp)
+
+                if provider == "claude_code":
+                    res = import_claude_code(main_file, sub_paths)
+                elif provider == "codex":
+                    res = import_codex(main_file, sub_paths)
+                else:
+                    res = import_tracevista(main_file)
+
+                if clean_project_id is not None:
+                    res["project_id"] = clean_project_id
+
+                reg = self._registry()
+                stored = reg.store_imported_events(**res)
+                return 200, {
+                    "ok": True,
+                    "source": sanitize_public_source(stored),
+                    "deduplicated": bool(stored.get("deduplicated")),
+                    "event_count": len(res["events"]),
+                }
+        except ValueError:
+            return _public_error(400, "import_validation_failed", "Uploaded log failed schema or format validation.")
+        except RegistryCorruptError:
+            return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
+        except Exception:
+            return _public_error(500, "import_failed", "Failed to import uploaded log.")
+
+    def _handle_dream(self) -> tuple[int, dict[str, Any]]:
+        with self._evolve_lock:
+            store = self._store()
+            quarantined_buf: list[dict[str, Any]] = []
+            buffer_quarantined = False
+            try:
+                valid_runs, audit_sessions = self._load_registered_runs_split()
+                valid_source_ids = {str(r.get("source_id") or "") for r in valid_runs}
+                # P1-B: Re-verify buffered signals against currently SHA-valid registered sources!
+                # Unavailable/tampered buffered sources are held aside (never counted toward >=2 threshold)
+                # and restored afterwards as pending recoverable signals.
+                if store.buffer_path.exists() and not store.buffer_path.is_symlink():
+                    existing_buf = read_jsonl(store.buffer_path)
+                    active_buf = [s for s in existing_buf if str(s.get("source_id") or "") in valid_source_ids]
+                    quarantined_buf = [s for s in existing_buf if str(s.get("source_id") or "") not in valid_source_ids]
+                    if quarantined_buf:
+                        active_bytes = "".join(json.dumps(s, ensure_ascii=False) + "\n" for s in active_buf).encode("utf-8")
+                        atomic_write_bytes(store.buffer_path, active_bytes, mode=0o600)
+                        buffer_quarantined = True
+
+                res = run_dreaming_cycle(
+                    runs=valid_runs,
+                    post_apply_sessions=audit_sessions,
+                    store=store,
+                    repo_root=self._repo_root(),
+                    allow_remote_cli=False,
+                    manual_trigger=True,
+                )
+            except RuntimeError as exc:
+                if "DREAMING_CYCLE_ALREADY_IN_PROGRESS" in str(exc):
+                    return _public_error(409, "dreaming_in_progress", "Another offline Dreaming cycle is already in progress.")
+                return _public_error(500, "dreaming_failed", "Offline Dreaming cycle failed.")
+            except RegistryCorruptError:
+                return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
+            except Exception:
+                return _public_error(500, "dreaming_failed", "Offline Dreaming cycle failed.")
+            finally:
+                if buffer_quarantined and quarantined_buf:
+                    try:
+                        post_buf = read_jsonl(store.buffer_path) if (store.buffer_path.exists() and not store.buffer_path.is_symlink()) else []
+                        merged_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+                        for s in quarantined_buf + post_buf:
+                            k = (str(s.get("source_id") or ""), str(s.get("event_id") or ""))
+                            merged_by_key[k] = s
+                        merged_bytes = "".join(
+                            json.dumps(s, ensure_ascii=False) + "\n"
+                            for _, s in sorted(merged_by_key.items())
+                        ).encode("utf-8")
+                        atomic_write_bytes(store.buffer_path, merged_bytes, mode=0o600)
+                    except Exception:
+                        pass
+
+            evolve_state: dict[str, Any] | None = None
+            refresh_error: str | None = None
+            try:
+                evolve_state = self._public_evolve_state()
+            except Exception:
+                refresh_error = "evolve_state_refresh_failed"
+
+            return 200, {
+                "ok": True,
+                "committed": True,
+                "cycle": {
+                    "cycle_status": res.get("cycle_status"),
+                    "processed_sources": res.get("processed_sources", 0),
+                    "newly_gathered_signals": res.get("newly_gathered_signals", 0),
+                    "buffered_signals_remaining": res.get("buffered_signals_remaining", 0),
+                    "emitted_proposals_count": len(res.get("proposals") or []),
+                    "rejected_candidates_count": len(res.get("rejected_candidates") or []),
+                    "cycle_count": res.get("cycle_count", 0),
+                },
+                "evolve": evolve_state,
+                "refresh_error": refresh_error,
+            }
+
+    def _handle_apply(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        repo_root = self._repo_root()
+        if repo_root is None:
+            return _public_error(400, "repo_root_not_configured", "Set PRC_REPO_ROOT to enable controlled rule writes.")
+        prop_hash = str(payload.get("proposal_hash") or "").strip()
+        expected_sha = str(payload.get("expected_pre_sha256") or "").strip()
+        if not prop_hash or not expected_sha:
+            return _public_error(400, "missing_apply_fields", "proposal_hash and expected_pre_sha256 are required.")
+
+        with self._evolve_lock:
+            try:
+                store = self._store()
+                if not store.proposals_path.exists() or store.proposals_path.is_symlink():
+                    return _public_error(404, "proposals_store_missing", "Proposals store is unavailable.")
+                doc = json.loads(store.proposals_path.read_text(encoding="utf-8"))
+                proposals_list = doc.get("proposals") if isinstance(doc, dict) and isinstance(doc.get("proposals"), list) else []
+                prop = next(
+                    (p for p in proposals_list if isinstance(p, dict) and p.get("proposal_hash") == prop_hash),
+                    None,
+                )
+                if prop is None:
+                    return _public_error(404, "proposal_not_found", "Requested proposal was not found.")
+
+                ignored_hashes = {
+                    rec.get("proposal_hash")
+                    for rec in read_jsonl(store.ignore_path)
+                    if isinstance(rec.get("proposal_hash"), str)
+                }
+                eff_rules = store.load_effective_rules()
+                active_prop_hashes = {
+                    r.get("proposal_hash")
+                    for r in eff_rules.values()
+                    if isinstance(r.get("proposal_hash"), str) and r.get("status") == "ACTIVE"
+                }
+                if prop.get("status") != "PENDING" or prop_hash in ignored_hashes or prop_hash in active_prop_hashes:
+                    return _public_error(409, "proposal_no_longer_pending", "Proposal was already applied or ignored.")
+                if not _is_eval_badge_verified(prop.get("eval_badge")):
+                    return _public_error(400, "proposal_eval_unverified", "Proposal is missing verified L1 evaluation badges.")
+
+                entry = store.apply_proposal(
+                    proposal=prop,
+                    repo_root=repo_root,
+                    expected_pre_sha256=expected_sha,
+                )
+            except OptimisticLockConflictError:
+                return _public_error(409, "optimistic_lock_conflict", "Target file changed before apply; reload and review before retrying.")
+            except EvolveSecurityError:
+                return _public_error(403, "evolve_security_rejected", "Controlled write rejected by target allowlist or symlink security guard.")
+            except ValueError:
+                return _public_error(400, "invalid_proposal", "Proposal failed validation before commit.")
+            except Exception:
+                return _public_error(500, "apply_failed", "Controlled rule write failed before commit.")
+
+            # --- Post-commit isolation: target file & ledger.jsonl are ALREADY DURABLY COMMITTED ---
+            refresh_error: str | None = None
+            try:
+                fresh_doc = json.loads(store.proposals_path.read_text(encoding="utf-8"))
+                if isinstance(fresh_doc, dict) and isinstance(fresh_doc.get("proposals"), list):
+                    for p in fresh_doc["proposals"]:
+                        if isinstance(p, dict) and p.get("proposal_hash") == prop_hash:
+                            p["status"] = "APPLIED"
+                            p["rule_id"] = entry["rule_id"]
+                    atomic_write_bytes(
+                        store.proposals_path,
+                        (json.dumps(fresh_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                        mode=0o600,
+                    )
+            except Exception:
+                refresh_error = "proposals_status_sync_failed"
+
+            evolve_state: dict[str, Any] | None = None
+            try:
+                evolve_state = self._public_evolve_state()
+            except Exception:
+                refresh_error = refresh_error or "evolve_state_refresh_failed"
+
+            return 200, {
+                "ok": True,
+                "committed": True,
+                "rule_id": entry["rule_id"],
+                "target_file": entry["target_file"],
+                "status": entry["status"],
+                "evolve": evolve_state,
+                "refresh_error": refresh_error,
+            }
+
+    def _handle_undo(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        repo_root = self._repo_root()
+        if repo_root is None:
+            return _public_error(400, "repo_root_not_configured", "Set PRC_REPO_ROOT to enable Safe Undo.")
+        rule_id = str(payload.get("rule_id") or "").strip()
+        if not rule_id:
+            return _public_error(400, "rule_id_required", "rule_id is required.")
+
+        with self._evolve_lock:
+            try:
+                rev = self._store().undo_rule(rule_id=rule_id, repo_root=repo_root)
+            except KeyError:
+                return _public_error(404, "rule_not_found", "Requested rule_id was not found in the ledger.")
+            except (OptimisticLockConflictError, UndoConflictError):
+                return _public_error(409, "undo_conflict", "Managed rule block or target file conflicted with Safe Undo.")
+            except EvolveSecurityError:
+                return _public_error(403, "evolve_security_rejected", "Safe Undo rejected by target allowlist or symlink guard.")
+            except Exception:
+                return _public_error(500, "undo_failed", "Safe Undo failed before commit.")
+
+            # --- Post-commit isolation: undo & REVERTED ledger entry are ALREADY DURABLY COMMITTED ---
+            evolve_state: dict[str, Any] | None = None
+            refresh_error: str | None = None
+            try:
+                evolve_state = self._public_evolve_state()
+            except Exception:
+                refresh_error = "evolve_state_refresh_failed"
+
+            return 200, {
+                "ok": True,
+                "committed": True,
+                "rule_id": rev["rule_id"],
+                "revert_mode": rev["revert_mode"],
+                "status": rev["status"],
+                "evolve": evolve_state,
+                "refresh_error": refresh_error,
+            }
+
+    def _handle_ignore(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        prop_hash = str(payload.get("proposal_hash") or "").strip()
+        reason = str(payload.get("reason") or "").strip()
+        note = payload.get("note")
+        if not prop_hash or reason not in IGNORE_REASONS_ALL:
+            return _public_error(400, "invalid_ignore_request", "Valid proposal_hash and ignore reason are required.")
+
+        with self._evolve_lock:
+            try:
+                store = self._store()
+                if not store.proposals_path.exists() or store.proposals_path.is_symlink():
+                    return _public_error(404, "proposals_store_missing", "Proposals store is unavailable.")
+                doc = json.loads(store.proposals_path.read_text(encoding="utf-8"))
+                proposals_list = doc.get("proposals") if isinstance(doc, dict) and isinstance(doc.get("proposals"), list) else []
+                matched_prop = next(
+                    (p for p in proposals_list if isinstance(p, dict) and p.get("proposal_hash") == prop_hash),
+                    None,
+                )
+                if matched_prop is None:
+                    return _public_error(404, "proposal_not_found", "Requested proposal was not found.")
+                ev_refs = list(matched_prop.get("evidence_refs") or [])
+
+                ignored_hashes = {
+                    rec.get("proposal_hash")
+                    for rec in read_jsonl(store.ignore_path)
+                    if isinstance(rec.get("proposal_hash"), str)
+                }
+                eff_rules = store.load_effective_rules()
+                active_prop_hashes = {
+                    r.get("proposal_hash")
+                    for r in eff_rules.values()
+                    if isinstance(r.get("proposal_hash"), str) and r.get("status") == "ACTIVE"
+                }
+                if (
+                    prop_hash in ignored_hashes
+                    or prop_hash in active_prop_hashes
+                    or matched_prop.get("status") != "PENDING"
+                ):
+                    return _public_error(409, "proposal_no_longer_pending", "Proposal was already applied or ignored.")
+
+                rec = store.record_ignore(
+                    proposal_hash=prop_hash,
+                    reason=reason,
+                    evidence_refs=ev_refs,
+                    note=str(note) if isinstance(note, str) else None,
+                )
+            except ValueError:
+                return _public_error(400, "invalid_ignore_request", "Ignore request failed validation.")
+            except EvolveSecurityError:
+                return _public_error(403, "evolve_security_rejected", "Ignore feedback write rejected by security guard.")
+            except Exception:
+                return _public_error(500, "ignore_failed", "Failed to record ignore decision.")
+
+            # --- Post-commit isolation: ignore_feedback.jsonl is ALREADY DURABLY COMMITTED ---
+            refresh_error: str | None = None
+            try:
+                if store.proposals_path.exists() and not store.proposals_path.is_symlink():
+                    fresh_doc = json.loads(store.proposals_path.read_text(encoding="utf-8"))
+                    if isinstance(fresh_doc, dict) and isinstance(fresh_doc.get("proposals"), list):
+                        changed = False
+                        for p in fresh_doc["proposals"]:
+                            if isinstance(p, dict) and p.get("proposal_hash") == prop_hash:
+                                p["status"] = "IGNORED"
+                                p["ignore_reason"] = reason
+                                changed = True
+                        if changed:
+                            atomic_write_bytes(
+                                store.proposals_path,
+                                (json.dumps(fresh_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                                mode=0o600,
+                            )
+            except Exception:
+                refresh_error = "proposals_status_sync_failed"
+
+            evolve_state: dict[str, Any] | None = None
+            try:
+                evolve_state = self._public_evolve_state()
+            except Exception:
+                refresh_error = refresh_error or "evolve_state_refresh_failed"
+
+            return 200, {
+                "ok": True,
+                "committed": True,
+                "ignore_record": rec,
+                "evolve": evolve_state,
+                "refresh_error": refresh_error,
+            }
