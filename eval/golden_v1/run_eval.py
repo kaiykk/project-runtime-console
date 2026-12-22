@@ -115,10 +115,12 @@ STRICT_NEW_FILES = [
     "eval/golden_v1/dev_evolve_recurrence.json",
     "eval/golden_v1/PR3_RECEIPT.md",
     "tests/test_pr3_dreaming_and_evolve.py",
-    # PR-4 Unified 4-Surface Local UI, v1 API & Playwright E2E
+    # PR-4 Unified 4-Surface Local UI, v1 API, Opt-In Discovery & Playwright E2E
     "apps/console/v1_api.py",
+    "apps/console/discovery.py",
     "apps/console/prc-v1.css",
     "apps/console/prc-v1.js",
+    "skills/prc-review/SKILL.md",
     "eval/golden_v1/PR4_RECEIPT.md",
     "tests/test_pr4_ui_and_api.py",
 ]

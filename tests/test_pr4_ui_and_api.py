@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -221,6 +222,103 @@ def _sample_clean_no_drift_jsonl() -> str:
     return "\n".join(lines) + "\n"
 
 
+def _sample_codex_large_header_multi_agent_jsonl() -> tuple[str, str]:
+    """Synthetic Codex rollout whose line #1 session_meta exceeds 12 KB (reproducing >8 KB truncation bug)
+    paired with a linked child rollout via `parent_thread_id`."""
+    large_instructions = "Follow strict verification rules. " * 420  # >13 KB on line 1!
+    root_lines = [
+        json.dumps({
+            "timestamp": "2026-12-21T09:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "codex_root_7d_01",
+                "cwd": "/workspace/alpha_app",
+                "base_instructions": {"text": large_instructions},
+            },
+        }),
+        json.dumps({
+            "timestamp": "2026-12-21T09:00:02Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Refactor cache invalidation and audit child rollout."}],
+            },
+        }),
+        json.dumps({
+            "timestamp": "2026-12-21T09:00:05Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "shell_command",
+                "call_id": "call_cx_1",
+                "arguments": json.dumps({"command": "pytest tests/test_cache.py"}),
+            },
+        }),
+        json.dumps({
+            "timestamp": "2026-12-21T09:00:07Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_cx_1",
+                "output": "Exit code: 0\n4 passed in 0.4s",
+            },
+        }),
+        json.dumps({
+            "timestamp": "2026-12-21T09:00:09Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "CollabAgentToolCall",
+                    "call_id": "call_spawn_1",
+                    "tool": "spawn_agent",
+                    "sender_thread_id": "codex_root_7d_01",
+                    "receiver_thread_ids": ["codex_child_7d_01"],
+                    "prompt": "Audit cache boundary read-only and report findings.",
+                },
+            },
+        }),
+        json.dumps({
+            "timestamp": "2026-12-21T09:00:15Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Cache invalidation refactored and child audit completed."}],
+            },
+        }),
+    ]
+    child_lines = [
+        json.dumps({
+            "timestamp": "2026-12-21T09:00:10Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "codex_child_7d_01",
+                "cwd": "/workspace/alpha_app",
+                "source": {
+                    "subagent": {
+                        "thread_spawn": {
+                            "parent_thread_id": "codex_root_7d_01",
+                            "agent_path": "/root/auditor",
+                        }
+                    }
+                },
+            },
+        }),
+        json.dumps({
+            "timestamp": "2026-12-21T09:00:12Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Audited cache boundary read-only; no writes made."}],
+            },
+        }),
+    ]
+    return "\n".join(root_lines) + "\n", "\n".join(child_lines) + "\n"
+
+
 class Pr4UiAndApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory(prefix="prc_pr4_test_")
@@ -228,12 +326,18 @@ class Pr4UiAndApiTests(unittest.TestCase):
         self.prc_home = self.base_dir / "prc_home"
         self.repo_root = self.base_dir / "repo"
         self.repo_root.mkdir()
+        self.codex_dir = self.base_dir / "codex_sessions"
+        self.codex_dir.mkdir()
+        self.claude_dir = self.base_dir / "claude_projects"
+        self.claude_dir.mkdir()
         (self.repo_root / "AGENTS.md").write_text("# Demo Repo Rules\n- Keep diffs small.\n", encoding="utf-8")
         self.server, self.api = console_server.create_server(
             0,
             prc_home=self.prc_home,
             repo_root=self.repo_root,
             csrf_nonce="test_csrf_nonce_pr4",
+            codex_dir=self.codex_dir,
+            claude_dir=self.claude_dir,
         )
         self.port = self.server.server_address[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
@@ -585,6 +689,191 @@ class Pr4UiAndApiTests(unittest.TestCase):
             self.assertEqual(p_undo["refresh_error"], "evolve_state_refresh_failed")
             self._assert_no_host_path_leak(p_undo)
 
+    def test_v1_format_autodetect_optin_discovery_cli_and_source_delete(self) -> None:
+        cx_root, cx_child = _sample_codex_large_header_multi_agent_jsonl()
+        self.assertGreater(len(cx_root.splitlines()[0]), 12000)
+
+        # 1) Full-content auto-detection on >12KB-line-1 Codex rollout produces real stages (NEVER 0-stage unknown_event!)
+        st_auto, p_auto = _http_req(
+            f"{self.base_url}/api/v1/import",
+            method="POST",
+            headers=self._post_headers(),
+            body=json.dumps({
+                "provider": "auto",
+                "filename": "rollout-large.jsonl",
+                "content": cx_root,
+            }).encode("utf-8"),
+        )
+        self.assertEqual(st_auto, 200)
+        self.assertEqual(p_auto["detected_provider"], "codex")
+        self.assertEqual(p_auto["source"]["provider"], "codex")
+        self.assertGreaterEqual(p_auto["event_count"], 4)
+        self._assert_no_host_path_leak(p_auto)
+
+        auto_sid = p_auto["source"]["source_id"]
+        st_proj, p_proj = _http_req(f"{self.base_url}/api/v1/runs/{auto_sid}/projection")
+        self.assertEqual(st_proj, 200)
+        self.assertGreaterEqual(len(p_proj["work"]["stages"]), 1)
+
+        # 2) Explicit wrong provider & unrecognized 100%-unknown_event rejected cleanly with 400
+        st_mis, p_mis = _http_req(
+            f"{self.base_url}/api/v1/import",
+            method="POST",
+            headers=self._post_headers(),
+            body=json.dumps({
+                "provider": "claude_code",
+                "filename": "rollout-large.jsonl",
+                "content": cx_root,
+            }).encode("utf-8"),
+        )
+        self.assertEqual(st_mis, 400)
+        self.assertEqual(p_mis["error"], "provider_format_mismatch")
+
+        for req_prov in ("auto", "claude_code"):
+            st_unk, p_unk = _http_req(
+                f"{self.base_url}/api/v1/import",
+                method="POST",
+                headers=self._post_headers(),
+                body=json.dumps({
+                    "provider": req_prov,
+                    "filename": "random.jsonl",
+                    "content": '{"foo":"bar"}\n{"baz":123}\n',
+                }).encode("utf-8"),
+            )
+            self.assertEqual(st_unk, 400)
+            self.assertEqual(p_unk["error"], "unrecognized_log_format")
+
+        # 3) Source deletion endpoint removes registered source + unlinks managed events file
+        st_del_get, _ = _http_req(f"{self.base_url}/api/v1/sources/delete")
+        self.assertEqual(st_del_get, 405)
+        st_del_404, _ = _http_req(
+            f"{self.base_url}/api/v1/sources/delete",
+            method="POST",
+            headers=self._post_headers(),
+            body=json.dumps({"source_id": "codex:nonexistent"}).encode("utf-8"),
+        )
+        self.assertEqual(st_del_404, 404)
+
+        raw_before = self.api._registry().list_sources(include_local_paths=True)
+        ev_file_before = Path(raw_before[0]["events_path"])
+        self.assertTrue(ev_file_before.exists())
+
+        st_del_ok, p_del_ok = _http_req(
+            f"{self.base_url}/api/v1/sources/delete",
+            method="POST",
+            headers=self._post_headers(),
+            body=json.dumps({"source_id": auto_sid}).encode("utf-8"),
+        )
+        self.assertEqual(st_del_ok, 200)
+        self.assertEqual(p_del_ok["deleted_source_id"], auto_sid)
+        self.assertFalse(ev_file_before.exists())
+        st_after_del, _ = _http_req(f"{self.base_url}/api/v1/runs/{auto_sid}/projection")
+        self.assertEqual(st_after_del, 404)
+
+        # 4) Opt-in 7-day discovery + parent/child auto-bundling + symlink exclusion + zero host paths
+        cx_day = self.codex_dir / "2026" / "12" / "21"
+        cx_day.mkdir(parents=True)
+        (cx_day / "rollout-root.jsonl").write_text(cx_root, encoding="utf-8")
+        (cx_day / "rollout-child.jsonl").write_text(cx_child, encoding="utf-8")
+        outside_file = self.base_dir / "outside_secret.jsonl"
+        outside_file.write_text(cx_root, encoding="utf-8")
+        (cx_day / "rollout-symlink.jsonl").symlink_to(outside_file)
+
+        cl_proj_dir = self.claude_dir / "-Users-demo-project-beta"
+        cl_proj_dir.mkdir(parents=True)
+        cl_root, cl_sub = _sample_claude_multi_agent_drift_jsonl()
+        (cl_proj_dir / "cl_sess_multi_1.jsonl").write_text(cl_root, encoding="utf-8")
+        cl_sub_dir = cl_proj_dir / "cl_sess_multi_1" / "subagents"
+        cl_sub_dir.mkdir(parents=True)
+        (cl_sub_dir / "agent-explore.jsonl").write_text(cl_sub, encoding="utf-8")
+
+        st_disc_get, _ = _http_req(f"{self.base_url}/api/v1/discover")
+        self.assertEqual(st_disc_get, 405)
+        st_dimp_get, _ = _http_req(f"{self.base_url}/api/v1/discover/import")
+        self.assertEqual(st_dimp_get, 405)
+
+        st_disc, p_disc = _http_req(
+            f"{self.base_url}/api/v1/discover",
+            method="POST",
+            headers=self._post_headers(),
+            body=json.dumps({"days": 7}).encode("utf-8"),
+        )
+        self.assertEqual(st_disc, 200)
+        self.assertEqual(p_disc["count"], 2)  # Symlink excluded!
+        self._assert_no_host_path_leak(p_disc)
+        by_prov = {c["provider"]: c for c in p_disc["candidates"]}
+        self.assertEqual(by_prov["codex"]["child_count"], 1)
+        self.assertEqual(by_prov["codex"]["project_id"], "alpha_app")
+        self.assertFalse(by_prov["codex"]["already_imported"])
+        self.assertEqual(by_prov["claude_code"]["child_count"], 1)
+
+        # Selective bundle import via /api/v1/discover/import
+        st_di, p_di = _http_req(
+            f"{self.base_url}/api/v1/discover/import",
+            method="POST",
+            headers=self._post_headers(),
+            body=json.dumps({"candidate_ids": [by_prov["codex"]["candidate_id"]]}).encode("utf-8"),
+        )
+        self.assertEqual(st_di, 200)
+        self.assertEqual(p_di["imported_count"], 1)
+        self.assertEqual(p_di["imported"][0]["child_files_imported"], 1)
+        self._assert_no_host_path_leak(p_di)
+
+        cx_sid = p_di["imported"][0]["source"]["source_id"]
+        st_cx_proj, p_cx_proj = _http_req(f"{self.base_url}/api/v1/runs/{cx_sid}/projection")
+        self.assertEqual(st_cx_proj, 200)
+        self.assertGreaterEqual(len(p_cx_proj["work"]["stages"]), 1)
+        self.assertEqual(p_cx_proj["agents"]["mode"], "multi_agent")
+        self.assertGreaterEqual(len(p_cx_proj["agents"]["agents"]), 1)
+
+        # Re-discover verifies `already_imported` flips to True for Codex bundle
+        st_disc2, p_disc2 = _http_req(
+            f"{self.base_url}/api/v1/discover",
+            method="POST",
+            headers=self._post_headers(),
+            body=json.dumps({"days": 7}).encode("utf-8"),
+        )
+        self.assertEqual(st_disc2, 200)
+        by_prov2 = {c["provider"]: c for c in p_disc2["candidates"]}
+        self.assertTrue(by_prov2["codex"]["already_imported"])
+        self.assertFalse(by_prov2["claude_code"]["already_imported"])
+
+        # 5) Host Agent CLI (`apps/console/discovery.py`) end-to-end discover + import
+        cli_script = str(REPO_ROOT / "apps" / "console" / "discovery.py")
+        cli_disc = subprocess.run(
+            [
+                sys.executable, cli_script, "discover", "--days", "7", "--json",
+                "--codex-dir", str(self.codex_dir),
+                "--claude-dir", str(self.claude_dir),
+                "--prc-home", str(self.prc_home),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(cli_disc.returncode, 0, cli_disc.stderr)
+        cli_disc_json = json.loads(cli_disc.stdout)
+        self.assertEqual(cli_disc_json["count"], 2)
+        self._assert_no_host_path_leak(cli_disc_json)
+
+        cl_cid = next(c["candidate_id"] for c in cli_disc_json["candidates"] if c["provider"] == "claude_code")
+        cli_imp = subprocess.run(
+            [
+                sys.executable, cli_script, "import", "--ids", cl_cid, "--days", "7",
+                "--codex-dir", str(self.codex_dir),
+                "--claude-dir", str(self.claude_dir),
+                "--prc-home", str(self.prc_home),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(cli_imp.returncode, 0, cli_imp.stderr)
+        cli_imp_json = json.loads(cli_imp.stdout)
+        self.assertEqual(len(cli_imp_json["imported"]), 1)
+        self.assertEqual(cli_imp_json["imported"][0]["child_files_imported"], 1)
+        self._assert_no_host_path_leak(cli_imp_json)
+
     def test_playwright_e2e_v5_four_surfaces_full_regression(self) -> None:
         try:
             from playwright.sync_api import sync_playwright
@@ -611,6 +900,35 @@ class Pr4UiAndApiTests(unittest.TestCase):
             page.wait_for_selector("#emptyOnboarding")
             if shot_dir:
                 page.screenshot(path=str(shot_dir / "01_empty_onboarding.png"), full_page=True)
+
+            # 1b) Opt-In 7-Day Session Discovery Picker -> Auto-bundled Codex Multi-Agent Import -> Delete Cleanup
+            cx_root_e2e, cx_child_e2e = _sample_codex_large_header_multi_agent_jsonl()
+            cx_e2e_day = self.codex_dir / "2026" / "12" / "21"
+            cx_e2e_day.mkdir(parents=True, exist_ok=True)
+            (cx_e2e_day / "rollout-e2e-root.jsonl").write_text(cx_root_e2e, encoding="utf-8")
+            (cx_e2e_day / "rollout-e2e-child.jsonl").write_text(cx_child_e2e, encoding="utf-8")
+
+            with page.expect_response(lambda r: r.url.endswith("/api/v1/discover") and r.status == 200):
+                page.click("#emptyDiscoverBtn")
+            page.wait_for_selector("#discoverModalBackdrop:not(.hidden)")
+            page.wait_for_selector("#discoverCandidatesList .discover-item")
+            self.assertIn("含 1 个子 Agent", page.locator("#discoverCandidatesList").inner_text())
+            if shot_dir:
+                page.screenshot(path=str(shot_dir / "10_discover_7day_picker.png"), full_page=True)
+
+            page.locator("#discoverCandidatesList input[type=checkbox]").first.check()
+            with page.expect_response(lambda r: r.url.endswith("/api/v1/discover/import") and r.status == 200):
+                page.click("#submitDiscoverImportBtn")
+            page.wait_for_selector("#discoverModalBackdrop", state="hidden")
+            page.wait_for_selector("#workTimeline svg")
+            page.click("#navAgents")
+            page.wait_for_selector("#agentsMapViewport")
+            # Delete discovered run via topbar `移除` button -> returns cleanly to Empty Onboarding!
+            with page.expect_response(lambda r: r.url.endswith("/api/v1/sources/delete") and r.status == 200):
+                page.click("#deleteRunBtn")
+            page.wait_for_selector("#emptyOnboarding")
+            page.click("#navWork")
+            page.wait_for_selector("#emptyOnboarding")
 
             # 2) Import Run 1 (Multi-Agent + 3x Repeated Error -> L1 DRIFT + SVG Rework Edge + Subagent)
             root_jsonl, sub_jsonl = _sample_claude_multi_agent_drift_jsonl()

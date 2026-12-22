@@ -10,7 +10,10 @@
   <header class="topbar">
     <div class="brand">PRC<span> / 4-SURFACE</span></div>
 
-    <select id="runSelect" class="run-picker" aria-label="选择已注册运行记录"></select>
+    <div class="run-controls">
+      <select id="runSelect" class="run-picker" aria-label="选择已注册运行记录"></select>
+      <button type="button" class="btn btn-icon hidden" id="deleteRunBtn" title="从 PRC 移除当前已导入记录（不删除原日志文件）">移除</button>
+    </div>
 
     <nav class="surface-tabs" role="tablist" aria-label="四面主视图切换">
       <button type="button" class="stab on" data-surface="work" id="navWork" role="tab" aria-selected="true">1. Work</button>
@@ -22,12 +25,19 @@
     </nav>
 
     <div class="top-right">
-      <span class="status-note"><span class="dot ok"></span><span id="modeBadge">离线 Dreaming 就绪 · 0 Token</span></span>
+      <span class="status-note"><span class="dot ok"></span><span id="modeBadge">离线就绪 · 0 Token</span></span>
+      <button type="button" class="btn" id="openDiscoverBtn">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.5" />
+          <path d="M10.6 10.6L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+        </svg>
+        发现近 7 天
+      </button>
       <button type="button" class="btn" id="openImportBtn">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <path d="M8 2.5v7.5m0-7.5L5 5.5m3-3l3 3M3 12.5h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
-        导入日志
+        手动导入
       </button>
     </div>
   </header>
@@ -74,6 +84,7 @@
             <div class="form-group">
               <label class="form-label" for="importProvider">日志来源格式</label>
               <select id="importProvider" class="form-select">
+                <option value="auto" selected>自动识别（推荐 · Codex / Claude Code / TraceVista）</option>
                 <option value="claude_code">Claude Code (.jsonl + 可选 subagents/*.jsonl)</option>
                 <option value="codex">Codex Rollout (.jsonl + 可选子 rollout)</option>
                 <option value="tracevista">TraceVista 导出 (.agent-state.json · DERIVED_IMPORT)</option>
@@ -112,6 +123,37 @@
           <button type="submit" class="btn-primary" id="submitImportBtn">验证并导入到 PRC</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Explicit Opt-In 7-Day Session Discovery & Selective Bundle Picker Modal -->
+  <div id="discoverModalBackdrop" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="discoverModalTitle">
+    <div class="modalbox">
+      <div class="modalhead">
+        <div>
+          <span class="pill blue">AI-NATIVE OPT-IN DISCOVERY</span>
+          <h2 id="discoverModalTitle">挑选本机近 7 天会话（自动配对父子 Agent）</h2>
+        </div>
+        <div class="modalhead-actions">
+          <select id="discoverDaysSelect" class="run-picker" style="min-width:96px;max-width:110px;">
+            <option value="3">近 3 天</option>
+            <option value="7" selected>近 7 天</option>
+            <option value="14">近 14 天</option>
+          </select>
+          <button type="button" class="btn" id="rescanDiscoverBtn">重新扫描</button>
+          <button type="button" class="btn" id="closeDiscoverBtn">关闭 ✕</button>
+        </div>
+      </div>
+      <div class="modalbody" id="discoverModalBody">
+        <div class="muted">点击「重新扫描」后，仅读取近 7 天 Codex / Claude 会话头元数据供你勾选。</div>
+      </div>
+      <div class="modalfoot import-foot" style="justify-content:space-between;align-items:center;">
+        <span id="discoverSelectionSummary" class="muted" style="font-size:12.5px;">未选择会话</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button type="button" class="btn" id="cancelDiscoverBtn">取消</button>
+          <button type="button" class="btn-primary" id="submitDiscoverImportBtn" disabled>导入选中的会话</button>
+        </div>
+      </div>
     </div>
   </div>
 

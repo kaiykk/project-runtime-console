@@ -14,11 +14,18 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import tempfile
 import threading
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+
+from apps.console.discovery import (
+    detect_log_provider,
+    discover_recent_sessions,
+    import_discovered_bundle,
+)
 
 from packages.dreaming.engine import run_dreaming_cycle
 from packages.dreaming.ledger import (
@@ -50,6 +57,9 @@ _LOCALHOST_HOST_RE = re.compile(
 )
 _POST_ONLY_PATHS = frozenset({
     "/api/v1/import",
+    "/api/v1/discover",
+    "/api/v1/discover/import",
+    "/api/v1/sources/delete",
     "/api/v1/evolve/dream",
     "/api/v1/evolve/apply",
     "/api/v1/evolve/undo",
@@ -134,11 +144,17 @@ class PrcV1Api:
         prc_home: Path | None = None,
         repo_root: Path | None = None,
         csrf_nonce: str | None = None,
+        codex_dir: Path | None = None,
+        claude_dir: Path | None = None,
     ) -> None:
         self._prc_home_override = prc_home
         self._repo_root_override = repo_root
+        self._codex_dir_override = codex_dir
+        self._claude_dir_override = claude_dir
         self.csrf_nonce = csrf_nonce or secrets.token_urlsafe(32)
         self._evolve_lock = threading.RLock()
+        self._discover_lock = threading.RLock()
+        self._discovered_candidates: dict[str, dict[str, Any]] = {}
 
     def _prc_home(self) -> Path | None:
         if self._prc_home_override is not None:
@@ -531,6 +547,12 @@ class PrcV1Api:
 
         if path == "/api/v1/import":
             return self._handle_import(payload)
+        if path == "/api/v1/discover":
+            return self._handle_discover(payload)
+        if path == "/api/v1/discover/import":
+            return self._handle_discover_import(payload)
+        if path == "/api/v1/sources/delete":
+            return self._handle_delete_source(payload)
         if path == "/api/v1/evolve/dream":
             return self._handle_dream()
         if path == "/api/v1/evolve/apply":
@@ -542,16 +564,31 @@ class PrcV1Api:
         return _public_error(404, "not_found", "Endpoint not found.")
 
     def _handle_import(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        provider = str(payload.get("provider") or "").strip().lower()
+        requested_provider = str(payload.get("provider") or "auto").strip().lower()
         raw_filename = str(payload.get("filename") or "uploaded.jsonl")
         content = payload.get("content")
         raw_project_id = payload.get("project_id")
-        if provider not in ("claude_code", "codex", "tracevista"):
-            return _public_error(400, "unsupported_provider", "Provider must be claude_code, codex, or tracevista.")
+        if requested_provider not in ("auto", "claude_code", "codex", "tracevista"):
+            return _public_error(400, "unsupported_provider", "Provider must be auto, claude_code, codex, or tracevista.")
         if not isinstance(content, str) or not content.strip():
             return _public_error(400, "empty_content", "Uploaded file content is empty.")
         if "\x00" in raw_filename:
             return _public_error(400, "invalid_filename", "Uploaded filename contains invalid characters.")
+
+        # Full-content format auto-detection (fixes 8KB truncation bug on Codex session_meta!)
+        detected_provider = detect_log_provider(content, raw_filename)
+        if requested_provider == "auto":
+            if detected_provider is None:
+                return _public_error(400, "unrecognized_log_format", "Could not recognize log format as Codex, Claude Code, or TraceVista.")
+            provider = detected_provider
+        else:
+            if detected_provider is not None and detected_provider != requested_provider:
+                return _public_error(
+                    400,
+                    "provider_format_mismatch",
+                    f"Uploaded file looks like {detected_provider}, not {requested_provider}; select auto-detect or matching format.",
+                )
+            provider = requested_provider
 
         raw_subs = payload.get("subagent_files")
         if raw_subs is None:
@@ -610,6 +647,14 @@ class PrcV1Api:
                 else:
                     res = import_tracevista(main_file)
 
+                ev_list = res.get("events") or []
+                if ev_list and all(isinstance(ev, dict) and ev.get("type") == "unknown_event" for ev in ev_list):
+                    return _public_error(
+                        400,
+                        "unrecognized_log_format",
+                        "No recognizable Codex, Claude Code, or TraceVista events were found in this file.",
+                    )
+
                 if clean_project_id is not None:
                     res["project_id"] = clean_project_id
 
@@ -617,9 +662,10 @@ class PrcV1Api:
                 stored = reg.store_imported_events(**res)
                 return 200, {
                     "ok": True,
+                    "detected_provider": provider,
                     "source": sanitize_public_source(stored),
                     "deduplicated": bool(stored.get("deduplicated")),
-                    "event_count": len(res["events"]),
+                    "event_count": len(ev_list),
                 }
         except ValueError:
             return _public_error(400, "import_validation_failed", "Uploaded log failed schema or format validation.")
@@ -627,6 +673,132 @@ class PrcV1Api:
             return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
         except Exception:
             return _public_error(500, "import_failed", "Failed to import uploaded log.")
+
+    def _handle_discover(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_days = payload.get("days", 7)
+        try:
+            days = max(1, min(30, int(raw_days)))
+        except (TypeError, ValueError):
+            days = 7
+        project_filter = payload.get("project")
+        proj_str = str(project_filter).strip() if isinstance(project_filter, str) and project_filter.strip() else None
+        try:
+            candidates, imap = discover_recent_sessions(
+                days=days,
+                codex_dir=self._codex_dir_override,
+                claude_dir=self._claude_dir_override,
+                prc_home=self._prc_home(),
+                project_filter=proj_str,
+            )
+            with self._discover_lock:
+                self._discovered_candidates = imap
+            proj_counts: dict[str, int] = {}
+            for c in candidates:
+                pk = str(c.get("project_id") or "other")
+                proj_counts[pk] = proj_counts.get(pk, 0) + 1
+            return 200, {
+                "ok": True,
+                "days": days,
+                "count": len(candidates),
+                "projects": [{"project_id": k, "count": v} for k, v in sorted(proj_counts.items(), key=lambda kv: (-kv[1], kv[0]))],
+                "candidates": candidates,
+            }
+        except Exception:
+            return _public_error(500, "discover_failed", "Failed to discover recent local sessions.")
+
+    def _handle_discover_import(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        raw_ids = payload.get("candidate_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return _public_error(400, "candidate_ids_required", "Select at least one discovered session to import.")
+        if len(raw_ids) > 10:
+            return _public_error(400, "too_many_candidates", "At most 10 discovered sessions may be imported per batch.")
+
+        with self._discover_lock:
+            entries: list[tuple[str, dict[str, Any]]] = []
+            for raw_cid in raw_ids:
+                cid = str(raw_cid or "").strip()
+                if not cid or cid not in self._discovered_candidates:
+                    return _public_error(404, "candidate_not_found", "One or more selected candidates expired; re-scan and retry.")
+                entries.append((cid, self._discovered_candidates[cid]))
+
+        imported: list[dict[str, Any]] = []
+        failed: list[dict[str, str]] = []
+        for cid, entry in entries:
+            try:
+                res = import_discovered_bundle(entry, prc_home=self._prc_home())
+                imported.append(res)
+            except PermissionError:
+                failed.append({"candidate_id": cid, "error": "candidate_security_rejected"})
+            except ValueError:
+                failed.append({"candidate_id": cid, "error": "candidate_validation_failed"})
+            except RegistryCorruptError:
+                return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
+            except Exception:
+                failed.append({"candidate_id": cid, "error": "candidate_import_failed"})
+
+        if not imported:
+            return _public_error(400, "discover_import_failed", "Selected sessions could not be imported.")
+        return 200, {
+            "ok": True,
+            "imported_count": len(imported),
+            "failed_count": len(failed),
+            "imported": imported,
+            "failed": failed,
+        }
+
+    def _handle_delete_source(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        source_id = str(payload.get("source_id") or "").strip()
+        if not source_id:
+            return _public_error(400, "source_id_required", "source_id is required.")
+        try:
+            reg = self._registry()
+            raw_sources = reg.list_sources(include_local_paths=True)
+            matched: dict[str, Any] | None = None
+            for item in raw_sources:
+                pub = sanitize_public_source(item)
+                if item.get("source_id") == source_id or pub.get("source_id") == source_id:
+                    matched = item
+                    break
+            if matched is None:
+                return _public_error(404, "source_not_found", "Registered source not found.")
+            actual_sid = str(matched["source_id"])
+            ev_path_str = matched.get("events_path")
+
+            if not reg.db_path.exists() or reg.db_path.is_symlink():
+                return _public_error(404, "source_not_found", "Registered source not found.")
+            conn = sqlite3.connect(str(reg.db_path), timeout=5.0, isolation_level=None)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM sources WHERE source_id = ?", (actual_sid,))
+                still_ref = False
+                if isinstance(ev_path_str, str) and ev_path_str:
+                    ref_row = conn.execute("SELECT 1 FROM sources WHERE events_path = ? LIMIT 1", (ev_path_str,)).fetchone()
+                    still_ref = ref_row is not None
+                conn.execute("COMMIT")
+            except Exception:
+                if getattr(conn, "in_transaction", False):
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                raise
+            finally:
+                conn.close()
+
+            if not still_ref and isinstance(ev_path_str, str) and ev_path_str:
+                try:
+                    ev_p = Path(ev_path_str)
+                    runs_root = reg.runs_dir.resolve()
+                    if ev_p.exists() and not ev_p.is_symlink() and ev_p.is_file() and ev_p.resolve().is_relative_to(runs_root):
+                        ev_p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            return 200, {"ok": True, "deleted_source_id": sanitize_public_source(matched)["source_id"]}
+        except RegistryCorruptError:
+            return _public_error(503, "registry_corrupt", "PRC registry is corrupt.")
+        except Exception:
+            return _public_error(500, "delete_source_failed", "Failed to delete registered source.")
 
     def _handle_dream(self) -> tuple[int, dict[str, Any]]:
         with self._evolve_lock:

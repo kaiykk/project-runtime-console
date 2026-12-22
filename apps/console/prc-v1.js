@@ -392,12 +392,15 @@
 
   function renderRunPicker() {
     const sel = $('runSelect');
+    const delBtn = $('deleteRunBtn');
     if (!state.sources.length) {
       sel.innerHTML = '<option value="">暂无已注册运行记录</option>';
       sel.disabled = true;
+      if (delBtn) delBtn.classList.add('hidden');
       return;
     }
     sel.disabled = false;
+    if (delBtn) delBtn.classList.remove('hidden');
     sel.innerHTML = state.sources.map((s) => {
       const proj = s.project_id ? `${s.project_id} · ` : '';
       return `<option value="${esc(s.source_id)}">${esc(proj)}${esc(s.provider)} · ${esc(s.run_id)} (${safeInt(s.event_count, '0')})</option>`;
@@ -492,44 +495,31 @@
     root.innerHTML = `
       <main class="work-page">
         <div class="empty-shell" id="emptyOnboarding">
-          <div class="empty-eyebrow"><span class="pill blue">本地离线 · 0 Token · 绝不偷偷扫描你的会话目录</span></div>
-          <h1 class="empty-title">把一次 AI 会话丢进来，30 秒看清它有没有跑偏</h1>
-          <p class="empty-lead">导入任意一份会话日志后，上方 <b>1. Work（跑偏流程图）</b>、<b>2. Agents（三栏分工取证）</b>、<b>3. Trace（逐字原文）</b> 与 <b>4. Evolve（离线沉淀规则）</b> 会立即解锁。</p>
+          <div class="empty-eyebrow"><span class="pill blue">本地离线 · 0 Token · 默认零扫盘，仅在你主动授权后列清单</span></div>
+          <h1 class="empty-title">扫描近 7 天项目会话，勾选即可 30 秒看清有没有跑偏</h1>
+          <p class="empty-lead">PRC 会自动把散落的父子代理日志配对成完整任务（1 主 + N 子 Agent），由你挑选想复盘的几条导入；未勾选的绝不入库。</p>
 
           <div class="dropzone" id="emptyDropzone">
-            <div class="dropzone-title">把 Claude Code / Codex / TraceVista 日志文件拖到这里</div>
-            <div class="dropzone-sub">自动识别日志格式，并实时剥离隐藏思考与凭据；支持一次多选主日志与子代理日志。</div>
+            <div class="dropzone-title">推荐方式：一键扫描近 7 天 Codex / Claude Code 会话并勾选导入</div>
+            <div class="dropzone-sub">也可以直接把 <code class="mono">.jsonl</code> / <code class="mono">.agent-state.json</code> 拖进此框，系统自动识别格式。</div>
             <div class="dropzone-actions">
-              <button type="button" class="btn-primary" id="emptyImportBtn">选择我的真实日志文件</button>
-              <button type="button" class="btn" id="loadDemoSampleBtn">先载入匿名演示样例逛一圈</button>
-            </div>
-
-            <div class="path-guide">
-              <div class="path-guide-head">
-                <span>不确定日志在哪？复制下面路径，在 Mac 选文件弹窗按 <kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> 粘贴直达</span>
-              </div>
-              <div class="path-row">
-                <div class="path-row-left">
-                  <strong>Codex 会话</strong>
-                  <code class="path-code">~/.codex/sessions</code>
-                  <span class="muted">按日期进去挑 <code class="mono">rollout-*.jsonl</code></span>
-                </div>
-                <button type="button" class="btn" data-copy-text="~/.codex/sessions">复制路径</button>
-              </div>
-              <div class="path-row">
-                <div class="path-row-left">
-                  <strong>Claude Code 会话</strong>
-                  <code class="path-code">~/.claude/projects</code>
-                  <span class="muted">选项目里的 <code class="mono">*.jsonl</code>（子代理在 <code class="mono">subagents/</code>）</span>
-                </div>
-                <button type="button" class="btn" data-copy-text="~/.claude/projects">复制路径</button>
-              </div>
+              <button type="button" class="btn-primary" id="emptyDiscoverBtn">扫描本机近 7 天会话（推荐）</button>
+              <button type="button" class="btn" id="emptyImportBtn">手动上传单个文件</button>
+              <button type="button" class="btn" id="loadDemoSampleBtn">先载入匿名演示样例</button>
             </div>
           </div>
 
           <div class="pi-strip">
             <div class="pi-strip-left">
-              <span><b>进阶 · 实时自动录制（免手动上传）：</b></span>
+              <span><b>AI-Native 技能：</b>在 Claude / Codex / Orca 加载</span>
+              <code class="cmd-snippet">skills/prc-review/SKILL.md</code>
+            </div>
+            <button type="button" class="btn" data-copy-text="python3 apps/console/discovery.py discover --days 7">复制发现命令</button>
+          </div>
+
+          <div class="pi-strip">
+            <div class="pi-strip-left">
+              <span><b>进阶 · Pi 1.10+ 实时自动录制（免手动导入）：</b></span>
               <code class="cmd-snippet">pi -e extensions/prc-pi/index.ts</code>
             </div>
             <button type="button" class="btn" data-copy-text="pi -e extensions/prc-pi/index.ts">复制命令</button>
@@ -538,6 +528,7 @@
       </main>
     `;
 
+    $('emptyDiscoverBtn').onclick = () => openDiscoverModal(true);
     $('emptyImportBtn').onclick = openImportModal;
 
     root.querySelectorAll('[data-copy-text]').forEach((btn) => {
@@ -551,7 +542,7 @@
       };
     });
 
-    // Drag-and-drop direct import into modal with auto-format detection
+    // Drag-and-drop direct import into modal with full auto-detection
     const dz = $('emptyDropzone');
     dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('dragover'); };
     dz.ondragleave = () => dz.classList.remove('dragover');
@@ -564,11 +555,9 @@
       const firstText = await files[0].text();
       $('importRawText').value = firstText;
       const detected = detectProviderFromContent(firstText, files[0].name);
-      if (detected) {
-        $('importProvider').value = detected;
-        syncImportProviderUi();
-        showAutoDetectHint(detected);
-      }
+      $('importProvider').value = detected || 'auto';
+      syncImportProviderUi();
+      showAutoDetectHint(detected);
       showToast(`已读入 ${files[0].name}，点击「验证并导入到 PRC」即可开始分析`, 'ok');
     };
 
@@ -598,7 +587,7 @@
       } catch (err) {
         showToast(`载入演示样例失败：${err.message}`, 'err');
         btn.disabled = false;
-        btn.textContent = '先载入匿名演示样例逛一圈';
+        btn.textContent = '先载入匿名演示样例';
       }
     };
   }
@@ -1986,6 +1975,165 @@
     }
   }
 
+  // ---------- Opt-In 7-Day Session Discovery Modal ----------
+  const discoverState = {
+    candidates: [],
+    projects: [],
+    projectFilter: '',
+    selectedIds: new Set(),
+  };
+
+  function closeDiscoverModal() {
+    $('discoverModalBackdrop').classList.add('hidden');
+  }
+
+  function updateDiscoverFooter() {
+    const n = discoverState.selectedIds.size;
+    const tooMany = n > 10;
+    $('discoverSelectionSummary').textContent = tooMany
+      ? `单次最多勾选 10 个会话（当前已选 ${n} 个），请先取消多余勾选`
+      : (n > 0
+        ? `已勾选 ${n} 个会话（将自动携带配对的子代理日志导入）`
+        : '请勾选 1–10 个你想复盘的会话');
+    const btn = $('submitDiscoverImportBtn');
+    btn.disabled = n === 0 || tooMany;
+    btn.textContent = tooMany ? '单次最多导入 10 个' : (n > 0 ? `导入选中的 ${n} 个会话` : '导入选中的会话');
+  }
+
+  function renderDiscoverList() {
+    const body = $('discoverModalBody');
+    const cands = discoverState.candidates;
+    if (!cands.length) {
+      body.innerHTML = '<div class="note" style="margin-top:0;">近所选天数内未在默认 Codex / Claude Code 目录发现可用会话；可切换更长天数（如近 14 天）或使用「手动导入」。</div>';
+      updateDiscoverFooter();
+      return;
+    }
+    const visible = discoverState.projectFilter
+      ? cands.filter((c) => c.project_id === discoverState.projectFilter)
+      : cands;
+
+    body.innerHTML = `
+      <div class="discover-proj-strip">
+        <button type="button" class="turn-chip ${!discoverState.projectFilter ? 'active' : ''}" data-disc-proj="">全部项目 (${cands.length})</button>
+        ${discoverState.projects.map((pr) => `
+          <button type="button" class="turn-chip ${discoverState.projectFilter === pr.project_id ? 'active' : ''}" data-disc-proj="${esc(pr.project_id)}">${esc(pr.project_id)} (${safeInt(pr.count, '0')})</button>
+        `).join('')}
+      </div>
+      <div class="discover-list" id="discoverCandidatesList">
+        ${visible.map((c) => {
+          const checked = discoverState.selectedIds.has(c.candidate_id);
+          const dt = String(c.updated_at || '').slice(5, 16).replace('T', ' ');
+          return `
+            <label class="discover-item ${checked ? 'checked' : ''}" data-cand-row="${esc(c.candidate_id)}">
+              <input type="checkbox" data-cand-cb="${esc(c.candidate_id)}" ${checked ? 'checked' : ''} />
+              <div style="min-width:0;">
+                <div class="discover-item-top">
+                  <strong style="font-size:13px;">${esc(c.project_id)}</strong>
+                  <span class="pill">${esc(c.provider)}</span>
+                  ${c.child_count > 0 ? `<span class="pill blue">含 ${safeInt(c.child_count, '0')} 个子 Agent</span>` : '<span class="pill">单 Agent</span>'}
+                  ${c.already_imported ? '<span class="pill ok">已导入</span>' : ''}
+                </div>
+                <div class="discover-item-prev">${esc(c.title_preview)}</div>
+              </div>
+              <div class="discover-item-meta">
+                <div>${esc(dt)}</div>
+                <div>${safeInt(c.total_size_kb, '1')} KB</div>
+              </div>
+            </label>`;
+        }).join('')}
+      </div>
+    `;
+
+    body.querySelectorAll('[data-disc-proj]').forEach((btn) => {
+      btn.onclick = () => {
+        discoverState.projectFilter = btn.dataset.discProj;
+        renderDiscoverList();
+      };
+    });
+    body.querySelectorAll('[data-cand-cb]').forEach((cb) => {
+      cb.onchange = () => {
+        const cid = cb.dataset.candCb;
+        if (cb.checked) discoverState.selectedIds.add(cid);
+        else discoverState.selectedIds.delete(cid);
+        const row = cb.closest('[data-cand-row]');
+        if (row) row.classList.toggle('checked', cb.checked);
+        updateDiscoverFooter();
+      };
+    });
+    updateDiscoverFooter();
+  }
+
+  async function runDiscoverScan() {
+    const days = Number($('discoverDaysSelect')?.value || 7);
+    const body = $('discoverModalBody');
+    const rescanBtn = $('rescanDiscoverBtn');
+    rescanBtn.disabled = true;
+    rescanBtn.textContent = '扫描中…';
+    body.innerHTML = `<div class="muted">正在只读扫描近 ${safeInt(days, '7')} 天会话元数据并自动配对父子 Agent…</div>`;
+    discoverState.selectedIds.clear();
+    discoverState.projectFilter = '';
+    updateDiscoverFooter();
+    try {
+      const res = await apiPost('/api/v1/discover', { days });
+      discoverState.candidates = res.candidates || [];
+      discoverState.projects = res.projects || [];
+      renderDiscoverList();
+    } catch (err) {
+      body.innerHTML = `<div class="pill fail" style="white-space:normal;padding:10px;">扫描失败：${esc(err.message)}</div>`;
+    } finally {
+      rescanBtn.disabled = false;
+      rescanBtn.textContent = '重新扫描';
+    }
+  }
+
+  function openDiscoverModal(autoScan = true) {
+    $('discoverModalBackdrop').classList.remove('hidden');
+    if (autoScan) runDiscoverScan();
+  }
+
+  async function handleDiscoverImport() {
+    const ids = Array.from(discoverState.selectedIds);
+    if (!ids.length) return;
+    const btn = $('submitDiscoverImportBtn');
+    btn.disabled = true;
+    btn.textContent = '正在整包导入…';
+    try {
+      const res = await apiPost('/api/v1/discover/import', { candidate_ids: ids });
+      const firstSid = res.imported?.[0]?.source?.source_id || null;
+      await bootstrap(firstSid);
+      closeDiscoverModal();
+      const childTotal = (res.imported || []).reduce((acc, x) => acc + (x.child_files_imported || 0), 0);
+      showToast(
+        `已成功导入 ${safeInt(res.imported_count, '1')} 个会话（含 ${safeInt(childTotal, '0')} 个自动配对子代理日志）`,
+        'ok'
+      );
+    } catch (err) {
+      showToast(`批量导入失败：${err.message}`, 'err');
+      updateDiscoverFooter();
+    }
+  }
+
+  async function handleDeleteCurrentRun() {
+    const sid = state.nav.source_id;
+    if (!sid) return;
+    const btn = $('deleteRunBtn');
+    btn.disabled = true;
+    try {
+      await apiPost('/api/v1/sources/delete', { source_id: sid });
+      state.nav.source_id = null;
+      state.nav.run_id = null;
+      state.bundle = null;
+      state.navStack = [];
+      renderReturnBar();
+      await bootstrap();
+      showToast('已从 PRC 移除该运行记录（原始日志文件未受影响）', 'ok');
+    } catch (err) {
+      showToast(`移除记录失败：${err.message}`, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   // ---------- Import Modal ----------
   function showAutoDetectHint(provider) {
     const hint = $('importAutoDetectHint');
@@ -2107,17 +2255,30 @@
     };
 
     $('returnBtn').onclick = () => popReturnFrame();
+    $('deleteRunBtn').onclick = handleDeleteCurrentRun;
+    $('openDiscoverBtn').onclick = () => openDiscoverModal(true);
+    $('rescanDiscoverBtn').onclick = runDiscoverScan;
+    $('discoverDaysSelect').onchange = runDiscoverScan;
+    $('closeDiscoverBtn').onclick = closeDiscoverModal;
+    $('cancelDiscoverBtn').onclick = closeDiscoverModal;
+    $('submitDiscoverImportBtn').onclick = handleDiscoverImport;
+    $('discoverModalBackdrop').onclick = (e) => { if (e.target === $('discoverModalBackdrop')) closeDiscoverModal(); };
     $('openImportBtn').onclick = openImportModal;
     $('importProvider').onchange = () => { showAutoDetectHint(null); syncImportProviderUi(); };
     $('importFile').onchange = async () => {
       const f = $('importFile').files?.[0];
       if (!f) return;
-      const sample = await f.slice(0, 8192).text().catch(() => '');
+      // Read up to 256 KB so large Codex session_meta line #1 is never truncated mid-JSON!
+      const sample = await f.slice(0, 262144).text().catch(() => '');
       const det = detectProviderFromContent(sample, f.name);
       if (det) {
         $('importProvider').value = det;
         syncImportProviderUi();
         showAutoDetectHint(det);
+      } else {
+        $('importProvider').value = 'auto';
+        syncImportProviderUi();
+        showAutoDetectHint(null);
       }
     };
     $('closeImportBtn').onclick = closeImportModal;
@@ -2136,6 +2297,7 @@
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
       if (!$('eventModalBackdrop').classList.contains('hidden')) $('eventModalBackdrop').classList.add('hidden');
+      else if (!$('discoverModalBackdrop').classList.contains('hidden')) closeDiscoverModal();
       else if (!$('importModalBackdrop').classList.contains('hidden')) closeImportModal();
       else if (!$('evolveDrawer').classList.contains('hidden')) closeEvolveDrawer(true);
     });
