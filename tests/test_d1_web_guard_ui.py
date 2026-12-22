@@ -438,6 +438,9 @@ class TestWebGuardMonitor(unittest.TestCase):
                 json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "r1", "output": "x = 1"}}),
                 json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call", "name": "edit_file", "call_id": "e1", "arguments": '{"Path":"src/app.py"}'}}),
                 json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "e1", "output": "OK"}}),
+                # Midway trial-and-error (resolved later by c1!)
+                json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "c0", "arguments": '{"cmd":"pytest -q"}'}}),
+                json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c0", "exit_code": 1, "is_error": True, "output": "ModuleNotFoundError: foo"}}),
                 json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "call_id": "c1", "arguments": '{"cmd":"pytest -q"}'}}),
                 json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "exit_code": 0, "output": "12 passed"}}),
                 json.dumps({"timestamp": now_iso, "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "已完成 Phase 4 初版改动，12 项单测全部通过。"}]}}),
@@ -500,7 +503,10 @@ class TestWebGuardMonitor(unittest.TestCase):
                     self.assertIn("任务执行树", body_txt)
                     self.assertIn("共 1 轮对话", body_txt)
                     self.assertIn("修改了", body_txt)
-                    self.assertIn("运行命令：pytest -q", body_txt)
+                    self.assertIn("查资料", body_txt)
+                    self.assertIn("改代码", body_txt)
+                    self.assertIn("跑测试 / 命令", body_txt)
+                    self.assertIn("中途试错 1 次（已通过）", body_txt)
                     # Zero engineering telemetry jargon on the main surface!
                     self.assertNotIn("观察器：", body_txt)
                     self.assertNotIn("DERIVED", body_txt)
@@ -509,6 +515,12 @@ class TestWebGuardMonitor(unittest.TestCase):
                     self.assertNotIn("The saved chat history below", body_txt)
                     geo = judge_ui_geometry(page, spec=PRC_6TAB_CONSOLE_SPEC)
                     self.assertTrue(geo["pass"], geo)
+
+                    # Clicking midway trial-and-error pill directly jumps to resolved_err step!
+                    page.locator("button.guard-err-pill", has_text="中途试错 1 次").click()
+                    ins_mid = page.locator("#guardInspector").inner_text()
+                    self.assertIn("中途报错 · 已修通", ins_mid)
+                    self.assertIn("后面的命令已经修通并验证通过", ins_mid)
 
                     # LIVE APPEND: user continues chatting in the SAME session (Turn 2 appended to transcript)!
                     turn2_lines = [
@@ -523,10 +535,21 @@ class TestWebGuardMonitor(unittest.TestCase):
                         page.click("#guardCheckOnceBtn")
                     body_t2 = page.locator("body").inner_text()
                     self.assertIn("共 2 轮对话", body_t2)
+                    self.assertIn("下一轮对话", body_t2)
                     self.assertIn("顺便补一下跨仓误写拦截单测", body_t2)
-                    self.assertIn("运行 1 次命令（1 次报错）", body_t2)
+                    self.assertIn("仍有 1 项报错未解决", body_t2)
                     if shot_dir:
                         page.screenshot(path=str(shot_dir / "t08_07_live_2turns.png"))
+
+                    # Scroll preservation test: scroll down, re-check unchanged -> must stay scrolled & NOT bump version!
+                    ver_before = page.evaluate("window.__PRC_STATE__().nav.guard.snapshot_version")
+                    page.evaluate("const t = document.querySelector('#guardStageFlow'); if (t) t.scrollTop = 999;")
+                    scrolled_before = page.evaluate("document.querySelector('#guardStageFlow').scrollTop")
+                    with page.expect_response(lambda r: r.url.endswith("/api/v1/guard/check") and r.status == 200):
+                        page.click("#guardCheckOnceBtn")
+                    scrolled_after = page.evaluate("document.querySelector('#guardStageFlow').scrollTop")
+                    if scrolled_before > 0:
+                        self.assertGreater(scrolled_after, 0, "Scroll position jumped back to top!")
 
                     # Click failing step in Turn 2 -> right panel answers in plain Chinese with copyable correction prompt!
                     page.locator(".guard-step.err").first.click()
@@ -546,6 +569,38 @@ class TestWebGuardMonitor(unittest.TestCase):
                 srv.server_close()
 
             self.assertEqual(console_errors, [], f"Unexpected console errors: {console_errors}")
+
+    def test_05_skip_test_optional_import_exempt_vs_cheating_blocked(self) -> None:
+        from packages.guard import check_git_fence, create_task_pin
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "skip_repo"
+            prc_home = base / "prc"
+            _init_repo(repo)
+            (repo / "tests").mkdir(exist_ok=True)
+            (repo / "tests" / "test_demo.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertTrue(True)\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "add test")
+            pin = create_task_pin(repo_root=repo, pin_id="p_skip", goal_outcome="Verify skip guard precision", prc_home=prc_home)
+
+            # 1) Legitimate optional dependency import fallback -> 0 findings!
+            (repo / "tests" / "test_demo.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertTrue(True)\n"
+                "    def test_e2e(self):\n        try:\n            from playwright.sync_api import sync_playwright\n"
+                "        except ImportError:\n            self.skipTest('Playwright not installed')\n",
+                encoding="utf-8",
+            )
+            f_ok = check_git_fence(repo, pin, prc_home=prc_home)
+            self.assertEqual([f["code"] for f in f_ok], [])
+
+            # 2) Unconditional cheating skip -> STILL caught as P0 TEST_DELETION_OR_SKIP!
+            (repo / "tests" / "test_demo.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.skipTest('broken')\n",
+                encoding="utf-8",
+            )
+            f_bad = check_git_fence(repo, pin, prc_home=prc_home)
+            self.assertIn("TEST_DELETION_OR_SKIP", [f["code"] for f in f_bad])
 
 
 if __name__ == "__main__":

@@ -80,6 +80,7 @@
         finding_instance_id: null,
         selected_node_id: null,
         expanded_ids: {},
+        phase_filters: {},
         hidden_ids: [],
         dismissed_instance_ids: [],
         scroll_top: 0,
@@ -3581,6 +3582,7 @@
       state.nav.guard.selected_node_id = null;
       state.nav.guard.finding_instance_id = null;
       state.nav.guard.expanded_ids = {};
+      state.nav.guard.phase_filters = {};
       syncGuardTopDot();
       ensureGuardPolling();
       const modeTip = res.mode === 'hybrid_git_and_log'
@@ -4000,6 +4002,7 @@
 
   function stepKindIcon(kind, status) {
     if (status === 'running') return '⏳';
+    if (status === 'resolved_err') return '↩️';
     if (kind === 'alert') return '⚠️';
     if (kind === 'edit') return '✏️';
     if (kind === 'command') return status === 'error' ? '❌' : '💻';
@@ -4036,6 +4039,15 @@
   }
 
   function renderGuard(root, opts = {}) {
+    // Preserve exact scroll & <details> open state so background live updates NEVER jump back to top!
+    const prevTreeEl = $('guardStageFlow');
+    const prevInspEl = $('guardInspector');
+    const prevTechDet = prevInspEl ? prevInspEl.querySelector('details.tech-details') : null;
+    const savedTreeScroll = prevTreeEl ? prevTreeEl.scrollTop : 0;
+    const savedInspScroll = prevInspEl ? prevInspEl.scrollTop : 0;
+    const savedWinScroll = window.scrollY || 0;
+    const savedTechOpen = Boolean(prevTechDet && prevTechDet.open);
+
     root.textContent = '';
     syncGuardTopDot();
     renderGuardNewPinModal();
@@ -4360,9 +4372,22 @@
         gEl('button', { type: 'button', className: 'guard-mini-btn blue', text: '关联正在运行的 AI 对话 →', onClick: runGuardDiscoverLogs }),
       ]));
     } else {
-      for (const turn of turns) {
+      const phaseFilters = state.nav.guard.phase_filters || {};
+      const makeFlowArrow = (caption) => gEl('div', { className: 'guard-flow-conn', 'aria-hidden': 'true' }, [
+        gEl('span', { className: 'guard-flow-conn-line' }, [
+          gEl('span', { text: '│' }),
+          gEl('span', { text: '▼' }),
+        ]),
+        caption ? gEl('span', { text: caption }) : null,
+      ]);
+
+      turns.forEach((turn, tIdx) => {
+        if (tIdx > 0) treeEl.appendChild(makeFlowArrow('下一轮对话'));
         const steps = Array.isArray(turn.children) ? turn.children : [];
-        // Auto-expand latest turn unless user explicitly collapsed it
+        const phases = Array.isArray(turn.phases) ? turn.phases : [];
+        const st = turn.stats || {};
+        const unresErr = Number(st.errors_unresolved || 0);
+        const resErr = Number(st.errors_resolved || 0);
         const isExp = expandedMap[turn.id] !== undefined ? Boolean(expandedMap[turn.id]) : Boolean(turn.is_latest);
         const isSel = state.nav.guard.selected_node_id === turn.id;
         let turnCls = 'guard-turn';
@@ -4371,6 +4396,8 @@
         else if (turn.is_latest) turnCls += ' latest';
         if (isSel) turnCls += ' sel';
 
+        const activeFilter = phaseFilters[turn.id] || null; // null | 'all' | 'errors' | phaseKey
+
         const badges = [];
         if (turn.is_latest && obs === 'WATCHING') {
           badges.push(gEl('span', { className: 'pill blue', text: turn.status === 'running' ? '进行中' : '最新' }));
@@ -4378,14 +4405,53 @@
         if (turn.alert_badge) {
           badges.push(gEl('span', { className: 'pill ' + (turn.status === 'alert_p0' ? 'fail' : 'amber'), text: turn.alert_badge }));
         }
-        const edCnt = (turn.stats?.edited_files || []).length;
-        const cmdFail = Number(turn.stats?.commands_failed || 0);
+        const edCnt = (st.edited_files || []).length;
         if (edCnt > 0) badges.push(gEl('span', { className: 'pill', text: `改 ${edCnt} 文件` }));
-        if (cmdFail > 0) badges.push(gEl('span', { className: 'pill fail', text: `${cmdFail} 报错` }));
+
+        if (unresErr > 0) {
+          badges.push(gEl('button', {
+            type: 'button',
+            className: 'guard-err-pill fail' + (activeFilter === 'errors' ? ' active' : ''),
+            text: `✕ ${unresErr} 项未解决报错`,
+            onClick: (e) => {
+              e.stopPropagation();
+              expandedMap[turn.id] = true;
+              phaseFilters[turn.id] = activeFilter === 'errors' ? null : 'errors';
+              state.nav.guard.expanded_ids = expandedMap;
+              state.nav.guard.phase_filters = phaseFilters;
+              const firstErr = steps.find((s) => s.status === 'error');
+              if (firstErr && phaseFilters[turn.id] === 'errors') {
+                state.nav.guard.selected_node_id = firstErr.id;
+                state.nav.guard.finding_instance_id = firstErr.finding_instance_id || null;
+              }
+              renderGuard($('surfaceRoot'));
+            },
+          }));
+        } else if (resErr > 0) {
+          badges.push(gEl('button', {
+            type: 'button',
+            className: 'guard-err-pill' + (activeFilter === 'errors' ? ' active' : ''),
+            text: `中途试错 ${resErr} 次（已通过）`,
+            onClick: (e) => {
+              e.stopPropagation();
+              expandedMap[turn.id] = true;
+              phaseFilters[turn.id] = activeFilter === 'errors' ? null : 'errors';
+              state.nav.guard.expanded_ids = expandedMap;
+              state.nav.guard.phase_filters = phaseFilters;
+              const firstRes = steps.find((s) => s.status === 'resolved_err');
+              if (firstRes && phaseFilters[turn.id] === 'errors') {
+                state.nav.guard.selected_node_id = firstRes.id;
+                state.nav.guard.finding_instance_id = firstRes.finding_instance_id || null;
+              }
+              renderGuard($('surfaceRoot'));
+            },
+          }));
+        }
+
         if (steps.length > 0) {
           badges.push(gEl('button', {
             type: 'button', className: 'guard-turn-toggle',
-            text: isExp ? `▾ 收起 (${steps.length})` : `▸ 展开 ${steps.length} 步`,
+            text: isExp ? '▾ 收起' : `▸ 展开流程`,
             onClick: (e) => {
               e.stopPropagation();
               expandedMap[turn.id] = !isExp;
@@ -4419,43 +4485,103 @@
         ]);
 
         if (isExp && steps.length > 0) {
-          const stepsWrap = gEl('div', { className: 'guard-steps' });
-          for (const stp of steps) {
-            const stpSel = state.nav.guard.selected_node_id === stp.id;
-            const stpCls = 'guard-step'
-              + (stp.status === 'error' || stp.severity === 'P0' ? ' err' : (stp.status === 'warn' || stp.severity === 'P1' ? ' warn' : ''))
-              + (stpSel ? ' sel' : '');
-            let stpPill = null;
-            if (stp.status === 'running') stpPill = gEl('span', { className: 'pill blue', text: '执行中' });
-            else if (stp.severity === 'P0') stpPill = gEl('span', { className: 'pill fail', text: '严重问题' });
-            else if (stp.severity === 'P1') stpPill = gEl('span', { className: 'pill amber', text: '提醒' });
-            else if (stp.status === 'error') stpPill = gEl('span', { className: 'pill fail', text: '报错' });
-            else if (stp.kind === 'command') stpPill = gEl('span', { className: 'pill ok', text: '通过' });
-
-            stepsWrap.appendChild(gEl('div', gInteractive({ className: stpCls }, () => {
-              state.guard.handoffOpen = false;
-              state.nav.guard.selected_node_id = stp.id;
-              state.nav.guard.finding_instance_id = stp.finding_instance_id || null;
-              renderGuard($('surfaceRoot'));
-            }), [
-              gEl('div', { className: 'guard-step-left' }, [
-                gEl('span', { className: 'guard-step-icon', text: stepKindIcon(stp.kind, stp.status) }),
-                gEl('div', { className: 'guard-step-body' }, [
-                  gEl('div', { className: 'guard-step-title', text: stp.title || stp.text || '' }),
-                  stp.detail && stp.detail !== stp.title
-                    ? gEl('div', { className: 'guard-step-sub', text: stp.detail })
-                    : null,
-                ]),
-              ]),
-              stpPill,
-            ]));
+          // Mini Phase Flow Bar (`📖 查资料 → ✏️ 改代码 → 💻 跑测试`)
+          if (phases.length > 0) {
+            const pBar = gEl('div', { className: 'guard-phase-bar' });
+            phases.forEach((ph, pIdx) => {
+              if (pIdx > 0) pBar.appendChild(gEl('span', { className: 'guard-phase-arrow', text: '→' }));
+              const isPAct = activeFilter === ph.key;
+              pBar.appendChild(gEl('button', {
+                type: 'button',
+                className: `guard-phase-node ${ph.tone || ''}${isPAct ? ' active' : ''}`,
+                onClick: (e) => {
+                  e.stopPropagation();
+                  phaseFilters[turn.id] = isPAct ? null : ph.key;
+                  state.nav.guard.phase_filters = phaseFilters;
+                  renderGuard($('surfaceRoot'));
+                },
+              }, [
+                gEl('span', { text: `${ph.icon} ${ph.label}` }),
+                gEl('span', { className: 'guard-phase-node-sub', text: ph.summary }),
+              ]));
+            });
+            if (steps.length > 6) {
+              pBar.appendChild(gEl('button', {
+                type: 'button',
+                className: 'guard-mini-btn' + (activeFilter === 'all' ? ' blue' : ''),
+                text: activeFilter === 'all' ? '收起明细' : `全部 ${steps.length} 步`,
+                onClick: (e) => {
+                  e.stopPropagation();
+                  phaseFilters[turn.id] = activeFilter === 'all' ? null : 'all';
+                  state.nav.guard.phase_filters = phaseFilters;
+                  renderGuard($('surfaceRoot'));
+                },
+              }));
+            }
+            turnCard.appendChild(pBar);
           }
-          turnCard.appendChild(stepsWrap);
+
+          // Determine which detailed steps to display:
+          // - If a filter is active ('errors' / 'all' / phaseKey), show matching steps;
+          // - Else if turn has <= 6 steps (or unresolved error steps), show them right away so short turns & active errors are immediately visible!
+          let visibleSteps = [];
+          if (activeFilter === 'errors') {
+            visibleSteps = steps.filter((s) => s.status === 'error' || s.status === 'resolved_err' || s.severity);
+          } else if (activeFilter === 'all') {
+            visibleSteps = steps;
+          } else if (activeFilter) {
+            visibleSteps = steps.filter((s) => s.phase === activeFilter);
+          } else if (steps.length <= 6) {
+            visibleSteps = steps;
+          } else if (unresErr > 0) {
+            visibleSteps = steps.filter((s) => s.status === 'error' || s.severity);
+          }
+
+          if (visibleSteps.length > 0) {
+            const stepsWrap = gEl('div', { className: 'guard-steps' });
+            for (const stp of visibleSteps) {
+              const stpSel = state.nav.guard.selected_node_id === stp.id;
+              const stpCls = 'guard-step'
+                + (stp.status === 'error' || stp.severity === 'P0'
+                  ? ' err'
+                  : (stp.status === 'resolved_err'
+                    ? ' resolved-err'
+                    : (stp.status === 'warn' || stp.severity === 'P1' ? ' warn' : '')))
+                + (stpSel ? ' sel' : '');
+              let stpPill = null;
+              if (stp.status === 'running') stpPill = gEl('span', { className: 'pill blue', text: '执行中' });
+              else if (stp.severity === 'P0') stpPill = gEl('span', { className: 'pill fail', text: '严重问题' });
+              else if (stp.severity === 'P1') stpPill = gEl('span', { className: 'pill amber', text: '提醒' });
+              else if (stp.status === 'error') stpPill = gEl('span', { className: 'pill fail', text: '未解决报错' });
+              else if (stp.status === 'resolved_err') stpPill = gEl('span', { className: 'pill amber', text: '中途报错·已修通' });
+              else if (stp.kind === 'command') stpPill = gEl('span', { className: 'pill ok', text: '通过' });
+
+              stepsWrap.appendChild(gEl('div', gInteractive({ className: stpCls }, () => {
+                state.guard.handoffOpen = false;
+                state.nav.guard.selected_node_id = stp.id;
+                state.nav.guard.finding_instance_id = stp.finding_instance_id || null;
+                renderGuard($('surfaceRoot'));
+              }), [
+                gEl('div', { className: 'guard-step-left' }, [
+                  gEl('span', { className: 'guard-step-icon', text: stepKindIcon(stp.kind, stp.status) }),
+                  gEl('div', { className: 'guard-step-body' }, [
+                    gEl('div', { className: 'guard-step-title', text: stp.title || stp.text || '' }),
+                    stp.detail && stp.detail !== stp.title
+                      ? gEl('div', { className: 'guard-step-sub', text: stp.detail })
+                      : null,
+                  ]),
+                ]),
+                stpPill,
+              ]));
+            }
+            turnCard.appendChild(stepsWrap);
+          }
         }
         treeEl.appendChild(turnCard);
-      }
+      });
 
       if (obs === 'WATCHING') {
+        treeEl.appendChild(makeFlowArrow('持续续写'));
         treeEl.appendChild(gEl('div', { className: 'guard-live-tail' }, [
           gEl('span', { className: 'guard-active-dot' }),
           gEl('span', { text: '正在实时监听本对话：你发出的下一轮消息和 Agent 执行步骤会自动续写到这里。' }),
@@ -4633,8 +4759,12 @@
     } else if (selStep && selTurn) {
       // Case B: Specific Sub-step Details
       const isErr = selStep.status === 'error';
+      const isResErr = selStep.status === 'resolved_err';
       inspector.appendChild(gEl('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;' }, [
-        gEl('span', { className: 'pill ' + (isErr ? 'fail' : selStep.status === 'running' ? 'blue' : 'ok'), text: isErr ? '执行报错' : selStep.status === 'running' ? '正在执行' : '正常完成' }),
+        gEl('span', {
+          className: 'pill ' + (isErr ? 'fail' : isResErr ? 'amber' : selStep.status === 'running' ? 'blue' : 'ok'),
+          text: isErr ? '未解决报错' : isResErr ? '中途报错 · 已修通' : selStep.status === 'running' ? '正在执行' : '正常完成',
+        }),
         gEl('button', {
           type: 'button', className: 'guard-mini-btn', text: `← 回到第 ${selTurn.turn_index} 轮总览`,
           onClick: () => { state.nav.guard.selected_node_id = selTurn.id; renderGuard($('surfaceRoot')); },
@@ -4661,9 +4791,14 @@
         cpBtn.addEventListener('click', () => copyGuardTextHonest(errPrompt, cpBtn));
         inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, [
           gEl('div', { className: 'guard-insp-label', text: '出了啥问题 / 怎么纠正' }),
-          gEl('div', { className: 'guard-insp-fail-box', text: '这一步执行报错了。如果 Agent 接下来还在重复同样的报错，可以发下面这句话叫停：' }),
+          gEl('div', { className: 'guard-insp-fail-box', text: '这一步执行报错了，目前还没有看到后续修通的记录。可以发下面这句话叫停：' }),
           gEl('div', { className: 'guard-insp-prompt', text: errPrompt }),
           cpBtn,
+        ]));
+      } else if (isResErr) {
+        inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, [
+          gEl('div', { className: 'guard-insp-label', text: '现在还需要处理吗？' }),
+          gEl('div', { className: 'guard-insp-ok-box', text: '✅ 这一步属于开发过程中的中途试错，后面的命令已经修通并验证通过，通常无需叫停。' }),
         ]));
       } else {
         inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, [
@@ -4676,9 +4811,10 @@
       // Case C: Conversation Turn Plain-Chinese Summary
       const st = selTurn.stats || {};
       const turnFindings = (selTurn.finding_ids || []).map((fid) => findings.find((f) => f.finding_instance_id === fid)).filter(Boolean);
-      const hasFail = Number(st.commands_failed || 0) > 0;
-      const badgeCls = selTurn.status === 'alert_p0' ? 'fail' : selTurn.status === 'alert_p1' ? 'amber' : selTurn.status === 'running' ? 'blue' : hasFail ? 'amber' : 'ok';
-      const badgeTxt = selTurn.status === 'alert_p0' ? '发现严重问题' : selTurn.status === 'alert_p1' ? '有运行提醒' : selTurn.status === 'running' ? '正在执行' : hasFail ? '有命令报错' : '本轮正常';
+      const unresErr = Number(st.errors_unresolved || 0);
+      const resErr = Number(st.errors_resolved || 0);
+      const badgeCls = selTurn.status === 'alert_p0' ? 'fail' : selTurn.status === 'alert_p1' ? 'amber' : selTurn.status === 'running' ? 'blue' : unresErr > 0 ? 'fail' : 'ok';
+      const badgeTxt = selTurn.status === 'alert_p0' ? '发现严重问题' : selTurn.status === 'alert_p1' ? '有运行提醒' : selTurn.status === 'running' ? '正在执行' : unresErr > 0 ? `${unresErr} 项未解决报错` : (resErr > 0 ? '已通过（含中途试错）' : '本轮正常');
 
       inspector.appendChild(gEl('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;' }, [
         gEl('strong', { style: 'font-size:14px;', text: `第 ${selTurn.turn_index} 轮对话详情` }),
@@ -4718,8 +4854,36 @@
             renderGuard($('surfaceRoot'));
           },
         }));
-      } else if (hasFail) {
-        issueNodes.push(gEl('div', { className: 'guard-insp-warn-box', text: `这一轮里有 ${st.commands_failed} 次命令报错，点击左侧标红步骤可以查看具体报错输出。` }));
+      } else if (unresErr > 0) {
+        issueNodes.push(gEl('div', { className: 'guard-insp-fail-box', text: `这一轮仍有 ${unresErr} 项命令报错未解决，点下方按钮直接查看报错输出与纠偏话术。` }));
+        issueNodes.push(gEl('button', {
+          type: 'button', className: 'btn btn-primary', text: `直达未解决报错 (${unresErr}) →`,
+          onClick: () => {
+            const pMap = state.nav.guard.phase_filters || {};
+            expandedMap[selTurn.id] = true;
+            pMap[selTurn.id] = 'errors';
+            state.nav.guard.expanded_ids = expandedMap;
+            state.nav.guard.phase_filters = pMap;
+            const firstErr = (selTurn.children || []).find((s) => s.status === 'error');
+            if (firstErr) state.nav.guard.selected_node_id = firstErr.id;
+            renderGuard($('surfaceRoot'));
+          },
+        }));
+      } else if (resErr > 0) {
+        issueNodes.push(gEl('div', { className: 'guard-insp-ok-box', text: `✅ 这一轮开发过程中途试错 ${resErr} 次，但后续命令均已修通通过，目前没有未解决的报错。` }));
+        issueNodes.push(gEl('button', {
+          type: 'button', className: 'guard-mini-btn', text: `查看这 ${resErr} 次中途试错记录 →`,
+          onClick: () => {
+            const pMap = state.nav.guard.phase_filters || {};
+            expandedMap[selTurn.id] = true;
+            pMap[selTurn.id] = 'errors';
+            state.nav.guard.expanded_ids = expandedMap;
+            state.nav.guard.phase_filters = pMap;
+            const firstRes = (selTurn.children || []).find((s) => s.status === 'resolved_err');
+            if (firstRes) state.nav.guard.selected_node_id = firstRes.id;
+            renderGuard($('surfaceRoot'));
+          },
+        }));
       } else {
         issueNodes.push(gEl('div', { className: 'guard-insp-ok-box', text: '✅ 这一轮目前没有发现越界、报错打转或测试造假，无需叫停。' }));
       }
@@ -4739,7 +4903,7 @@
       inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, issueNodes));
       inspector.appendChild(buildTechDetailsEl(snap, activePinMeta, null));
     } else {
-      // Case D: Git-Only or Guardrail Clean Info
+      // Case D: Git-Only or Guardrail Clean Info (honest when active findings exist!)
       const isFenceSel = selId === 'fence_baseline' || selId === 'fence_scope' || selId === 'fence_behavior';
       const titleMap = {
         fence_baseline: '🛡️ 基准与测试保护',
@@ -4760,21 +4924,48 @@
           ? '点右上角「切换任务」选一个正在运行的对话后，会自动帮你盯着：是否卡死打转、是否来回改、是否测试报错却自称已通过。'
           : '正在实时盯紧 5 种常见跑偏：测试报错却说通过、同报错连撞 3 次、来回切换方案、重复相同动作、评审轮次过多。目前运行平稳。',
         git_delta: snap
-          ? `当前正在监视本地代码目录（${snap.worktree_label || projName}）。开始监控后新增改动 ${(snap.changed_files || []).length} 个文件，目前没有发现越界或改坏测试。`
+          ? (activeAll.length > 0
+            ? `当前代码目录（${snap.worktree_label || projName}）检测到 ${activeAll.length} 项异常：${activeAll[0].plain_title || activeAll[0].title}。`
+            : `当前正在监视本地代码目录（${snap.worktree_label || projName}）。开始监控后新增改动 ${(snap.changed_files || []).length} 个文件，目前没有发现越界或改坏测试。`)
           : '点击上方「开始监控」即可实时追踪代码目录改动。',
       };
 
-      inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, [
+      const dNodes = [
         gEl('div', { className: 'guard-insp-label', text: isFenceSel ? '这条护栏在帮你盯什么' : '当前监控概览' }),
         gEl('div', { style: 'font-weight:700;font-size:14px;color:var(--ink);', text: titleMap[selId] || '当前任务概览' }),
-        gEl('div', { className: activeAll.length ? 'guard-insp-warn-box' : 'guard-insp-ok-box', text: explainMap[selId] || '当前监控运行正常。' }),
-      ]));
+        gEl('div', {
+          className: (!isFenceSel && activeAll.length > 0) ? (h.hasP0 ? 'guard-insp-fail-box' : 'guard-insp-warn-box') : 'guard-insp-ok-box',
+          text: explainMap[selId] || '当前监控运行正常。',
+        }),
+      ];
+      if (!isFenceSel && activeAll.length > 0) {
+        const leadA = activeAll[0];
+        dNodes.push(gEl('button', {
+          type: 'button', className: 'btn btn-primary', text: '查看怎么处理 →',
+          onClick: () => {
+            state.nav.guard.selected_node_id = 'fence_' + leadA.guardrail;
+            state.nav.guard.finding_instance_id = leadA.finding_instance_id;
+            renderGuard($('surfaceRoot'));
+          },
+        }));
+      }
+      inspector.appendChild(gEl('div', { className: 'guard-insp-sec' }, dNodes));
       inspector.appendChild(buildTechDetailsEl(snap, activePinMeta, null));
     }
 
     page.appendChild(gEl('div', { className: 'guard-main' }, [canvas, inspector]));
+
+    // Restore exact scroll & <details> open state so reading NEVER jumps back to top!
+    if (savedTechOpen) {
+      const nextDet = inspector.querySelector('details.tech-details');
+      if (nextDet) nextDet.open = true;
+    }
+    if (savedTreeScroll > 0) treeEl.scrollTop = savedTreeScroll;
+    if (savedInspScroll > 0) inspector.scrollTop = savedInspScroll;
     if (opts.restoreScroll && Number(state.nav.guard.scroll_top || 0) > 0) {
       window.scrollTo(0, Number(state.nav.guard.scroll_top || 0));
+    } else if (savedWinScroll > 0) {
+      window.scrollTo(0, savedWinScroll);
     }
   }
 

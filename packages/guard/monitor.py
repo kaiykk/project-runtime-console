@@ -973,6 +973,121 @@ def _build_session_turns(events: list[dict[str, Any]], active_findings: list[dic
                     "meta": f.get("plain_what") or "",
                 })
 
+        # Triage errors: distinguish midway trial-and-error (resolved later) vs unresolved failures!
+        last_ok_cmd_idx = -1
+        for s_idx, stp in enumerate(grouped_steps):
+            if stp.get("kind") == "command" and stp.get("status") == "ok":
+                last_ok_cmd_idx = s_idx
+        errors_unresolved = 0
+        errors_resolved = 0
+        for s_idx, stp in enumerate(grouped_steps):
+            if stp.get("status") == "error" and stp.get("kind") in ("command", "tool", "edit"):
+                if last_ok_cmd_idx > s_idx:
+                    stp["status"] = "resolved_err"
+                    stp["resolved_later"] = True
+                    stp["detail"] = "中途试错报错（后续已修复并通过）"
+                    errors_resolved += 1
+                else:
+                    stp["resolved_later"] = False
+                    errors_unresolved += 1
+            else:
+                stp["resolved_later"] = False
+
+        # Assign phase category (`research` -> `edit` -> `subagent` -> `verify` -> `alert`) to every step
+        phase_map_kind = {
+            "read_group": "research",
+            "read": "research",
+            "edit": "edit",
+            "subagent": "subagent",
+            "command": "verify",
+            "tool": "verify",
+            "alert": "alert",
+        }
+        for stp in grouped_steps:
+            stp["phase"] = phase_map_kind.get(str(stp.get("kind") or ""), "verify")
+
+        # Keep up to 48 steps without ever losing the newest steps
+        if len(grouped_steps) > 48:
+            grouped_steps = grouped_steps[:10] + grouped_steps[-38:]
+
+        # Assign stable deterministic step IDs independent of file-SHA-based `source_id`
+        # so selecting a step stays locked in the right panel even as new turns append to the transcript!
+        for s_pos, stp in enumerate(grouped_steps, 1):
+            stp["id"] = f"step_{tid}_{s_pos}"
+
+        # Build clear phase-flow branch nodes (`查资料 -> 改代码 -> 子代理 -> 跑测试 / 命令`)
+        phases_out: list[dict[str, Any]] = []
+        research_steps = [s for s in grouped_steps if s["phase"] == "research"]
+        edit_steps = [s for s in grouped_steps if s["phase"] == "edit"]
+        sub_steps = [s for s in grouped_steps if s["phase"] == "subagent"]
+        verify_steps = [s for s in grouped_steps if s["phase"] == "verify"]
+        alert_steps = [s for s in grouped_steps if s["phase"] == "alert"]
+
+        if research_steps:
+            rcnt = len(read_files) or len(research_steps)
+            phases_out.append({
+                "key": "research",
+                "icon": "📖",
+                "label": "查资料",
+                "summary": f"查阅 {rcnt} 处",
+                "step_count": len(research_steps),
+                "tone": "neutral",
+            })
+        if edit_steps:
+            ecnt = len(edited_files) or len(edit_steps)
+            e_err = any(s["status"] == "error" for s in edit_steps)
+            phases_out.append({
+                "key": "edit",
+                "icon": "✏️",
+                "label": "改代码",
+                "summary": f"改 {ecnt} 文件",
+                "step_count": len(edit_steps),
+                "tone": "fail" if e_err else "blue",
+            })
+        if sub_steps:
+            phases_out.append({
+                "key": "subagent",
+                "icon": "🤖",
+                "label": "子代理",
+                "summary": f"{len(sub_steps)} 次派发",
+                "step_count": len(sub_steps),
+                "tone": "blue",
+            })
+        if verify_steps:
+            v_unres = sum(1 for s in verify_steps if s["status"] == "error")
+            v_res = sum(1 for s in verify_steps if s["status"] == "resolved_err")
+            v_run = any(s["status"] == "running" for s in verify_steps)
+            if v_unres > 0:
+                v_sum = f"{len(verify_steps)} 次 · {v_unres} 项未修"
+                v_tone = "fail"
+            elif v_run:
+                v_sum = f"{len(verify_steps)} 次 · 执行中"
+                v_tone = "blue"
+            elif v_res > 0:
+                v_sum = f"{len(verify_steps)} 次 · 已通过"
+                v_tone = "ok"
+            else:
+                v_sum = f"{len(verify_steps)} 次 · 全通过"
+                v_tone = "ok"
+            phases_out.append({
+                "key": "verify",
+                "icon": "💻",
+                "label": "跑测试 / 命令",
+                "summary": v_sum,
+                "step_count": len(verify_steps),
+                "tone": v_tone,
+            })
+        if alert_steps:
+            a_p0 = any(s.get("severity") == "P0" for s in alert_steps)
+            phases_out.append({
+                "key": "alert",
+                "icon": "⚠️",
+                "label": "提醒",
+                "summary": f"{len(alert_steps)} 条",
+                "step_count": len(alert_steps),
+                "tone": "fail" if a_p0 else "amber",
+            })
+
         # Compose natural plain-Chinese turn summary (`summary_zh`)
         has_running = any(s.get("status") == "running" for s in grouped_steps)
         parts: list[str] = []
@@ -980,8 +1095,12 @@ def _build_session_turns(events: list[dict[str, Any]], active_findings: list[dic
             f_preview = "、".join(edited_files[:2]) + (f" 等 {len(edited_files)} 个文件" if len(edited_files) > 2 else "")
             parts.append(f"修改了 {f_preview}")
         if commands_total > 0:
-            if commands_failed > 0:
-                parts.append(f"运行 {commands_total} 次命令（{commands_failed} 次报错）")
+            if errors_unresolved > 0 and errors_resolved > 0:
+                parts.append(f"运行 {commands_total} 次命令（仍有 {errors_unresolved} 项报错未解决 · 中途试错 {errors_resolved} 次）")
+            elif errors_unresolved > 0:
+                parts.append(f"运行 {commands_total} 次命令（仍有 {errors_unresolved} 项报错未解决）")
+            elif errors_resolved > 0:
+                parts.append(f"运行 {commands_total} 次命令（中途试错 {errors_resolved} 次，最终已通过）")
             else:
                 parts.append(f"运行 {commands_total} 次命令（全部通过）")
         if subagents:
@@ -1008,7 +1127,7 @@ def _build_session_turns(events: list[dict[str, Any]], active_findings: list[dic
         elif has_running or (is_latest and not settled and not assistant_replies):
             turn_status = "running"
             alert_badge = None
-        elif commands_failed > 0:
+        elif errors_unresolved > 0:
             turn_status = "error"
             alert_badge = None
         else:
@@ -1033,15 +1152,18 @@ def _build_session_turns(events: list[dict[str, Any]], active_findings: list[dic
             "is_latest": is_latest,
             "alert_badge": alert_badge,
             "finding_ids": [f["finding_instance_id"] for f in turn_findings],
+            "phases": phases_out,
             "stats": {
                 "edited_files": edited_files[:20],
                 "read_files": read_files[:20],
                 "commands_total": commands_total,
                 "commands_failed": commands_failed,
+                "errors_unresolved": errors_unresolved,
+                "errors_resolved": errors_resolved,
                 "subagents": subagents[:10],
                 "event_count": len(bucket),
             },
-            "children": grouped_steps[:24],
+            "children": grouped_steps,
         })
     return turns_out
 
@@ -1081,6 +1203,7 @@ class GuardMonitorService:
         self._binding: dict[str, Any] | None = None
         self._binding_gen: int = 0
         self._snapshot_version: int = 0
+        self._last_snapshot_digest: str = ""
         self._observer_state: str = "IDLE"
         self._latest_snapshot: dict[str, Any] | None = None
         self._history: list[dict[str, Any]] = []
@@ -1842,7 +1965,6 @@ class GuardMonitorService:
                 rule_verdict = "NO_ANOMALY_OBSERVED"
 
             stages = _build_session_turns(events, active_findings) if log_cov in ("AVAILABLE", "PARTIAL", "STALE") else []
-            self._snapshot_version += 1
 
             log_ref_meta = self._log_refs.get(binding["log_ref_id"]) if binding.get("log_ref_id") else None
             wt_meta = self._worktrees.get(binding["worktree_id"]) if binding.get("worktree_id") else None
@@ -1858,7 +1980,7 @@ class GuardMonitorService:
             snap: dict[str, Any] = {
                 "schema_version": "prc.guard_monitor_snapshot.v1",
                 "snapshot_version": self._snapshot_version,
-                "updated_at": utc_now_iso(),
+                "updated_at": "",
                 "task_project": task_project,
                 "task_provider": task_provider,
                 "worktree_label": wt_meta.get("label") if isinstance(wt_meta, dict) else None,
@@ -1905,10 +2027,26 @@ class GuardMonitorService:
             }
             snap["is_clean_healthy"] = is_clean_healthy(snap)
 
+            # Deduplicate identical watch ticks so unchanged polls do NOT bump snapshot_version or cause UI re-renders!
+            content_digest = hashlib.sha256(
+                json.dumps(snap, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            if (
+                isinstance(self._latest_snapshot, dict)
+                and self._last_snapshot_digest == content_digest
+                and not desktop_notified
+            ):
+                return dict(self._latest_snapshot)
+
+            self._snapshot_version += 1
+            snap["snapshot_version"] = self._snapshot_version
+            snap["updated_at"] = utc_now_iso()
+
             # Final outbound privacy gate: zero host home paths anywhere in snapshot!
             if _find_privacy_leaks(snap):
                 snap = sanitize_value(snap, SanitizeStats())
 
+            self._last_snapshot_digest = content_digest
             self._latest_snapshot = snap
             self._history.append({
                 "snapshot_version": snap["snapshot_version"],
