@@ -1,28 +1,29 @@
 # 当前状态
 
-更新：2026-12-20。产品状态：**NOT_ACCEPTED**（处于 v1 Spec 冻结与 G0 排雷阶段，尚未进入 PR-1~PR-4 产品实现）。
+更新：2026-12-22。产品状态：**V1_IMPLEMENTED_AND_PUBLISHED_FOR_LIVE_ITERATION**（已完成 `T00` 规格与 Schema 冻结以及 `PR-1` ~ `PR-4` 完整端到端实现、6 工具适配与 3 层自动化 QA 门禁；真实多工具场景下的人类体验打磨与下一代防跑偏/体检能力持续演进中）。
 
-## 已批准 v1 方向（详见 `docs/PRC_V1_SPEC.md`）
-- 四面合一本地优先控制台：`Work`（10 秒推进与跑偏图）· `Agents`（空间分工 + 四段取证 + 单 Agent 主链）· `Trace`（结构化步骤与单字段逐字原文 + 无损返回）· `Evolve`（异步离线 Dreaming + Eval 门禁 + 人工审批快照写盘与复发审计）。
-- 工程选型：Pi 1.10+（`@earendil-works/pi-coding-agent`）Opt-in 录制扩展首发 + 手动上传历史 Claude/Codex/TraceVista 日志；Eval 门禁作为核心投入；默认无密本地 CLI 通道（优先 `codex exec`，兼容 `claude -p` 与 API Key / `promptfoo`，需显式披露远端推理边界并保留 100% 离线确定性降级）。
+## 已完成并合入主干的 v1 能力（详见 `docs/PRC_V1_SPEC.md`）
 
-## 当前实际已验证基线（保留代码 + T00-R1 排雷资产）
-- **既有代码基线（`422e2db` + T00-R2 隔离加固）**：保留纯 Python 本地服务、Codex 只读读取、来源定位、稳定 `occurrence`、Shadow 非干预链路与既有单测（20 项旧单测 + `test_c_data.cjs` 通过）。`apps/console/server.py` 与 `prc-core.js` 已实施默认 Fail-Closed 运行时隔离：默认零私人 Session 枚举，仅当显式设置 `PRC_LOCAL_DIAGNOSTICS=1` 或 `PRC_LEGACY_DEMO=1` 时启用遗留诊断/B2 参考案例。
-- **形式化事件契约（`schemas/prc.events.v1.schema.json`）**：已定义 12 组必填/可选契约（身份、时间、血缘强度、来源通道与可信级别、认知状态、隐私标记、单字段逐字证据定位等）。
-- **G0a Pi 1.10.0 扩展探针（`experiments/g0a_pi_hook_probe/`）**：
-  - `REAL_PI_HOST_BOOT_ONLY`：真实 `pi 1.10.0 --offline --mode rpc -e` 启停采集通过；
-  - `REAL_CHILD_ENV_HINT_ONLY`：独立子进程 Pi RPC 接收环境提示并诚实标为 `ENV_DIR_HINT / PROVISIONAL`（未获父侧关联前绝不标 `CONFIRMED`）；
-  - `SYNTHETIC_IN_PROCESS_REGRESSION`：统一深层隐藏推理（含嵌套 `redacted_thinking` 键与 `type="reasoning_content"`）及凭据零泄漏、root reload 保持单调递增 `event_id` 与行号且不误判子代理、并发子代理清除歧义环境变量、`cli_print` 降权、`agent_settled.aborted`、`file_change` 证据等级、`PRC_LLM_INVOKED=1` 递归防护及 Fail-Open 禁用态验证全部通过；
-  - 真实模型驱动的 Pi 完整多轮运行与真实父子关联并行/链式子代理（依赖用户 `pi /login` 与 subagent 扩展）留待 PR-1 实机验收（标记 `UNAVAILABLE`）。
-- **G0b Dev/Regression 评测基线（`eval/golden_v1/`）**：
-  - 39 题脱敏开发与回归集（`DEV_AND_REGRESSION_ONLY`，18 正例 / 21 强负例与反事实对；**不是最终独立盲测集**，最终 Gate B 盲测集将在外部物理隔离构建）；
-  - 默认 `--mode offline`（零远端调用）；远端 CLI 需显式 `--allow-remote-cli` 且隐私扫描失败立即阻断外发；完成零标签/零隐藏推理盲化序列化、零分母 `INCONCLUSIVE` 保护、全范围 16 文件脱敏隐私扫描（0 命中）与完整 `--enforce` 谓词。
+1. **T00 · 规范事件契约与隔离基线**：冻结 `docs/PRC_V1_SPEC.md` 与 `schemas/prc.events.v1.schema.json`，实现旧版预览服务默认 Fail-Closed 隔离（`PRC_LOCAL_DIAGNOSTICS != 1` 零被动扫盘），补齐 G0a Pi 1.10+ 探针与 G0b 隐私卫生/Eval L1 门禁。
+2. **PR-1 · 采集扩展与历史导入注册层**：交付 `extensions/prc-pi/`（Pi 1.10+ Opt-in 录制扩展，Fail-Open + 隐藏推理/密钥剥离）、`packages/importers/`（规范化清洗与校验器、Codex / Claude Code / TraceVista 导入器、SQLite 已注册数据源仓库、Pi 父子关联器）。
+3. **PR-2 · 两段式投影引擎与 Gate B 盲测门禁**：交付 `packages/projection/`（`Work` / `Agents` / `Trace` 两段式确定性 + 可选语义投影）、精确 Clopper-Pearson 评测指标与外部物理隔离盲测 Gate B 验证（见 `eval/golden_v1/PR2_RECEIPT.md`）。
+4. **PR-3 · 离线 Dreaming 与安全写盘/复发审计**：交付 `packages/dreaming/`（适配 `pi-sleep-agent` MIT 离线整合、跨周期候选缓冲、repo-local 白名单 `sha256` 乐观锁/快照原子写盘与 Safe Undo、复发审计台账）及 Gate B 验证（见 `eval/golden_v1/PR3_RECEIPT.md`）。
+5. **PR-4 · 四面合一本地控制台、6 工具适配与 3 层自动化 QA 闭环**：
+   - 交付 `apps/console/{v1_api.py,discovery.py,index.html,prc-v1.css,prc-v1.js}` 与 `skills/prc-review/SKILL.md`，支持 `1. Work` / `2. Agents`（`PRC / FIELD` 三栏与单代理退化态）/ `3. Trace`（逐字弹窗与无损返回）/ `4. Evolve`（Format C 抽屉与安全撤销）。
+   - 统一接入 6 大主流本地 Agent（`Codex` / `Claude Code` / `Antigravity` / `DSH .jsonl.zstd` / `Gemini CLI` / `Pi`）+ `TraceVista`，提供显式授权的近 7–30 天元数据发现与父子自动配对。
+   - 落地 3 层自动化 QA 门禁：Layer 1 往返属性与 6 工具契约测试（`tests/test_qa_roundtrip_and_corpus.py`）、Layer 2 隔离真实语料回放门禁（`scripts/qa_gate.py --enforce`）、Layer 3 独立黑盒浏览器 QA 子代理端到端验证（见 `eval/golden_v1/PR4_RECEIPT.md`）。
 
-## 仍未完成（PR-1 ~ PR-4 路线）
-- PR-1：Pi 1.10+ 正式录制扩展 + 三类手动历史导入器（Claude Code / Codex / TraceVista）+ 默认零私密扫描的数据源注册表。
-- PR-2：真实长轨迹与中文对抗集 + 独立外部盲测集隔离 + 校准版 L2 Judge + 两段式 `Work / Agents` 投影引擎。
-- PR-3：异步离线 Dreaming（适配 `pi-sleep-agent` MIT）+ 候选证据跨周期缓冲 + 白名单原子写盘/乐观锁/安全撤销 + 复发审计台账。
-- PR-4：四面合一正式前端接入真 API + 空态/单 Agent 态/统一导航恢复 + Gate C 人类盲测验收。
+## 已知边界与下一阶段演进方向
+
+- **已暴露的 v1 体验债（待下一阶段优化）**：
+  - `2. Agents` 对加密/缺派发正文的 Codex 子代理虽诚实锁定 `UNCLASSIFIED`，但文案偏向工程术语，需改成更直白的大白话解释与行为摘要；
+  - 发现弹窗在数十个历史会话并存时仅靠首句预览难以快速筛选，需要更智能的按项目聚合、异常高亮（高失败/多返工/多子代理优先）与一键整项目复盘体验。
+- **拟评估的下一代能力（v2 候选，详见后续立项评审）**：
+  - 运行前 **Prompt 事前风险/隐含假设审视**（Premortem & 边界拷问）；
+  - 运行中 **关键节点跑偏早期预警与断路器通知**（针对无人值守长任务防半小时返工）；
+  - **每 7 天全项目自动体检、归类与进化报告**。
+- **延后实机项**：Spec §5.4 Tier C（`pi /login` 认证后的真实多轮、并行/链式子代理与热重载实机验证）仍保留显式豁免待补验。
 
 ## 权限与协作
-- 详见 `AGENTS.md` 与主仓 `PROGRESS.md`。未经用户明确授权不合并 `main`、不推送远端、不上传私人记录。
+
+- 详见 `AGENTS.md`。未经用户明确授权不合并 `main`、不推送远端、不上传私人会话记录或密钥。

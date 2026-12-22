@@ -95,7 +95,7 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 _USER_HOME_PATH_RE = re.compile(r"(?:/Users/[^\s/\\\"'<>]+|/home/[^\s/\\\"'<>]+|[A-Za-z]:\\Users\\[^\s/\\\"'<>]+)")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
-VALID_PROVIDERS = frozenset({"pi", "claude_code", "codex", "tracevista", "unknown"})
+VALID_PROVIDERS = frozenset({"pi", "claude_code", "codex", "antigravity", "dsh", "gemini_cli", "tracevista", "unknown"})
 VALID_INGEST_MODES = frozenset({"live_extension", "manual_import"})
 VALID_INTEGRITIES = frozenset({"COMPLETE", "TRUNCATED", "CORRUPT_TAIL_SKIPPED", "PARTIAL"})
 VALID_TYPES = frozenset({
@@ -1306,6 +1306,12 @@ def sanitize_value(val: Any, stats: SanitizeStats, depth: int = 0) -> Any:
             stats.redacted = True
         s = _sanitize_embedded_json_and_suspect_str(s, stats, depth)
         s = redact_string(s, stats)
+        susp_after, hid_after = _has_unredacted_suspect_json(s)
+        if susp_after:
+            if hid_after:
+                stats.omitted_hidden_reasoning += 1
+            stats.redacted = True
+            s = "<omitted:unverified_suspect_structured_payload>"
         if len(s) > MAX_STRING_LEN:
             stats.truncated = True
             if _is_complete_placeholder(s):
@@ -1872,8 +1878,9 @@ def _find_privacy_leaks(obj: Any, path: str = "$", depth: int = 0, unwrap_layer:
                     leaks.append(f"oversized_unverified_json:{path}")
             else:
                 spans = _find_balanced_json_spans(obj)
-                for sp_idx, (start, end_idx) in enumerate(spans):
-                    if sp_idx >= 16:
+                spans_decoded = 0
+                for start, end_idx in spans:
+                    if spans_decoded >= 16:
                         rem = obj[start:]
                         if _has_unredacted_suspect_json(rem)[0] or _ANY_JSON_KV_RE.search(rem) or '\\"' in rem:
                             leaks.append(f"unverified_excess_json_spans:{path}")
@@ -1883,8 +1890,10 @@ def _find_privacy_leaks(obj: Any, path: str = "$", depth: int = 0, unwrap_layer:
                     except Exception:
                         continue
                     if isinstance(parsed, (dict, list)):
+                        spans_decoded += 1
                         leaks.extend(_find_privacy_leaks(parsed, f"{path}<json@{start}>", depth + 1, 0))
                     elif isinstance(parsed, str):
+                        spans_decoded += 1
                         if unwrap_layer >= 4:
                             leaks.append(f"unverifiable_nested_json_string:{path}<json@{start}>")
                         else:
