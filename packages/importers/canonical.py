@@ -12,11 +12,13 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "prc.events.v1"
+SANITIZER_PIPELINE_VERSION = "v2.1"
 SCHEMA_PATH = Path(__file__).resolve().parents[2] / "schemas" / "prc.events.v1.schema.json"
 
 HIDDEN_REASONING_TOKENS = frozenset({
     "thinking",
     "think",
+    "thoughts",
     "redacted_thinking",
     "reasoning",
     "reasoning_content",
@@ -93,6 +95,7 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 _USER_HOME_PATH_RE = re.compile(r"(?:/Users/[^\s/\\\"'<>]+|/home/[^\s/\\\"'<>]+|[A-Za-z]:\\Users\\[^\s/\\\"'<>]+)")
+_USER_HOME_PATH_JSON_ESC_RE = re.compile(r"[A-Za-z]:\\\\Users\\\\[^\s/\\\"'<>]+")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 VALID_PROVIDERS = frozenset({"pi", "claude_code", "codex", "antigravity", "dsh", "gemini_cli", "tracevista", "unknown"})
@@ -775,11 +778,15 @@ def redact_string(s: str, stats: SanitizeStats) -> str:
     if _has_ansi_control(s):
         plain = _strip_ansi_escapes(s)
         if plain != s:
-            plain_red = _redact_pem_blocks(plain)[1] or _redact_credential_assignments(plain)[1] or any(
-                pat.search(plain) for pat, _ in _SECRET_PATTERNS
+            plain_red = (
+                _redact_pem_blocks(plain)[1]
+                or _redact_credential_assignments(plain)[1]
+                or bool(_USER_HOME_PATH_RE.search(plain))
+                or bool(_USER_HOME_PATH_JSON_ESC_RE.search(plain))
+                or any(pat.search(plain) for pat, _ in _SECRET_PATTERNS)
             )
             if plain_red:
-                # Strip ANSI escape codes when credentials are present so escapes never camouflage secrets! (R12-P0-02 / R13-P0-02)
+                # Strip ANSI escape codes when credentials or host user paths are present so escapes never camouflage them!
                 work = plain
                 stats.redacted = True
     out, pem_changed = _redact_pem_blocks(work)
@@ -794,6 +801,12 @@ def redact_string(s: str, stats: SanitizeStats) -> str:
     if cred_changed:
         stats.redacted = True
         out = out2
+    if _USER_HOME_PATH_RE.search(out):
+        stats.redacted = True
+        out = _USER_HOME_PATH_RE.sub("<user_home>", out)
+    if _USER_HOME_PATH_JSON_ESC_RE.search(out):
+        stats.redacted = True
+        out = _USER_HOME_PATH_JSON_ESC_RE.sub("<user_home>", out)
     return out
 
 
@@ -1842,6 +1855,8 @@ def _find_privacy_leaks(obj: Any, path: str = "$", depth: int = 0, unwrap_layer:
                     break
             if _PEM_BEGIN_RE.search(ks_probe) or _redact_credential_assignments(ks_probe)[1]:
                 leaks.append(f"unredacted_secret_in_key:{path}.{ks}")
+            if _USER_HOME_PATH_RE.search(ks_probe) or _USER_HOME_PATH_JSON_ESC_RE.search(ks_probe):
+                leaks.append(f"unredacted_user_home_path_in_key:{path}.{ks}")
             if is_hidden_token(ks_probe):
                 leaks.append(f"hidden_reasoning_key:{path}.{ks}")
             if is_sensitive_key(ks_probe) and (not _is_empty_sensitive_val(v)) and v != "<redacted:sensitive_field>":
@@ -1860,6 +1875,8 @@ def _find_privacy_leaks(obj: Any, path: str = "$", depth: int = 0, unwrap_layer:
             leaks.append(f"unredacted_pem_private_key:{path}")
         if _redact_credential_assignments(probe_obj)[1]:
             leaks.append(f"unredacted_credential_assignment:{path}")
+        if _USER_HOME_PATH_RE.search(probe_obj) or _USER_HOME_PATH_JSON_ESC_RE.search(probe_obj):
+            leaks.append(f"unredacted_user_home_path:{path}")
         # Unwrap top-level double/triple-serialized JSON strings just like sanitizer; fail closed past 4 layers! (R5-P0-01)
         s_trim = obj.strip()
         if len(s_trim) >= 2 and s_trim[0] == '"' and s_trim[-1] == '"':

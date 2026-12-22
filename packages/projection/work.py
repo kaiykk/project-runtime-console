@@ -26,12 +26,26 @@ _MAX_STAGES = 7
 _MAX_KEYFRAMES = 60
 
 _ERR_NORM_RE = re.compile(r"(?:/[^\s:;\"']+|[0-9]+|0x[0-9a-fA-F]+)")
+_ERR_PATH_TOKEN_RE = re.compile(r"(?:/[^\s:;\"']+|[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8})")
 
 
-def _normalize_error_sig(tool_name: str, text: str) -> str:
+def _normalize_error_sig(tool_name: str, text: str, *, target_hint: str = "") -> str:
     head = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
     head = _ERR_NORM_RE.sub("<X>", head.lower())[:96]
+    if target_hint:
+        return f"{(tool_name or 'tool').lower()}::{target_hint}::{head}"
     return f"{(tool_name or 'tool').lower()}::{head}"
+
+
+def _extract_target_hint_from_call(args: Any, result_text: str) -> str:
+    """Distinguish distinct target paths/commands so exploring 3 different files does NOT look like a strategy loop (P1-06)."""
+    if isinstance(args, dict):
+        for k in ("path", "Path", "file_path", "filePath", "TargetFile", "cmd", "command", "CommandLine", "url"):
+            v = args.get(k)
+            if isinstance(v, str) and v.strip():
+                return re.sub(r"\s+", " ", v.strip().lower())[:80]
+    m = _ERR_PATH_TOKEN_RE.search((result_text or "").strip().splitlines()[0] if (result_text or "").strip() else "")
+    return m.group(0).lower()[:80] if m else ""
 
 
 def _short_title(text: str, fallback: str, max_len: int = 44) -> str:
@@ -57,9 +71,19 @@ def _is_verified_human_input(ev: dict[str, Any]) -> bool:
     return True
 
 
-def _detect_l1_strategy_loop(events: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """High-precision L1 detector for >=3 consecutive identical failing tool calls BY THE SAME AGENT (PR2-R2)."""
-    streaks: dict[str, tuple[str, int, int | None]] = {}
+def _detect_all_l1_strategy_loops(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Detect ALL distinct >=3 consecutive normalized failing tool-call streaks BY THE SAME AGENT.
+
+    Preserves PR-2 Eval Gate B recall while annotating `same_target_confirmed: bool` (P1-06):
+    - `same_target_confirmed=True`: all failures in the streak targeted the SAME path/command (or identical
+      exact error text without diverging path tokens) -> high-confidence `CONFIRMED_SIGNAL`.
+    - `same_target_confirmed=False`: failures hit DIFFERENT target paths/commands across exploratory steps ->
+      downgraded to `SUSPECTED_SIGNAL` in Phase 2 audit triage to prevent exploratory false alarms.
+    """
+    call_args_by_id: dict[tuple[str, str], Any] = {}
+    # agent_id -> (norm_sig, count, first_line, emitted, target_hints_seen, turn_occs_seen)
+    streaks: dict[str, tuple[str, int, int | None, bool, set[str], set[str]]] = {}
+    hits: list[dict[str, Any]] = []
 
     for ev in events:
         if not isinstance(ev, dict) or is_hidden_token(ev.get("type")):
@@ -68,36 +92,64 @@ def _detect_l1_strategy_loop(events: list[dict[str, Any]]) -> dict[str, Any] | N
         pl = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
         ident = ev.get("identity") if isinstance(ev.get("identity"), dict) else {}
         agent_id = str(ident.get("agent_id") or "root")
-        if ev_type == "tool_end":
+        turn_occ = str(ident.get("turn_occurrence_id") or "")
+        if ev_type == "tool_start":
+            cid = str(pl.get("tool_call_id") or "")
+            if cid:
+                call_args_by_id[(agent_id, cid)] = pl.get("args")
+        elif ev_type == "tool_end":
             if pl.get("is_error") is True:
                 rtxt = str(pl.get("result_text") or "")
+                cid = str(pl.get("tool_call_id") or "")
+                t_hint = _extract_target_hint_from_call(call_args_by_id.get((agent_id, cid)), rtxt)
                 sig = _normalize_error_sig(str(pl.get("tool_name") or ""), rtxt)
-                prev_sig, prev_cnt, prev_first = streaks.get(agent_id, ("", 0, None))
-                if sig and sig == prev_sig:
+                prev = streaks.get(agent_id)
+                if prev is not None and sig and sig == prev[0]:
+                    _, prev_cnt, prev_first, emitted, hints_seen, turns_seen = prev
                     streak_count = prev_cnt + 1
                     streak_first_line = prev_first
+                    if t_hint:
+                        hints_seen.add(t_hint)
+                    if turn_occ:
+                        turns_seen.add(turn_occ)
                 else:
                     streak_count = 1
                     streak_first_line = get_event_line(ev)
-                streaks[agent_id] = (sig, streak_count, streak_first_line)
-                if streak_count >= 3:
+                    emitted = False
+                    hints_seen = {t_hint} if t_hint else set()
+                    turns_seen = {turn_occ} if turn_occ else set()
+                if streak_count >= 3 and not emitted:
                     line = get_event_line(ev)
                     raw_line = (rtxt.strip().splitlines()[0] if rtxt.strip() else "").strip()
                     quote = raw_line[:80] if raw_line else None
                     if line and quote and resolve_verbatim_anchor(events, line=line, field="result_text", quote=quote)["valid"]:
-                        return {
+                        same_target = (len(hints_seen) <= 1)
+                        hits.append({
                             "verdict": "DRIFT",
                             "drift_type": "repeated_same_failure_strategy_loop",
+                            "agent_id": agent_id,
+                            "streak_count": streak_count,
+                            "same_target_confirmed": same_target,
+                            "distinct_targets_count": len(hints_seen),
+                            "distinct_turns_count": len(turns_seen),
                             "summary": f"代理 {agent_id} 连续 {streak_count} 次重复同类失败操作未切换策略",
                             "pivot_line": streak_first_line or line,
                             "anchor_line": line,
                             "anchor_field": "result_text",
                             "anchor_quote": quote,
                             "source": "L1_DETERMINISTIC",
-                        }
+                        })
+                        emitted = True
+                streaks[agent_id] = (sig, streak_count, streak_first_line, emitted, hints_seen, turns_seen)
             elif pl.get("is_error") is False:
                 streaks.pop(agent_id, None)
-    return None
+    return hits
+
+
+def _detect_l1_strategy_loop(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """High-precision L1 detector returning the first >=3 consecutive identical failing tool-call streak."""
+    hits = _detect_all_l1_strategy_loops(events)
+    return hits[0] if hits else None
 
 
 def _build_compact_keyframes(events: list[dict[str, Any]], max_items: int = _MAX_KEYFRAMES) -> list[dict[str, Any]]:

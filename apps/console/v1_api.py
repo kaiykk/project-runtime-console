@@ -42,7 +42,15 @@ from packages.dreaming.ledger import (
     verify_mutation_request,
 )
 from packages.dreaming.recurrence import audit_rule_recurrence
-from packages.importers.canonical import ALLOWLISTED_VERBATIM_FIELDS, is_hidden_token, sha256_file
+from packages.importers.canonical import (
+    ALLOWLISTED_VERBATIM_FIELDS,
+    SanitizeStats,
+    is_hidden_token,
+    sanitize_project_id,
+    sha256_canonical,
+    sha256_file,
+)
+from packages.importers.project_identity import resolve_project_identity
 from packages.importers.claude_code import import_claude_code
 from packages.importers.codex import import_codex
 from packages.importers.multi_agent import (
@@ -679,7 +687,25 @@ class PrcV1Api:
                     )
 
                 if clean_project_id is not None:
-                    res["project_id"] = clean_project_id
+                    # Keep Registry, Canonical Events, and Projections 100% consistent on manual project override (P0-03)
+                    ov_ident = resolve_project_identity(explicit_override=clean_project_id, prc_home=self._prc_home())
+                    ov_label = ov_ident["project_label"] or sanitize_project_id(clean_project_id, SanitizeStats())
+                    res["project_id"] = ov_label
+                    res["project_key"] = ov_ident["project_key"]
+                    res["project_label"] = ov_label
+                    res["project_source"] = ov_ident["project_source"]
+                    for ev in ev_list:
+                        if not isinstance(ev, dict):
+                            continue
+                        ev_ident = ev.get("identity")
+                        if isinstance(ev_ident, dict):
+                            ev_ident["project_id"] = ov_label
+                        if ev.get("type") == "session_start" and isinstance(ev.get("payload"), dict):
+                            ev["payload"]["project_key"] = ov_ident["project_key"]
+                            ev["payload"]["project_label"] = ov_label
+                            ev["payload"]["project_source"] = ov_ident["project_source"]
+                            if isinstance(ev.get("evidence"), dict):
+                                ev["evidence"]["sanitized_payload_sha256"] = sha256_canonical(ev["payload"])
 
                 reg = self._registry()
                 stored = reg.store_imported_events(**res)

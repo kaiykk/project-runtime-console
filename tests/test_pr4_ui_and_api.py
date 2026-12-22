@@ -1007,7 +1007,13 @@ class Pr4UiAndApiTests(unittest.TestCase):
             page.wait_for_selector("#agentsMapViewport")
             page.wait_for_selector("#navAgents.on")
             page.wait_for_timeout(180)
+            insp_plain = page.locator("#agentInspectorPanel").inner_text()
+            self.assertIn("暂时无法确认它被分配了什么任务", insp_plain)
+            self.assertIn("缺少判断依据", insp_plain)
+            self.assertIn("未发现可确认的文件改动记录", insp_plain)
+            page.locator("#agentInspectorPanel details.tech-details summary").click()
             self.assertIn("UNCLASSIFIED", page.locator("#agentInspectorPanel").inner_text())
+            page.locator("#agentInspectorPanel details.tech-details summary").click()
             if shot_dir:
                 page.screenshot(path=str(shot_dir / "03_agents_multi.png"), full_page=False)
 

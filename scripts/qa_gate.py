@@ -30,6 +30,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from apps.console import server as console_server  # noqa: E402
 from apps.console.discovery import ALL_DISCOVERY_PROVIDERS  # noqa: E402
+from packages.audit import AuditBudget, AuditCacheStore, run_project_audit  # noqa: E402
+from packages.importers.registry import PrcRegistry  # noqa: E402
 
 
 def _req(url: str, *, method: str = "GET", headers: dict[str, str] | None = None, body: bytes | None = None) -> tuple[int, dict[str, Any]]:
@@ -68,7 +70,7 @@ def run_shadow_corpus_gate(
         repo_root.mkdir()
         (repo_root / "AGENTS.md").write_text("# Shadow QA Repo\n", encoding="utf-8")
         forbidden_metadata = (str(base), home_str, "/" + "Users" + "/")
-        forbidden_storage = (str(base), str(prc_home))
+        forbidden_body = (str(base), str(prc_home), home_str, "/" + "Users" + "/")
 
         csrf = "shadow_qa_csrf_nonce"
         srv, _ = console_server.create_server(0, prc_home=prc_home, repo_root=repo_root, csrf_nonce=csrf)
@@ -96,6 +98,12 @@ def run_shadow_corpus_gate(
             "unexpected_http_errors": 0,
             "dreaming_status": None,
             "cleanup_deleted": 0,
+            "audit_projects_total": 0,
+            "audit_sessions_analyzed": 0,
+            "audit_cache_second_run_hits": 0,
+            "audit_registry_isolated": False,
+            "audit_host_path_leak": False,
+            "false_corrupt_tail_count": 0,
             "pass": False,
         }
 
@@ -171,7 +179,7 @@ def run_shadow_corpus_gate(
                     report["unexpected_http_errors"] += 1
                     report["failure_details"].append({"provider": prov, "source_id": sid, "stage": "projection", "status": st_p})
                     continue
-                if _has_host_path_leak(proj, forbidden_storage):
+                if _has_host_path_leak(proj, forbidden_body):
                     report["host_path_leak_count"] += 1
 
                 stages = proj.get("work", {}).get("stages") or []
@@ -188,7 +196,7 @@ def run_shadow_corpus_gate(
                     )
                     if st_e != 200:
                         report["unexpected_http_errors"] += 1
-                    if _has_host_path_leak(ev_detail, forbidden_storage):
+                    if _has_host_path_leak(ev_detail, forbidden_body):
                         report["host_path_leak_count"] += 1
 
             # Verify offline Dreaming cycle across the entire real shadow corpus
@@ -197,7 +205,7 @@ def run_shadow_corpus_gate(
                 report["unexpected_http_errors"] += 1
             else:
                 report["dreaming_status"] = dr.get("cycle", {}).get("cycle_status")
-            if _has_host_path_leak(dr, forbidden_storage):
+            if _has_host_path_leak(dr, forbidden_body):
                 report["host_path_leak_count"] += 1
 
             # Spot-check clean deletion on first imported source
@@ -213,6 +221,19 @@ def run_shadow_corpus_gate(
                 else:
                     report["unexpected_http_errors"] += 1
 
+            # Phase 2 Layer-2 Shadow Check: run cross-project audit twice (cold + cached) in isolated prc_home
+            reg_before = len(PrcRegistry(prc_home=prc_home).list_sources(include_local_paths=False))
+            audit1 = run_project_audit(days=days, prc_home=prc_home, budget=AuditBudget(max_bundles_per_run=60))
+            audit2 = run_project_audit(days=days, prc_home=prc_home, budget=AuditBudget(max_bundles_per_run=60))
+            reg_after = len(PrcRegistry(prc_home=prc_home).list_sources(include_local_paths=False))
+            report["audit_projects_total"] = audit1["summary"]["projects_total"]
+            report["audit_sessions_analyzed"] = audit1["summary"]["total_root_sessions_analyzed"]
+            report["audit_cache_second_run_hits"] = sum(c["cache_hits"] for c in audit2["coverage_manifest"].values())
+            report["audit_registry_isolated"] = (reg_before == reg_after)
+            if _has_host_path_leak(audit1, forbidden_body):
+                report["audit_host_path_leak"] = True
+                report["host_path_leak_count"] += 1
+
         finally:
             srv.shutdown()
             srv.server_close()
@@ -223,6 +244,8 @@ def run_shadow_corpus_gate(
             and report["false_zero_stage_count"] == 0
             and report["host_path_leak_count"] == 0
             and report["unexpected_http_errors"] == 0
+            and report["audit_registry_isolated"]
+            and not report["audit_host_path_leak"]
         )
         return (0 if (report["pass"] or not enforce) else 1), report
 

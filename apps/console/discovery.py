@@ -51,6 +51,12 @@ from packages.importers.multi_agent import (  # noqa: E402
     import_pi_session,
     read_zstd_bytes_bounded,
 )
+from packages.importers.project_identity import (  # noqa: E402
+    UNSCOPED_PROJECT_KEY,
+    extract_candidate_workspace_paths,
+    resolve_project_from_candidates,
+    resolve_project_identity,
+)
 from packages.importers.registry import PrcRegistry, sanitize_public_source  # noqa: E402
 
 MAX_DISCOVER_FILE_BYTES = 64 * 1024 * 1024  # 64 MiB safety ceiling per discovered file
@@ -202,6 +208,9 @@ def _clean_preview(raw_text: Any) -> str:
 def _extract_project_from_cwd(cwd_val: Any) -> str | None:
     if not isinstance(cwd_val, str) or not cwd_val.strip():
         return None
+    res = resolve_project_identity(raw_cwd=cwd_val.strip())
+    if not res["is_unscoped"] and res["project_label"]:
+        return res["project_label"]
     parts = [p for p in cwd_val.replace("\\", "/").split("/") if p]
     if not parts:
         return None
@@ -390,11 +399,12 @@ def _extract_antigravity_header(path: Path) -> dict[str, Any] | None:
     preview = ""
     has_substantive = False
     subagent_count = 0
+    cand_paths: list[str] = []
 
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for idx, line in enumerate(fh):
-                if idx >= 180 and preview and has_substantive:
+                if idx >= 180 and preview and has_substantive and len(cand_paths) >= 4:
                     break
                 if idx >= 300:
                     break
@@ -410,6 +420,8 @@ def _extract_antigravity_header(path: Path) -> dict[str, Any] | None:
                 rt = (as_clean_str(rec.get("type")) or "").upper()
                 if rt in ("USER_INPUT", "PLANNER_RESPONSE"):
                     has_substantive = True
+                if len(cand_paths) < 8 and rt in ("USER_INPUT", "SYSTEM_MESSAGE"):
+                    cand_paths.extend(extract_candidate_workspace_paths(rec.get("content"), max_paths=4))
                 if not preview and rt == "USER_INPUT":
                     raw_c = as_clean_str(rec.get("content")) or ""
                     # Skip saved handoff preamble if present, find the actual user line
@@ -420,14 +432,19 @@ def _extract_antigravity_header(path: Path) -> dict[str, Any] | None:
                         preview = cand
                 if rt == "PLANNER_RESPONSE" and isinstance(rec.get("tool_calls"), list):
                     for tc in rec["tool_calls"]:
-                        if isinstance(tc, dict) and tc.get("name") == "invoke_subagent":
-                            subagent_count += 1
+                        if isinstance(tc, dict):
+                            if len(cand_paths) < 8:
+                                cand_paths.extend(extract_candidate_workspace_paths(tc.get("arguments"), max_paths=3))
+                                cand_paths.extend(extract_candidate_workspace_paths(tc.get("args"), max_paths=3))
+                            if tc.get("name") == "invoke_subagent":
+                                subagent_count += 1
     except OSError:
         return None
 
     if not has_substantive:
         return None
 
+    proj_ident = resolve_project_from_candidates(cand_paths)
     mtime_iso = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
     return {
         "path": path,
@@ -435,7 +452,9 @@ def _extract_antigravity_header(path: Path) -> dict[str, Any] | None:
         "mtime": st.st_mtime,
         "updated_at": mtime_iso,
         "session_id": session_id,
-        "project_id": "antigravity",
+        "project_id": proj_ident["project_label"],
+        "project_key": proj_ident["project_key"],
+        "project_source": proj_ident["project_source"],
         "preview": preview,
         "subagent_count": subagent_count,
     }
@@ -840,7 +859,7 @@ def discover_recent_sessions(
                 root_path=p,
                 child_paths=[],
                 allowed_root=agy_root_real,
-                project_id=hdr["project_id"],
+                project_id=hdr.get("project_id") or "unscoped",
                 session_id=hdr["session_id"],
                 preview=hdr["preview"],
                 latest_mtime=hdr["mtime"],
@@ -974,8 +993,15 @@ def import_discovered_bundle(
     if events and all(isinstance(ev, dict) and ev.get("type") == "unknown_event" for ev in events):
         raise ValueError("ALL_EVENTS_UNKNOWN_FORMAT_MISMATCH")
 
-    if entry.get("project_id") and not res.get("project_id"):
-        res["project_id"] = entry["project_id"]
+    # Respect importer's resolved `project_id` & never overwrite unscoped with provider placeholders! (P0-03)
+    entry_proj = entry.get("project_id")
+    if (
+        isinstance(entry_proj, str)
+        and entry_proj.strip()
+        and entry_proj.strip().lower() not in ("unscoped", "antigravity", "codex_session", "claude_session", "dsh_workspace", "pi_session", "gemini_cli")
+        and not res.get("project_id")
+    ):
+        res["project_id"] = entry_proj.strip()
 
     reg = PrcRegistry(prc_home=prc_home)
     stored = reg.store_imported_events(**res)

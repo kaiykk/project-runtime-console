@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import subprocess
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,11 @@ from .canonical import (
     sanitize_project_id,
     sanitize_raw_record,
     sha256_canonical,
+)
+from .project_identity import (
+    extract_candidate_workspace_paths,
+    resolve_project_from_candidates,
+    resolve_project_identity,
 )
 
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MiB hard ceiling for zstd decompression
@@ -92,18 +98,45 @@ def read_zstd_bytes_bounded(path: Path, *, max_bytes: int = MAX_DECOMPRESSED_BYT
                     raise ValueError("DECOMPRESSED_PAYLOAD_TOO_LARGE")
         return bytes(out), file_sha
     except ImportError:
-        proc = subprocess.run(
+        # Streaming bounded subprocess fallback (never buffers unbounded stdout in memory! P1-02)
+        proc = subprocess.Popen(
             ["zstd", "-dc", "--"],
-            input=raw_bytes,
-            capture_output=True,
-            check=False,
-            timeout=15,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
+        out = bytearray()
+        write_err: list[Exception] = []
+
+        def _feed() -> None:
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(raw_bytes)
+                proc.stdin.close()
+            except Exception as exc:
+                write_err.append(exc)
+
+        feeder = threading.Thread(target=_feed, daemon=True)
+        feeder.start()
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                out.extend(chunk)
+                if len(out) > max_bytes:
+                    proc.kill()
+                    raise ValueError("DECOMPRESSED_PAYLOAD_TOO_LARGE")
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            raise ValueError("ZSTD_DECOMPRESS_TIMEOUT") from exc
+        finally:
+            feeder.join(timeout=2)
         if proc.returncode != 0:
             raise ValueError("ZSTD_DECOMPRESS_FAILED")
-        if len(proc.stdout) > max_bytes:
-            raise ValueError("DECOMPRESSED_PAYLOAD_TOO_LARGE")
-        return proc.stdout, file_sha
+        return bytes(out), file_sha
 
 
 def _extract_text_blocks(content: Any, stats: SanitizeStats) -> str:
@@ -157,8 +190,7 @@ def import_antigravity(root_path: Path, child_paths: list[Path] | None = None) -
     del child_paths  # Antigravity transcripts are per-conversation JSONL streams
     root_path = Path(root_path).expanduser().resolve()
     raw_bytes, root_sha = _read_bounded_snapshot(root_path, max_bytes=MAX_RAW_UPLOAD_BYTES)
-    rows, has_corrupt, _ = iter_jsonl_bytes(raw_bytes)
-    integrity = "CORRUPT_TAIL_SKIPPED" if has_corrupt else "COMPLETE"
+    rows, integrity, _ = iter_jsonl_bytes(raw_bytes)
 
     # Derive stable session_id from `<conv_id>/.system_generated/logs/transcript.jsonl` when present
     parts = root_path.parts
@@ -169,7 +201,22 @@ def import_antigravity(root_path: Path, child_paths: list[Path] | None = None) -
             break
     run_id = sanitize_identifier(conv_id or f"agy_{root_sha[:16]}", SanitizeStats()) or f"agy_{root_sha[:16]}"
     source_id = f"antigravity:{root_sha[:24]}"
-    project_id = "antigravity"
+
+    # Extract workspace paths strictly in-memory BEFORE sanitization to resolve real `project_key` (P0-03)
+    cand_paths: list[str] = []
+    for _, _, rr in rows[:80]:
+        if len(cand_paths) >= 12:
+            break
+        rt_pre = (as_clean_str(rr.get("type")) or "").upper()
+        if rt_pre in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            cand_paths.extend(extract_candidate_workspace_paths(rr.get("content"), max_paths=4))
+        elif rt_pre == "PLANNER_RESPONSE" and isinstance(rr.get("tool_calls"), list):
+            for tc in rr["tool_calls"][:8]:
+                if isinstance(tc, dict):
+                    cand_paths.extend(extract_candidate_workspace_paths(tc.get("arguments"), max_paths=3))
+                    cand_paths.extend(extract_candidate_workspace_paths(tc.get("args"), max_paths=3))
+    proj_ident = resolve_project_from_candidates(cand_paths)
+    project_id = proj_ident["project_label"]
 
     events: list[dict[str, Any]] = []
     ordinal = 0
@@ -190,7 +237,12 @@ def import_antigravity(root_path: Path, child_paths: list[Path] | None = None) -
         project_id=project_id,
         agent_id="root",
         ev_type="session_start",
-        payload={"source_format": "antigravity_transcript_jsonl"},
+        payload={
+            "source_format": "antigravity_transcript_jsonl",
+            "project_key": proj_ident["project_key"],
+            "project_label": proj_ident["project_label"],
+            "project_source": proj_ident["project_source"],
+        },
         line=1,
         byte_offset=0,
         source_sha256=root_sha,
@@ -468,6 +520,9 @@ def import_antigravity(root_path: Path, child_paths: list[Path] | None = None) -
         "run_id": run_id,
         "provider": "antigravity",
         "project_id": project_id,
+        "project_key": proj_ident["project_key"],
+        "project_label": proj_ident["project_label"],
+        "project_source": proj_ident["project_source"],
         "source_sha256": root_sha,
         "integrity": integrity,
         "events": events,
@@ -482,12 +537,11 @@ def import_dsh(root_path: Path, child_paths: list[Path] | None = None) -> dict[s
     del child_paths
     root_path = Path(root_path).expanduser().resolve()
     raw_bytes, root_sha = read_zstd_bytes_bounded(root_path)
-    rows, has_corrupt, _ = iter_jsonl_bytes(raw_bytes)
-    integrity = "CORRUPT_TAIL_SKIPPED" if has_corrupt else "COMPLETE"
+    rows, integrity, _ = iter_jsonl_bytes(raw_bytes)
 
     source_id = f"dsh:{root_sha[:24]}"
     run_id = sanitize_identifier(root_path.parent.name if root_path.name.startswith("session.") else root_path.stem, SanitizeStats()) or f"dsh_{root_sha[:16]}"
-    project_id = "dsh_session"
+    raw_cwd: str | None = None
 
     # First pass for session metadata header
     for _, _, r in rows[:10]:
@@ -495,10 +549,13 @@ def import_dsh(root_path: Path, child_paths: list[Path] | None = None) -> dict[s
             sid = as_clean_str(r.get("id"))
             if sid and sid.strip():
                 run_id = sanitize_identifier(sid.strip(), SanitizeStats()) or run_id
-            proj = _project_from_cwd(r.get("cwd"))
-            if proj:
-                project_id = proj
+            cwd_v = as_clean_str(r.get("cwd"))
+            if cwd_v and cwd_v.strip():
+                raw_cwd = cwd_v.strip()
             break
+
+    proj_ident = resolve_project_identity(raw_cwd=raw_cwd)
+    project_id = proj_ident["project_label"]
 
     events: list[dict[str, Any]] = []
     ordinal = 0
@@ -527,7 +584,12 @@ def import_dsh(root_path: Path, child_paths: list[Path] | None = None) -> dict[s
                 agent_id="root",
                 raw_ts=raw_ts,
                 ev_type="session_start",
-                payload={"version": as_strict_int(raw_rec.get("version")) or 4},
+                payload={
+                    "version": as_strict_int(raw_rec.get("version")) or 4,
+                    "project_key": proj_ident["project_key"],
+                    "project_label": proj_ident["project_label"],
+                    "project_source": proj_ident["project_source"],
+                },
                 line=lineno,
                 byte_offset=byte_offset,
                 source_sha256=root_sha,
@@ -813,6 +875,9 @@ def import_dsh(root_path: Path, child_paths: list[Path] | None = None) -> dict[s
         "run_id": run_id,
         "provider": "dsh",
         "project_id": project_id,
+        "project_key": proj_ident["project_key"],
+        "project_label": proj_ident["project_label"],
+        "project_source": proj_ident["project_source"],
         "source_sha256": root_sha,
         "integrity": integrity,
         "events": events,
@@ -836,10 +901,10 @@ def import_gemini_cli(root_path: Path, child_paths: list[Path] | None = None) ->
 
     source_id = f"gemini_cli:{root_sha[:24]}"
     run_id = sanitize_identifier(doc.get("sessionId") or root_path.stem, SanitizeStats()) or f"gemini_{root_sha[:16]}"
-    # Derive project label from parent of `chats/` when present
-    project_id = "gemini_cli"
-    if root_path.parent.name == "chats" and root_path.parent.parent.name:
-        project_id = sanitize_project_id(root_path.parent.parent.name, SanitizeStats()) or project_id
+    raw_cwd = as_clean_str(doc.get("cwd") or doc.get("workspacePath"))
+    fb_label = root_path.parent.parent.name if (root_path.parent.name == "chats" and root_path.parent.parent.name) else None
+    proj_ident = resolve_project_identity(raw_cwd=raw_cwd, fallback_label=fb_label)
+    project_id = proj_ident["project_label"]
 
     events: list[dict[str, Any]] = []
     ordinal = 0
@@ -860,7 +925,12 @@ def import_gemini_cli(root_path: Path, child_paths: list[Path] | None = None) ->
         agent_id="root",
         raw_ts=_ms_or_iso_to_raw_ts(doc.get("startTime")),
         ev_type="session_start",
-        payload={"source_format": "gemini_cli_chat_json"},
+        payload={
+            "source_format": "gemini_cli_chat_json",
+            "project_key": proj_ident["project_key"],
+            "project_label": proj_ident["project_label"],
+            "project_source": proj_ident["project_source"],
+        },
         line=1,
         byte_offset=0,
         source_sha256=root_sha,
@@ -963,9 +1033,19 @@ def import_gemini_cli(root_path: Path, child_paths: list[Path] | None = None) ->
                     ))
                     ordinal += 1
                     res_val = tc.get("result")
-                    res_txt = _extract_text_blocks(res_val, rec_stats) if isinstance(res_val, (str, list)) else json.dumps(res_val, ensure_ascii=False) if res_val is not None else ""
+                    has_res = res_val is not None
+                    res_txt = _extract_text_blocks(res_val, rec_stats) if isinstance(res_val, (str, list)) else json.dumps(res_val, ensure_ascii=False) if has_res else ""
                     st_str = (as_clean_str(tc.get("status")) or "").lower()
-                    is_err = st_str in ("error", "failed", "cancelled") or _detect_error_from_text(res_txt)
+                    if st_str in ("error", "failed", "cancelled") or (res_txt and _detect_error_from_text(res_txt)):
+                        is_err: bool | None = True
+                        verif_st = "UNVERIFIED"
+                    elif st_str in ("ok", "success", "succeeded", "completed") or (has_res and st_str not in ("pending", "running", "in_progress", "unknown")):
+                        is_err = False
+                        verif_st = "TOOL_REPORTED_OK"
+                    else:
+                        # Never fabricate is_error=False when Gemini toolCall has no result & no terminal ok status! (P1-06)
+                        is_err = None
+                        verif_st = "UNVERIFIED"
                     events.append(build_event(
                         source_id=source_id,
                         provider="gemini_cli",
@@ -987,6 +1067,7 @@ def import_gemini_cli(root_path: Path, child_paths: list[Path] | None = None) ->
                             "is_error": is_err,
                             "result_text": res_txt,
                         },
+                        verification_status=verif_st,
                         line=m_idx,
                         verbatim_fields=["result_text"] if res_txt else [],
                         source_sha256=root_sha,
@@ -1021,6 +1102,9 @@ def import_gemini_cli(root_path: Path, child_paths: list[Path] | None = None) ->
         "run_id": run_id,
         "provider": "gemini_cli",
         "project_id": project_id,
+        "project_key": proj_ident["project_key"],
+        "project_label": proj_ident["project_label"],
+        "project_source": proj_ident["project_source"],
         "source_sha256": root_sha,
         "integrity": "COMPLETE",
         "events": events,
@@ -1035,22 +1119,24 @@ def import_pi_session(root_path: Path, child_paths: list[Path] | None = None) ->
     del child_paths
     root_path = Path(root_path).expanduser().resolve()
     raw_bytes, root_sha = _read_bounded_snapshot(root_path, max_bytes=MAX_RAW_UPLOAD_BYTES)
-    rows, has_corrupt, _ = iter_jsonl_bytes(raw_bytes)
-    integrity = "CORRUPT_TAIL_SKIPPED" if has_corrupt else "COMPLETE"
+    rows, integrity, _ = iter_jsonl_bytes(raw_bytes)
 
     source_id = f"pi:{root_sha[:24]}"
     run_id = sanitize_identifier(root_path.stem, SanitizeStats()) or f"pi_{root_sha[:16]}"
-    project_id = "pi_session"
+    raw_cwd: str | None = None
 
     for _, _, r in rows[:10]:
         if as_clean_str(r.get("type")) == "session":
             sid = as_clean_str(r.get("id"))
             if sid and sid.strip():
                 run_id = sanitize_identifier(sid.strip(), SanitizeStats()) or run_id
-            proj = _project_from_cwd(r.get("cwd"))
-            if proj:
-                project_id = proj
+            cwd_v = as_clean_str(r.get("cwd"))
+            if cwd_v and cwd_v.strip():
+                raw_cwd = cwd_v.strip()
             break
+
+    proj_ident = resolve_project_identity(raw_cwd=raw_cwd)
+    project_id = proj_ident["project_label"]
 
     events: list[dict[str, Any]] = []
     ordinal = 0
@@ -1078,7 +1164,12 @@ def import_pi_session(root_path: Path, child_paths: list[Path] | None = None) ->
                 agent_id="root",
                 raw_ts=raw_ts,
                 ev_type="session_start",
-                payload={"source_format": "pi_agent_session_jsonl"},
+                payload={
+                    "source_format": "pi_agent_session_jsonl",
+                    "project_key": proj_ident["project_key"],
+                    "project_label": proj_ident["project_label"],
+                    "project_source": proj_ident["project_source"],
+                },
                 line=lineno,
                 byte_offset=byte_offset,
                 source_sha256=root_sha,
@@ -1278,6 +1369,9 @@ def import_pi_session(root_path: Path, child_paths: list[Path] | None = None) ->
         "run_id": run_id,
         "provider": "pi",
         "project_id": project_id,
+        "project_key": proj_ident["project_key"],
+        "project_label": proj_ident["project_label"],
+        "project_source": proj_ident["project_source"],
         "source_sha256": root_sha,
         "integrity": integrity,
         "events": events,

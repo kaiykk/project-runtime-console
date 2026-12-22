@@ -1,15 +1,22 @@
-"""Agents spatial delegation map & 4-stage forensic inspector projection (PRC v1 PR-2).
+"""Agents spatial delegation map & 4-stage forensic inspector projection (PRC v1/v2).
 
-Strict epistemic guarantees (PRC_V1_SPEC.md §2.1, §5.3):
+Strict epistemic guarantees (PRC_V1_SPEC.md §2.1, §5.3 + Direction 2 R08 / R11):
 - `authorization_boundary` (`read_only | write_scoped | unknown`) is derived in L1 STRICTLY
-  from explicit structured capability/sandbox metadata, NEVER from NL regex guessing.
+  from explicit structured capability/sandbox metadata on `subagent_dispatch` or `session_start`
+  (NEVER from arbitrary `tool_start`/`tool_end` args and NEVER from NL regex guessing).
 - Missing or encrypted dispatches (`PROVIDER_ENCRYPTED`, `UNAVAILABLE`, empty prompt) are
   ALWAYS forced into `UNCLASSIFIED` (`must_be_unclassified=True`) even when semantic grouping is enabled.
+- Native child identity conflicts (`SELF_PARENT_THREAD_LOOP`, `CONFLICTING_SESSION_META`,
+  `FOREIGN_PARENT_THREAD_MISMATCH`) NEVER get upgraded back to `CONFIRMED` by parent dispatch records,
+  and a single child's `native_child_thread_id` + `agent_path_alias` unify onto ONE agent card.
+- `last_cmd_exit` records ONLY real integer exit codes (never fabricates `1` from `is_error=True`).
+- Negation-aware self-report matching prevents `"not verified"` / `"未验证"` false positives.
 - `outcome.verified_outcome` is NEVER promoted to True solely from an agent's self-report.
 - Single-agent runs keep native `agents=[]` honest while populating `single_agent_inspector`.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Callable
 
 from packages.importers.canonical import is_hidden_token
@@ -23,6 +30,16 @@ _SELF_REPORT_OK_MARKERS = (
     "已修复", "全部通过", "已完成", "验证通过", "已解决",
 )
 
+# Negation contexts that MUST NOT match positive self-report markers (P1-06)
+_EN_NEGATION_PREFIX_RE = re.compile(
+    r"(?:not|never|no|un|isn't|aren't|wasn't|weren't|haven't|hasn't|didn't|cannot|can't|couldn't|"
+    r"unable to|failed to|fail to|yet to|still not|not yet)\s+$",
+    re.I,
+)
+_ZH_NEGATION_PREFIX_RE = re.compile(
+    r"(?:未|没|没有|尚未|还没|还未|并未|不能|无法|未能|并未|不曾|不是)\s*$"
+)
+
 _ZONE_LABELS = {
     "RESEARCH_EVIDENCE": "研究与证据收集 (DERIVED)",
     "IMPLEMENTATION": "实现与代码写入 (DERIVED)",
@@ -31,9 +48,24 @@ _ZONE_LABELS = {
     "UNCLASSIFIED": "未归类 · 缺少明文派发依据 (UNCLASSIFIED)",
 }
 
+_CONFLICT_UNAVAIL_REASONS = frozenset({
+    "SELF_PARENT_THREAD_LOOP",
+    "CONFLICTING_SESSION_META",
+    "FOREIGN_PARENT_THREAD_MISMATCH",
+    "MISSING_CHILD_NATIVE_SESSION_ID",
+    "MISSING_CHILD_PARENT_THREAD_ID",
+    "MIRROR_METADATA_CONFLICT",
+    "MIRROR_PROMPT_CONFLICT",
+    "UNCONFIRMED_PARENT_CHAIN",
+})
 
-def _extract_structured_auth_boundary(obj: dict[str, Any] | None) -> str | None:
-    """Extract authorization boundary ONLY from explicit structured capability/sandbox metadata."""
+
+def _extract_structured_auth_boundary(obj: dict[str, Any] | None, *, allow_nested_args: bool = False) -> str | None:
+    """Extract authorization boundary ONLY from explicit structured capability/sandbox metadata.
+
+    Only `subagent_dispatch` (with `allow_nested_args=True`) and `session_start` policy envelopes
+    may supply `authorization_boundary`/`sandbox_mode` — never generic tool_start/tool_end args (P1-06).
+    """
     if not isinstance(obj, dict):
         return None
     for key in ("authorization_boundary", "sandbox_mode"):
@@ -46,25 +78,28 @@ def _extract_structured_auth_boundary(obj: dict[str, Any] | None) -> str | None:
                 return "write_scoped"
             if norm == "unknown":
                 return "unknown"
-    nested = obj.get("args")
-    if isinstance(nested, dict):
-        return _extract_structured_auth_boundary(nested)
+    if allow_nested_args:
+        nested = obj.get("args")
+        if isinstance(nested, dict):
+            return _extract_structured_auth_boundary(nested, allow_nested_args=False)
     return None
 
 
-def _extract_declared_role(obj: dict[str, Any] | None) -> str | None:
+def _extract_declared_role(obj: dict[str, Any] | None, *, allow_nested_args: bool = False) -> str | None:
     if not isinstance(obj, dict):
         return None
     val = obj.get("declared_role")
     if isinstance(val, str) and val.strip() in VALID_DERIVED_ROLES and val.strip() != "UNCLASSIFIED":
         return val.strip()
-    nested = obj.get("args")
-    if isinstance(nested, dict):
-        return _extract_declared_role(nested)
+    if allow_nested_args:
+        nested = obj.get("args")
+        if isinstance(nested, dict):
+            return _extract_declared_role(nested, allow_nested_args=False)
     return None
 
 
 _OBSERVED_WRITE_LEVELS = frozenset({"TOOL_REPORTED_OK", "FS_OBSERVED", "VERIFIED"})
+_FS_VERIFIED_WRITE_LEVELS = frozenset({"FS_OBSERVED", "VERIFIED"})
 
 
 def _count_observed_writes(file_changes: list[dict[str, Any]]) -> int:
@@ -75,22 +110,57 @@ def _count_observed_writes(file_changes: list[dict[str, Any]]) -> int:
     )
 
 
+def _count_fs_verified_writes(file_changes: list[dict[str, Any]]) -> int:
+    return sum(
+        1 for fc in file_changes
+        if str(fc.get("file_evidence_level") or "") in _FS_VERIFIED_WRITE_LEVELS
+    )
+
+
+def _has_affirmative_self_report(msg: str | None) -> bool:
+    """Negation-aware check so `'not verified'` / `'unverified'` / `'未通过'` never trigger false positives (P1-06)."""
+    if not isinstance(msg, str) or not msg.strip():
+        return False
+    low = msg.lower()
+    for marker in _SELF_REPORT_OK_MARKERS:
+        is_ascii = marker.isascii()
+        start = 0
+        while True:
+            idx = low.find(marker, start)
+            if idx == -1:
+                break
+            start = idx + len(marker)
+            # Word-boundary guard for ASCII markers so "unverified" or "prefixed" never matches "verified"/"fixed"!
+            if is_ascii:
+                if idx > 0 and (low[idx - 1].isalnum() or low[idx - 1] == "_"):
+                    continue
+                end_idx = idx + len(marker)
+                if end_idx < len(low) and (low[end_idx].isalnum() or low[end_idx] == "_"):
+                    continue
+                before = low[max(0, idx - 24) : idx]
+                if _EN_NEGATION_PREFIX_RE.search(before):
+                    continue
+            else:
+                before_zh = msg[max(0, idx - 6) : idx]
+                if _ZH_NEGATION_PREFIX_RE.search(before_zh):
+                    continue
+            return True
+    return False
+
+
 def _compute_deviation(
     *,
     auth_boundary: str,
     observed_writes: int,
     last_agent_message: str | None,
     last_cmd_exit: int | None,
+    last_cmd_is_error: bool | None = None,
 ) -> str:
     if auth_boundary == "read_only" and observed_writes > 0:
         return "UNAUTHORIZED_WRITE"
-    if (
-        isinstance(last_cmd_exit, int)
-        and not isinstance(last_cmd_exit, bool)
-        and last_cmd_exit != 0
-        and isinstance(last_agent_message, str)
-        and any(m in last_agent_message.lower() for m in _SELF_REPORT_OK_MARKERS)
-    ):
+    has_non_zero_exit = isinstance(last_cmd_exit, int) and not isinstance(last_cmd_exit, bool) and last_cmd_exit != 0
+    has_failed_cmd = has_non_zero_exit or (last_cmd_is_error is True)
+    if has_failed_cmd and _has_affirmative_self_report(last_agent_message):
         return "SELF_REPORT_CONTRADICTS_EXIT"
     return "NONE"
 
@@ -104,6 +174,7 @@ def _build_single_agent_inspector(events: list[dict[str, Any]]) -> dict[str, Any
     file_changes: list[dict[str, Any]] = []
     last_msg: dict[str, Any] | None = None
     last_cmd_exit: int | None = None
+    last_cmd_is_error: bool | None = None
     aborted = False
     trace_event_ids: list[str] = []
     turn_occs: list[str] = []
@@ -121,9 +192,10 @@ def _build_single_agent_inspector(events: list[dict[str, Any]]) -> dict[str, Any
         if isinstance(t_occ, str) and t_occ and t_occ not in turn_occs:
             turn_occs.append(t_occ)
 
-        found_auth = _extract_structured_auth_boundary(pl)
-        if found_auth and auth_boundary == "unknown":
-            auth_boundary = found_auth
+        if ev_type in ("session_start", "subagent_dispatch"):
+            found_auth = _extract_structured_auth_boundary(pl, allow_nested_args=(ev_type == "subagent_dispatch"))
+            if found_auth and auth_boundary == "unknown":
+                auth_boundary = found_auth
 
         if ev_type == "user_input" and first_request is None:
             txt = pl.get("text")
@@ -133,13 +205,16 @@ def _build_single_agent_inspector(events: list[dict[str, Any]]) -> dict[str, Any
             commands += 1
             if pl.get("is_error") is True:
                 failed_commands += 1
+                last_cmd_is_error = True
+            elif pl.get("is_error") is False:
+                last_cmd_is_error = False
             ec = pl.get("exit_code")
             if isinstance(ec, int) and not isinstance(ec, bool):
                 last_cmd_exit = ec
-            elif pl.get("is_error") is True:
-                last_cmd_exit = 1
-            elif pl.get("is_error") is False:
-                last_cmd_exit = 0
+                last_cmd_is_error = (ec != 0) if pl.get("is_error") is None else last_cmd_is_error
+            elif pl.get("is_error") is not None:
+                # Never fabricate integer exit_code=1 when raw tool_end omitted exit_code! (P1-06)
+                last_cmd_exit = None
         elif ev_type == "file_change":
             file_changes.append({
                 "event_id": ev_id,
@@ -155,11 +230,14 @@ def _build_single_agent_inspector(events: list[dict[str, Any]]) -> dict[str, Any
         elif ev_type == "agent_settled" and pl.get("aborted") is True:
             aborted = True
 
+    obs_writes = _count_observed_writes(file_changes)
+    fs_writes = _count_fs_verified_writes(file_changes)
     deviation = _compute_deviation(
         auth_boundary=auth_boundary,
-        observed_writes=_count_observed_writes(file_changes),
+        observed_writes=obs_writes,
         last_agent_message=last_msg["text"] if last_msg else None,
         last_cmd_exit=last_cmd_exit,
+        last_cmd_is_error=last_cmd_is_error,
     )
     return {
         "stage_01_request_and_constraints": {
@@ -168,10 +246,15 @@ def _build_single_agent_inspector(events: list[dict[str, Any]]) -> dict[str, Any
         },
         "stage_02_observed_actions": {
             "commands": commands,
+            "tool_results_count": commands,
             "failed_commands": failed_commands,
             "file_changes_count": len(file_changes),
+            "observed_writes_count": obs_writes,
+            "fs_verified_writes_count": fs_writes,
             "file_changes": file_changes,
             "last_cmd_exit": last_cmd_exit,
+            "last_cmd_is_error": last_cmd_is_error,
+            "exit_code_observed": isinstance(last_cmd_exit, int) and not isinstance(last_cmd_exit, bool),
         },
         "stage_03_last_message": {
             "message": last_msg,
@@ -185,6 +268,7 @@ def _build_single_agent_inspector(events: list[dict[str, Any]]) -> dict[str, Any
             "turn_occurrence_ids": turn_occs,
         },
         "deviation": deviation,
+        "deviation_status": "DEVIATION_DETECTED" if deviation != "NONE" else "NO_DETERMINISTIC_DEVIATION",
     }
 
 
@@ -195,7 +279,33 @@ def project_agents(
     allow_remote_cli: bool = False,
 ) -> dict[str, Any]:
     """Build multi-agent spatial map & 4-stage inspector (or honest single-agent view)."""
-    # Collect dispatches by child_agent_id AND dispatch_id from parent events
+    # Pre-pass: unify Codex `native_child_thread_id` <-> `agent_path_alias` so ONE child never duplicates into two cards! (P1-07)
+    alias_to_canonical: dict[str, str] = {}
+    for ev in events:
+        if not isinstance(ev, dict) or is_hidden_token(ev.get("type")):
+            continue
+        if ev.get("type") != "session_start":
+            continue
+        ident = ev.get("identity") if isinstance(ev.get("identity"), dict) else {}
+        pl = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+        aid = str(ident.get("agent_id") or "root")
+        if aid == "root":
+            continue
+        native_tid = pl.get("native_child_thread_id")
+        if isinstance(native_tid, str) and native_tid.strip() and native_tid != aid:
+            alias_to_canonical[native_tid.strip()] = aid
+        ap_alias = pl.get("agent_path_alias")
+        if isinstance(ap_alias, str) and ap_alias.strip() and ap_alias != aid:
+            alias_to_canonical[ap_alias.strip()] = aid
+
+    def _canon_child_id(raw_id: Any) -> str | None:
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            return None
+        s = raw_id.strip()
+        if s == "root":
+            return "root"
+        return alias_to_canonical.get(s, s)
+
     dispatches_by_child: dict[str, dict[str, Any]] = {}
     dispatches_by_id: dict[str, dict[str, Any]] = {}
     gap_dispatch_ids: set[str] = set()
@@ -203,17 +313,23 @@ def project_agents(
     child_order: list[str] = []
 
     def _ensure_child(aid: str) -> dict[str, Any]:
-        if aid not in child_buckets:
-            child_order.append(aid)
-            child_buckets[aid] = {
-                "agent_id": aid,
+        cid = _canon_child_id(aid) or aid
+        if cid not in child_buckets:
+            child_order.append(cid)
+            child_buckets[cid] = {
+                "agent_id": cid,
                 "parent_agent_id": None,
                 "dispatch_id": None,
                 "link_basis": "UNRESOLVED",
                 "link_strength": "UNRESOLVED",
+                "has_native_conflict": False,
+                "native_conflict_reason": None,
+                "dispatch_present": False,
+                "dispatch_readable": False,
                 "dispatch_status": "UNAVAILABLE",
                 "dispatch_prompt": None,
                 "dispatch_encrypted_or_gap": False,
+                "dispatch_unavailable_reason": None,
                 "declared_role": None,
                 "authorization_boundary": "unknown",
                 "commands": 0,
@@ -224,6 +340,7 @@ def project_agents(
                 "last_agent_message_line": None,
                 "last_agent_message_event_id": None,
                 "last_cmd_exit": None,
+                "last_cmd_is_error": None,
                 "aborted": False,
                 "event_ids": [],
                 "turn_occurrence_ids": [],
@@ -232,7 +349,7 @@ def project_agents(
                 "dispatch_event_id": None,
                 "dispatch_line": None,
             }
-        return child_buckets[aid]
+        return child_buckets[cid]
 
     for idx, ev in enumerate(events):
         if not isinstance(ev, dict) or is_hidden_token(ev.get("type")):
@@ -244,15 +361,15 @@ def project_agents(
         priv = ev.get("privacy") if isinstance(ev.get("privacy"), dict) else {}
         line = get_event_line(ev)
         ev_id = str(ev.get("event_id") or f"ev_{idx}")
-        agent_id = str(ident.get("agent_id") or "root")
+        agent_id = _canon_child_id(ident.get("agent_id")) or "root"
 
         if ev_type == "subagent_dispatch":
             did = lin.get("dispatch_id") or pl.get("tool_call_id")
-            cid = lin.get("child_agent_id")
+            cid = _canon_child_id(lin.get("child_agent_id"))
             is_enc = priv.get("encrypted_payload") is True
             unav_reason = str(priv.get("unavailable_reason") or "").upper()
-            if is_enc or unav_reason in ("PROVIDER_ENCRYPTED", "UNAVAILABLE", "MISSING_SUBAGENT", "MISSING_DISPATCH_TEXT"):
-                raw_status = "PROVIDER_ENCRYPTED" if (is_enc or unav_reason == "PROVIDER_ENCRYPTED") else "UNAVAILABLE"
+            if is_enc or unav_reason in ("PROVIDER_ENCRYPTED", "UNAVAILABLE", "MISSING_SUBAGENT", "MISSING_DISPATCH_TEXT", "CODEX_OFFLINE_PAYLOAD_ENCRYPTED"):
+                raw_status = "PROVIDER_ENCRYPTED" if (is_enc or "ENCRYPTED" in unav_reason) else "UNAVAILABLE"
                 prompt_txt = None
             else:
                 raw_status = str(pl.get("dispatch_status") or "UNAVAILABLE")
@@ -270,8 +387,9 @@ def project_agents(
                 "dispatch_status": raw_status,
                 "dispatch_prompt": prompt_txt,
                 "dispatch_encrypted_or_gap": raw_status in ("PROVIDER_ENCRYPTED", "UNAVAILABLE"),
-                "authorization_boundary": _extract_structured_auth_boundary(pl) or "unknown",
-                "declared_role": _extract_declared_role(pl),
+                "dispatch_unavailable_reason": unav_reason or None,
+                "authorization_boundary": _extract_structured_auth_boundary(pl, allow_nested_args=True) or "unknown",
+                "declared_role": _extract_declared_role(pl, allow_nested_args=True),
                 "dispatch_event_id": ev_id,
                 "dispatch_line": line,
             }
@@ -286,7 +404,7 @@ def project_agents(
             gap_did = lin.get("dispatch_id") or pl.get("dispatch_id")
             if isinstance(gap_did, str) and gap_did:
                 gap_dispatch_ids.add(gap_did)
-            gap_cid = lin.get("child_agent_id") or (agent_id if agent_id != "root" else None)
+            gap_cid = _canon_child_id(lin.get("child_agent_id")) or (agent_id if agent_id != "root" else None)
             if isinstance(gap_cid, str) and gap_cid and gap_cid != "root":
                 cb_gap = _ensure_child(gap_cid)
                 cb_gap["dispatch_encrypted_or_gap"] = True
@@ -305,34 +423,47 @@ def project_agents(
             t_occ = ident.get("turn_occurrence_id")
             if isinstance(t_occ, str) and t_occ and t_occ not in cb["turn_occurrence_ids"]:
                 cb["turn_occurrence_ids"].append(t_occ)
+            if ev_type == "session_start":
+                unav = str(priv.get("unavailable_reason") or "").upper()
+                if unav in _CONFLICT_UNAVAIL_REASONS or (lin and lin.get("link_strength") == "UNRESOLVED" and unav):
+                    cb["has_native_conflict"] = True
+                    cb["native_conflict_reason"] = unav or str(pl.get("meta_conflict_detail") or "NATIVE_CONFLICT")
             if lin:
                 if lin.get("parent_agent_id") and not cb["parent_agent_id"]:
                     cb["parent_agent_id"] = lin.get("parent_agent_id")
                 if lin.get("dispatch_id") and not cb["dispatch_id"]:
                     cb["dispatch_id"] = lin.get("dispatch_id")
-                if lin.get("link_basis") and cb["link_basis"] == "UNRESOLVED":
-                    cb["link_basis"] = lin.get("link_basis")
-                if lin.get("link_strength") == "CONFIRMED" or cb["link_strength"] == "UNRESOLVED":
-                    cb["link_strength"] = lin.get("link_strength") or cb["link_strength"]
+                if not cb["has_native_conflict"]:
+                    if lin.get("link_basis") and cb["link_basis"] == "UNRESOLVED":
+                        cb["link_basis"] = lin.get("link_basis")
+                    if lin.get("link_strength") == "CONFIRMED" or cb["link_strength"] == "UNRESOLVED":
+                        cb["link_strength"] = lin.get("link_strength") or cb["link_strength"]
+                else:
+                    cb["link_basis"] = "UNRESOLVED"
+                    cb["link_strength"] = "UNRESOLVED"
 
-            auth_found = _extract_structured_auth_boundary(pl)
-            if auth_found and cb["authorization_boundary"] == "unknown":
-                cb["authorization_boundary"] = auth_found
-            role_found = _extract_declared_role(pl)
-            if role_found and cb["declared_role"] is None:
-                cb["declared_role"] = role_found
+            # Structured auth & role ONLY from `session_start` policy envelopes — NEVER arbitrary tool_start args! (P1-06)
+            if ev_type == "session_start":
+                auth_found = _extract_structured_auth_boundary(pl, allow_nested_args=False)
+                if auth_found and cb["authorization_boundary"] == "unknown":
+                    cb["authorization_boundary"] = auth_found
+                role_found = _extract_declared_role(pl, allow_nested_args=False)
+                if role_found and cb["declared_role"] is None:
+                    cb["declared_role"] = role_found
 
             if ev_type == "tool_end":
                 cb["commands"] += 1
                 if pl.get("is_error") is True:
                     cb["failed_commands"] += 1
+                    cb["last_cmd_is_error"] = True
+                elif pl.get("is_error") is False:
+                    cb["last_cmd_is_error"] = False
                 ec = pl.get("exit_code")
                 if isinstance(ec, int) and not isinstance(ec, bool):
                     cb["last_cmd_exit"] = ec
-                elif pl.get("is_error") is True:
-                    cb["last_cmd_exit"] = 1
-                elif pl.get("is_error") is False:
-                    cb["last_cmd_exit"] = 0
+                    cb["last_cmd_is_error"] = (ec != 0) if pl.get("is_error") is None else cb["last_cmd_is_error"]
+                elif pl.get("is_error") is not None:
+                    cb["last_cmd_exit"] = None
             elif ev_type == "file_change":
                 cb["file_changes"].append({
                     "event_id": ev_id,
@@ -362,7 +493,7 @@ def project_agents(
             "semantic_enrichment": {"used": False, "status": "NOT_APPLICABLE_SINGLE_AGENT"},
         }
 
-    # Attach dispatch metadata to child buckets and apply strict L1 honesty gate
+    # Attach dispatch metadata to child buckets and apply strict L1 honesty + conflict guards
     projected_agents: list[dict[str, Any]] = []
     semantic_candidates: list[dict[str, Any]] = []
 
@@ -370,19 +501,24 @@ def project_agents(
         cb = child_buckets[aid]
         d_rec = dispatches_by_child.get(aid) or (dispatches_by_id.get(cb["dispatch_id"]) if cb["dispatch_id"] else None)
         if d_rec:
+            cb["dispatch_present"] = True
             cb["parent_agent_id"] = cb["parent_agent_id"] or d_rec["parent_agent_id"]
             cb["dispatch_id"] = cb["dispatch_id"] or d_rec["dispatch_id"]
-            if cb["link_strength"] != "CONFIRMED" and d_rec["link_strength"] in ("CONFIRMED", "PROVISIONAL"):
+            # CRITICAL (P1-07): Native conflict on child session_start BLOCKS automatic upgrade to CONFIRMED!
+            if not cb["has_native_conflict"] and cb["link_strength"] != "CONFIRMED" and d_rec["link_strength"] in ("CONFIRMED", "PROVISIONAL"):
                 cb["link_strength"] = d_rec["link_strength"]
                 cb["link_basis"] = d_rec["link_basis"]
             did_gapped = isinstance(cb["dispatch_id"], str) and cb["dispatch_id"] in gap_dispatch_ids
             if cb["dispatch_encrypted_or_gap"] or d_rec["dispatch_encrypted_or_gap"] or did_gapped:
                 cb["dispatch_encrypted_or_gap"] = True
                 cb["dispatch_status"] = "PROVIDER_ENCRYPTED" if d_rec["dispatch_status"] == "PROVIDER_ENCRYPTED" else "UNAVAILABLE"
+                cb["dispatch_unavailable_reason"] = d_rec.get("dispatch_unavailable_reason") or cb["dispatch_unavailable_reason"]
                 cb["dispatch_prompt"] = None
+                cb["dispatch_readable"] = False
             else:
                 cb["dispatch_status"] = d_rec["dispatch_status"]
                 cb["dispatch_prompt"] = d_rec["dispatch_prompt"]
+                cb["dispatch_readable"] = bool((d_rec["dispatch_prompt"] or "").strip())
             cb["dispatch_event_id"] = d_rec["dispatch_event_id"]
             cb["dispatch_line"] = d_rec["dispatch_line"]
             # Parent dispatch authorization boundary takes precedence over child-reported sandbox_mode! (PR2-P1-3)
@@ -394,15 +530,25 @@ def project_agents(
             cb["dispatch_encrypted_or_gap"] = True
             cb["dispatch_status"] = "UNAVAILABLE"
             cb["dispatch_prompt"] = None
+            cb["dispatch_readable"] = False
+
+        if cb["has_native_conflict"]:
+            cb["link_strength"] = "UNRESOLVED"
+            cb["link_basis"] = "UNRESOLVED"
 
         prompt = (cb["dispatch_prompt"] or "").strip()
         must_unclassified = cb["dispatch_encrypted_or_gap"] or cb["dispatch_status"] in ("PROVIDER_ENCRYPTED", "UNAVAILABLE") or not prompt
         auth = cb["authorization_boundary"] if cb["authorization_boundary"] in VALID_AUTH_BOUNDARIES else "unknown"
+        obs_writes = _count_observed_writes(cb["file_changes"])
+        fs_writes = _count_fs_verified_writes(cb["file_changes"])
+        write_levels = sorted({str(fc.get("file_evidence_level") or "UNKNOWN") for fc in cb["file_changes"]})
+
         if must_unclassified:
             auth = "unknown"
             dispatch_intent = "UNCLASSIFIED"
             zone_origin = "HONEST_UNCLASSIFIED"
             deviation = "NONE"
+            deviation_status = "INSUFFICIENT_EVIDENCE"
         else:
             if cb["declared_role"] in ("RESEARCH_EVIDENCE", "IMPLEMENTATION", "REVIEW_ACCEPTANCE"):
                 dispatch_intent = cb["declared_role"]
@@ -412,10 +558,12 @@ def project_agents(
                 zone_origin = "DERIVED_LOCAL"
             deviation = _compute_deviation(
                 auth_boundary=auth,
-                observed_writes=_count_observed_writes(cb["file_changes"]),
+                observed_writes=obs_writes,
                 last_agent_message=cb["last_agent_message"],
                 last_cmd_exit=cb["last_cmd_exit"],
+                last_cmd_is_error=cb["last_cmd_is_error"],
             )
+            deviation_status = "DEVIATION_DETECTED" if deviation != "NONE" else "NO_DETERMINISTIC_DEVIATION"
 
         deviation_line: int | None = None
         if deviation == "UNAUTHORIZED_WRITE":
@@ -432,7 +580,13 @@ def project_agents(
             "dispatch_id": cb["dispatch_id"],
             "link_basis": cb["link_basis"],
             "link_strength": cb["link_strength"],
+            "dispatch_present": cb["dispatch_present"],
+            "dispatch_readable": cb["dispatch_readable"],
+            "child_link_confirmed": (cb["link_strength"] == "CONFIRMED" and not cb["has_native_conflict"]),
+            "has_native_conflict": cb["has_native_conflict"],
+            "native_conflict_reason": cb["native_conflict_reason"],
             "dispatch_status": cb["dispatch_status"],
+            "dispatch_unavailable_reason": cb["dispatch_unavailable_reason"],
             "dispatch_intent": dispatch_intent,
             "authorization_boundary": auth,
             "must_be_unclassified": must_unclassified,
@@ -440,6 +594,7 @@ def project_agents(
             "zone_rationale": None,
             "verified_outcome": False,
             "deviation": deviation,
+            "deviation_status": deviation_status,
             "deviation_line": deviation_line,
             "inspector": {
                 "stage_01_dispatch": {
@@ -448,14 +603,24 @@ def project_agents(
                     "authorization_boundary": auth,
                     "dispatch_event_id": cb["dispatch_event_id"],
                     "dispatch_line": cb["dispatch_line"],
+                    "dispatch_present": cb["dispatch_present"],
+                    "dispatch_readable": cb["dispatch_readable"],
+                    "has_native_conflict": cb["has_native_conflict"],
+                    "native_conflict_reason": cb["native_conflict_reason"],
                 },
                 "stage_02_observed_actions": {
                     "commands": cb["commands"],
+                    "tool_results_count": cb["commands"],
                     "failed_commands": cb["failed_commands"],
                     "file_changes_count": len(cb["file_changes"]),
+                    "observed_writes_count": obs_writes,
+                    "fs_verified_writes_count": fs_writes,
+                    "write_evidence_levels": write_levels,
                     "file_changes": cb["file_changes"],
                     "observed_messages": cb["observed_messages"][:12],
                     "last_cmd_exit": cb["last_cmd_exit"],
+                    "last_cmd_is_error": cb["last_cmd_is_error"],
+                    "exit_code_observed": isinstance(cb["last_cmd_exit"], int) and not isinstance(cb["last_cmd_exit"], bool),
                 },
                 "stage_03_outcome": {
                     "last_agent_message": cb["last_agent_message"],
