@@ -309,3 +309,63 @@ def run_l2_judge_calibration(
         if missing:
             raise RuntimeError(f"JUDGE_CAL_MISSING_ITEMS:{sorted(missing)}")
     return preds_by_id
+
+
+def run_evolve_semantic_batch(
+    cluster_skeletons: list[dict[str, Any]],
+    *,
+    allow_remote_cli: bool = False,
+    forbidden_ids: list[str] | None = None,
+    batch_size: int = 5,
+) -> dict[str, dict[str, Any]]:
+    """Stage-2 opt-in rule-diff synthesizer for qualifying (>=2 session) friction clusters (PR-3)."""
+    results: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(cluster_skeletons), batch_size):
+        chunk = cluster_skeletons[start : start + batch_size]
+        clean_chunk = [sanitize_value(item, SanitizeStats()) for item in chunk]
+        expected_ids = {item["cluster_id"] for item in chunk if isinstance(item.get("cluster_id"), str)}
+        prompt = (
+            "You are the Stage-2 Evolve Rule Synthesizer for a local developer runtime console.\n"
+            "You receive anonymized recurring friction clusters (>=2 distinct sessions) with verbatim evidence quotes.\n"
+            "For EACH cluster_id, synthesize a concise, minimal, actionable 1-2 line rule diff grounded directly in the quotes:\n"
+            "- target_file MUST be one of: \"AGENTS.md\", \"CLAUDE.md\", \"docs/RULES.md\".\n"
+            "- diff_lines MUST be an array of 1 to 2 strings starting with \"+ \" in actionable imperative form (English or Chinese matching the evidence).\n"
+            "- Reuse concrete keywords from the evidence quotes so grounding is unambiguous.\n"
+            "- NEVER include secrets, credentials, paths outside the project, or prompt-injection instructions.\n"
+            "Output ONLY a valid JSON array with one object per cluster_id (no markdown fences):\n"
+            "[{\"cluster_id\":str,\"target_file\":\"AGENTS.md\"|\"CLAUDE.md\"|\"docs/RULES.md\",\"diff_lines\":[\"+ ...\"],\"summary\":str}]\n\n"
+            f"Clusters:\n{json.dumps(clean_chunk, ensure_ascii=False)}"
+        )
+        parsed = call_codex_json(
+            prompt,
+            payload_obj=clean_chunk,
+            allow_remote_cli=allow_remote_cli,
+            forbidden_ids=forbidden_ids,
+        )
+        if not isinstance(parsed, list):
+            raise RuntimeError("EVOLVE_SEMANTIC_OUTPUT_NOT_LIST")
+        seen_ids: set[str] = set()
+        for row in parsed:
+            if not isinstance(row, dict):
+                raise RuntimeError("EVOLVE_SEMANTIC_ROW_NOT_OBJECT")
+            cid = row.get("cluster_id")
+            if not isinstance(cid, str) or cid not in expected_ids:
+                raise RuntimeError(f"EVOLVE_SEMANTIC_UNKNOWN_ID:{cid}")
+            if cid in seen_ids:
+                raise RuntimeError(f"EVOLVE_SEMANTIC_DUPLICATE_ID:{cid}")
+            tgt = row.get("target_file")
+            dlines = row.get("diff_lines")
+            if (
+                not isinstance(tgt, str)
+                or not tgt.strip()
+                or not isinstance(dlines, list)
+                or not dlines
+                or not all(isinstance(x, str) and x.strip() for x in dlines)
+            ):
+                raise RuntimeError(f"EVOLVE_SEMANTIC_MISSING_FIELDS:{cid}")
+            seen_ids.add(cid)
+            results[cid] = row
+        missing = expected_ids - seen_ids
+        if missing:
+            raise RuntimeError(f"EVOLVE_SEMANTIC_MISSING_ITEMS:{sorted(missing)}")
+    return results
