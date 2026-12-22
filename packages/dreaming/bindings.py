@@ -10,6 +10,7 @@ Enforces strict, fail-closed `project_key <-> local Git repository` explicit bin
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -84,6 +85,116 @@ class ProjectBindingsStore:
         self._raw_prc_home = (prc_home or default_prc_home()).expanduser()
         self.prc_home = ensure_secure_prc_dir(self._raw_prc_home)
         self.bindings_path = self.prc_home / "project_bindings.json"
+        self._candidate_paths: dict[str, Path] = {}
+
+    @staticmethod
+    def _current_git_branch(repo_dir: Path) -> str:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=4.0,
+            )
+            if proc.returncode == 0:
+                return (proc.stdout or "").strip()[:60] or "HEAD"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return "HEAD"
+
+    @staticmethod
+    def _safe_display_path(resolved: Path) -> str:
+        """Render a human-readable relative path (`~/...` or leaf) with ZERO `/Users/<name>` leakage."""
+        home = Path.home().resolve()
+        try:
+            rel = resolved.relative_to(home)
+            raw = f"~/{rel.as_posix()}"
+        except ValueError:
+            parts = resolved.parts[-3:]
+            raw = "/".join(parts)
+        cleaned, _ = sanitize_field_str(raw, SanitizeStats())
+        if _find_privacy_leaks(cleaned):
+            return resolved.name
+        return cleaned[:120]
+
+    def discover_matching_candidates(
+        self,
+        *,
+        project_key: str | None = None,
+        search_roots: list[Path] | None = None,
+        max_depth: int = 3,
+        max_dirs: int = 250,
+    ) -> list[dict[str, Any]]:
+        """Explicitly discover local Git repo candidates (optionally filtered to `project_key`) with zero path leaks."""
+        roots: list[Path] = []
+        seen_roots: set[Path] = set()
+        for r in (search_roots or []):
+            try:
+                rp = Path(r).expanduser().resolve()
+                if rp.exists() and rp.is_dir() and not rp.is_symlink() and rp not in seen_roots:
+                    seen_roots.add(rp)
+                    roots.append(rp)
+            except OSError:
+                continue
+        ws = (Path.home() / "workspace").expanduser()
+        try:
+            if ws.exists() and ws.is_dir() and not ws.is_symlink():
+                ws_r = ws.resolve()
+                if ws_r not in seen_roots:
+                    seen_roots.add(ws_r)
+                    roots.append(ws_r)
+        except OSError:
+            pass
+
+        skip_names = {".git", ".worktrees", "worktrees", "node_modules", ".venv", "venv", "__pycache__", ".cache", "dist", "build"}
+        found: list[dict[str, Any]] = []
+        seen_repos: set[Path] = set()
+        visited = 0
+        target_pk = str(project_key or "").strip() or None
+
+        queue: list[tuple[Path, int]] = [(r, 0) for r in roots]
+        while queue and visited < max_dirs:
+            cur, depth = queue.pop(0)
+            visited += 1
+            if cur in seen_repos:
+                continue
+            dot_git = cur / ".git"
+            if dot_git.exists() and not dot_git.is_symlink() and _is_git_worktree(cur):
+                seen_repos.add(cur)
+                ident = resolve_project_identity(raw_cwd=str(cur), prc_home=self._raw_prc_home, read_only=True)
+                pk = str(ident.get("project_key") or "UNSCOPED")
+                if pk and pk != "UNSCOPED" and (target_pk is None or pk == target_pk):
+                    cid = "cand_" + hashlib.sha256(f"{pk}::{cur}".encode("utf-8")).hexdigest()[:12]
+                    self._candidate_paths[cid] = cur
+                    entry = {
+                        "candidate_id": cid,
+                        "project_key": pk,
+                        "project_label": _sanitize_label(ident.get("project_label") or cur.name, 80) or cur.name,
+                        "display_path": self._safe_display_path(cur),
+                        "branch": self._current_git_branch(cur),
+                        "verified_match": True,
+                    }
+                    if not _find_privacy_leaks(entry):
+                        found.append(entry)
+                continue
+            if depth >= max_depth:
+                continue
+            try:
+                children = sorted(cur.iterdir(), key=lambda x: x.name.lower())
+            except OSError:
+                continue
+            for ch in children:
+                if ch.name.startswith(".") or ch.name in skip_names or ch.is_symlink():
+                    continue
+                if ch.is_dir():
+                    queue.append((ch, depth + 1))
+
+        found.sort(key=lambda x: (str(x["project_label"]).lower(), str(x["display_path"]).lower()))
+        return found
+
+    def resolve_candidate_path(self, candidate_id: str) -> Path | None:
+        return self._candidate_paths.get(str(candidate_id or "").strip())
 
     def _load_raw(self) -> dict[str, dict[str, Any]]:
         if not self.bindings_path.exists():

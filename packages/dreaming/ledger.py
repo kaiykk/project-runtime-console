@@ -380,6 +380,9 @@ class EvolveLedgerStore:
         self.prc_home = ensure_secure_prc_dir(self._raw_prc_home)
         self.evolve_dir = ensure_secure_prc_dir(self._raw_prc_home, ("evolve",))
         self.backups_dir = ensure_secure_prc_dir(self._raw_prc_home, ("backups",))
+        self.rules_dir = ensure_secure_prc_dir(self._raw_prc_home, ("rules",))
+        self.project_rules_dir = ensure_secure_prc_dir(self._raw_prc_home, ("rules", "projects"))
+        self.rules_index_path = self.rules_dir / "INDEX.md"
         self.ledger_path = self.prc_home / "ledger.jsonl"
         self.buffer_path = self.evolve_dir / "candidates_buffer.jsonl"
         self.proposals_path = self.evolve_dir / "proposals.json"
@@ -399,6 +402,17 @@ class EvolveLedgerStore:
             action = ev.get("action")
             if action == "APPLIED":
                 rules[rid] = dict(ev)
+            elif action == "SYNCED_TO_REPO" and rid in rules:
+                rules[rid]["synced_to_repo"] = True
+                rules[rid]["repo_sync_target"] = ev.get("target_file")
+                rules[rid]["repo_sync_at"] = ev.get("synced_at")
+                rules[rid]["repo_sync_pre_existed"] = ev.get("pre_existed")
+                rules[rid]["repo_sync_pre_sha256"] = ev.get("pre_sha256")
+                rules[rid]["repo_sync_post_sha256"] = ev.get("post_sha256")
+                rules[rid]["repo_sync_backup_file"] = ev.get("backup_file")
+                rules[rid]["repo_sync_separator"] = ev.get("applied_separator")
+                rules[rid]["repo_sync_project_key"] = ev.get("target_project_key")
+                rules[rid]["repo_sync_worktree_key"] = ev.get("target_worktree_key")
             elif action == "REVERTED" and rid in rules:
                 rules[rid]["status"] = "REVERTED"
                 rules[rid]["reverted_at"] = ev.get("reverted_at")
@@ -406,6 +420,406 @@ class EvolveLedgerStore:
                 if ev.get("revert_reason"):
                     rules[rid]["revert_reason"] = ev.get("revert_reason")
         return rules
+
+    def _resolve_library_file(self, *, scope_mode: str, project_key: str | None) -> tuple[str, Path]:
+        """Return `(rel_display_path, abs_path)` strictly inside `~/.prc/rules/` with zero symlinks."""
+        if scope_mode == "global" or not project_key or project_key == "UNSCOPED":
+            target = _assert_no_symlink_components(self.rules_dir, ("GLOBAL.md",))
+            return "GLOBAL.md", target
+        safe_pk = re.sub(r"[^A-Za-z0-9._-]", "_", str(project_key).strip())[:64]
+        if not safe_pk:
+            target = _assert_no_symlink_components(self.rules_dir, ("GLOBAL.md",))
+            return "GLOBAL.md", target
+        target = _assert_no_symlink_components(self.rules_dir, ("projects", f"{safe_pk}.md"))
+        return f"projects/{safe_pk}.md", target
+
+    def _rebuild_rules_index(self) -> None:
+        """Regenerate `~/.prc/rules/INDEX.md` atomically from active local library rules (OpenViking L0/L1 style)."""
+        eff = self.load_effective_rules()
+        active_lib = [
+            r for r in eff.values()
+            if r.get("status") == "ACTIVE" and r.get("storage_mode") == "prc_library"
+        ]
+        global_rules = [r for r in active_lib if r.get("scope_mode") == "global" or not r.get("project_key") or r.get("project_key") == "UNSCOPED"]
+        by_project: dict[str, list[dict[str, Any]]] = {}
+        for r in active_lib:
+            if r in global_rules:
+                continue
+            lbl = str(r.get("project_label") or r.get("project_id") or r.get("project_key") or "project")
+            by_project.setdefault(lbl, []).append(r)
+
+        lines = [
+            "# PRC 本地规则与记忆库（INDEX）",
+            "",
+            "> 由 PRC Dreaming 经人工审批沉淀，零 Git 依赖；任何 AI 工具读取本文件即可复用已生效规则。",
+            "",
+        ]
+        if not active_lib:
+            lines.append("_当前暂无已生效的本地库规则。_")
+            lines.append("")
+        else:
+            if global_rules:
+                lines.append("## 全局通用规则")
+                lines.append("")
+                for r in sorted(global_rules, key=lambda x: str(x.get("applied_at") or "")):
+                    for rl in (r.get("rule_lines") or []):
+                        lines.append(f"- {rl}")
+                lines.append("")
+            for lbl in sorted(by_project.keys(), key=str.lower):
+                lines.append(f"## 项目：{lbl}")
+                lines.append("")
+                for r in sorted(by_project[lbl], key=lambda x: str(x.get("applied_at") or "")):
+                    for rl in (r.get("rule_lines") or []):
+                        lines.append(f"- {rl}")
+                lines.append("")
+        text = "\n".join(lines).rstrip() + "\n"
+        atomic_write_bytes(self.rules_index_path, text.encode("utf-8"), mode=0o600)
+
+    def apply_proposal_to_library(
+        self,
+        *,
+        proposal: dict[str, Any],
+        rule_id: str | None = None,
+        scope_mode: str = "project",
+        project_label: str | None = None,
+    ) -> dict[str, Any]:
+        """Approve a proposal directly into PRC's local rule library (`~/.prc/rules/`) — ZERO Git repo required!"""
+        target_file = str(proposal.get("target_file") or "AGENTS.md").strip()
+        diff_lines = proposal.get("diff_lines")
+        evidence_refs = proposal.get("evidence_refs") or []
+        declared_hash = proposal.get("proposal_hash")
+
+        if not isinstance(diff_lines, list) or not (1 <= len(diff_lines) <= 3):
+            raise ValueError("DIFF_SIZE_VIOLATION:expected 1..3 lines")
+        if target_file not in ALLOWED_EVOLVE_TARGETS:
+            raise EvolveSecurityError(f"TARGET_NOT_WHITELISTED:{target_file}")
+
+        bound_pk = proposal.get("target_project_key")
+        bound_wt = proposal.get("target_worktree_key")
+        prop_pk = str(proposal.get("project_key") or bound_pk or "").strip() or None
+        if prop_pk == "UNSCOPED":
+            prop_pk = None
+
+        expected_hash = compute_proposal_hash(
+            target_file,
+            diff_lines,
+            evidence_refs,
+            target_project_key=bound_pk if isinstance(bound_pk, str) and bound_pk.strip() else None,
+            target_worktree_key=bound_wt if isinstance(bound_wt, str) and bound_wt.strip() else None,
+        )
+        if not isinstance(declared_hash, str) or not hmac.compare_digest(declared_hash, expected_hash):
+            raise EvolveSecurityError("PROPOSAL_HASH_MISMATCH")
+
+        raw_min = proposal.get("min_applicable_sessions", 3)
+        if isinstance(raw_min, bool):
+            raise ValueError(f"INVALID_MIN_APPLICABLE_SESSIONS:{raw_min!r}")
+        try:
+            min_applicable_sessions = int(3 if raw_min is None else raw_min)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"INVALID_MIN_APPLICABLE_SESSIONS:{raw_min!r}") from exc
+        if min_applicable_sessions < 1:
+            raise ValueError(f"INVALID_MIN_APPLICABLE_SESSIONS:{min_applicable_sessions}")
+
+        clean_rule_lines = normalize_diff_lines(diff_lines)
+        if not clean_rule_lines:
+            raise ValueError("EMPTY_NORMALIZED_RULE_LINES")
+        if any("<!-- prc:rule:" in ln or "<!-- /prc:rule:" in ln for ln in clean_rule_lines):
+            raise EvolveSecurityError("FORBIDDEN_RULE_DELIMITER_IN_DIFF")
+        from packages.importers.canonical import _find_privacy_leaks
+        if _find_privacy_leaks(clean_rule_lines):
+            raise EvolveSecurityError("PRIVACY_LEAK_IN_PROPOSAL")
+
+        rid = rule_id or f"prc_rule_{expected_hash[:12]}"
+        if not _RULE_ID_SAFE_RE.fullmatch(rid):
+            raise ValueError(f"INVALID_RULE_ID:{rid}")
+
+        existing_rules = self.load_effective_rules()
+        if rid in existing_rules and existing_rules[rid].get("status") == "ACTIVE":
+            raise OptimisticLockConflictError(f"RULE_ALREADY_ACTIVE:{rid}")
+
+        eff_scope = "global" if (scope_mode == "global" or not prop_pk) else "project"
+        rel_lib_file, lib_path = self._resolve_library_file(scope_mode=eff_scope, project_key=prop_pk)
+
+        pre_existed = lib_path.exists()
+        pre_bytes = lib_path.read_bytes() if pre_existed else b""
+        actual_pre_sha = _sha256_bytes(pre_bytes) if pre_existed else "MISSING"
+        pre_text = pre_bytes.decode("utf-8") if pre_existed else ""
+
+        clean_lbl = ""
+        if isinstance(project_label, str) and project_label.strip():
+            clean_lbl, _ = sanitize_field_str(project_label.strip(), SanitizeStats())
+        elif isinstance(proposal.get("project_id"), str) and str(proposal.get("project_id")).strip():
+            clean_lbl, _ = sanitize_field_str(str(proposal.get("project_id")).strip(), SanitizeStats())
+        clean_lbl = clean_lbl[:80]
+
+        if not pre_text:
+            header = "# PRC 全局通用规则\n\n" if eff_scope == "global" else f"# PRC 项目规则 · {clean_lbl or prop_pk}\n\n"
+            pre_text_base = header
+            sep = ""
+        else:
+            pre_text_base = pre_text
+            if not pre_text_base.endswith("\n"):
+                sep = "\n\n"
+            elif not pre_text_base.endswith("\n\n"):
+                sep = "\n"
+            else:
+                sep = ""
+
+        managed_block = render_managed_rule_block(rid, clean_rule_lines)
+        new_text = f"{pre_text_base}{sep}{managed_block}"
+        new_bytes = new_text.encode("utf-8")
+        post_sha = _sha256_bytes(new_bytes)
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        bak_name = f"{rid}_{stamp}_{actual_pre_sha[:12]}.bak"
+        entry = {
+            "schema_version": "prc.ledger_event.v1",
+            "action": "APPLIED",
+            "storage_mode": "prc_library",
+            "scope_mode": eff_scope,
+            "library_file": rel_lib_file,
+            "synced_to_repo": False,
+            "rule_id": rid,
+            "proposal_hash": expected_hash,
+            "target_file": target_file,
+            "applied_at": _utc_now(),
+            "status": "ACTIVE",
+            "pre_existed": pre_existed,
+            "pre_sha256": actual_pre_sha,
+            "post_sha256": post_sha,
+            "backup_file": bak_name,
+            "rule_lines": clean_rule_lines,
+            "managed_block": managed_block,
+            "applied_separator": sep,
+            "detector": proposal.get("detector") or "unregistered:manual",
+            "project_id": proposal.get("project_id") or clean_lbl or None,
+            "project_label": clean_lbl or None,
+            "project_key": prop_pk,
+            "target_project_key": prop_pk,
+            "min_applicable_sessions": min_applicable_sessions,
+            "evidence_refs": evidence_refs,
+        }
+        json.dumps(entry, ensure_ascii=False)
+
+        backup_path = self.backups_dir / bak_name
+        atomic_write_bytes(backup_path, pre_bytes, mode=0o600)
+        atomic_write_bytes(lib_path, new_bytes, mode=0o600, expected_sha256=actual_pre_sha)
+        try:
+            append_jsonl_durable(self.ledger_path, entry, mode=0o600)
+        except Exception:
+            try:
+                if pre_existed:
+                    atomic_write_bytes(lib_path, pre_bytes, mode=0o600, expected_sha256=post_sha)
+                elif lib_path.exists() and not lib_path.is_symlink() and compute_target_sha256(lib_path) == post_sha:
+                    lib_path.unlink()
+            except Exception:
+                pass
+            raise
+        self._rebuild_rules_index()
+        return entry
+
+    def sync_rule_to_repo(
+        self,
+        *,
+        rule_id: str,
+        repo_root: Path,
+        expected_pre_sha256: str,
+        target_file: str | None = None,
+    ) -> dict[str, Any]:
+        """Optionally mirror an active PRC local library rule into a verified project's `AGENTS.md`."""
+        rules = self.load_effective_rules()
+        entry = rules.get(rule_id)
+        if not entry:
+            raise KeyError(f"RULE_NOT_FOUND:{rule_id}")
+        if entry.get("status") != "ACTIVE":
+            raise OptimisticLockConflictError(f"RULE_NOT_ACTIVE:{rule_id}")
+        if entry.get("storage_mode") != "prc_library":
+            raise OptimisticLockConflictError(f"RULE_ALREADY_REPO_NATIVE:{rule_id}")
+        if entry.get("synced_to_repo"):
+            raise OptimisticLockConflictError(f"RULE_ALREADY_SYNCED:{rule_id}")
+
+        norm_rel, target_path = resolve_allowed_target(repo_root, target_file or entry.get("target_file") or "AGENTS.md")
+        actual_repo_ident = resolve_project_identity(raw_cwd=str(repo_root), prc_home=self._raw_prc_home, read_only=True)
+        actual_repo_pk = str(actual_repo_ident.get("project_key") or "UNSCOPED")
+        actual_wt_key = compute_worktree_fingerprint(repo_root, prc_home=self._raw_prc_home, read_only=True)
+        rule_pk = str(entry.get("project_key") or "").strip()
+        if rule_pk and rule_pk != "UNSCOPED" and rule_pk != actual_repo_pk:
+            raise EvolveSecurityError("SYNC_TARGET_REPO_MISMATCH")
+
+        if target_path.is_symlink():
+            raise EvolveSecurityError("REFUSE_SYMLINK_TARGET")
+        pre_existed = target_path.exists()
+        pre_bytes = target_path.read_bytes() if pre_existed else b""
+        actual_pre_sha = _sha256_bytes(pre_bytes) if pre_existed else "MISSING"
+        if actual_pre_sha != expected_pre_sha256:
+            raise OptimisticLockConflictError(
+                f"TARGET_MODIFIED_CONCURRENTLY:{norm_rel}:expected={expected_pre_sha256},actual={actual_pre_sha}"
+            )
+        pre_mode = (os.lstat(target_path).st_mode & 0o777) if pre_existed else 0o644
+
+        managed_block = str(entry.get("managed_block") or render_managed_rule_block(rule_id, list(entry.get("rule_lines") or [])))
+        pre_text = pre_bytes.decode("utf-8")
+        if pre_text and not pre_text.endswith("\n"):
+            sep = "\n\n"
+        elif pre_text and not pre_text.endswith("\n\n"):
+            sep = "\n"
+        else:
+            sep = ""
+        new_bytes = f"{pre_text}{sep}{managed_block}".encode("utf-8")
+        post_sha = _sha256_bytes(new_bytes)
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        bak_name = f"{rule_id}_sync_{stamp}_{actual_pre_sha[:12]}.bak"
+        sync_ev = {
+            "schema_version": "prc.ledger_event.v1",
+            "action": "SYNCED_TO_REPO",
+            "rule_id": rule_id,
+            "target_file": norm_rel,
+            "synced_at": _utc_now(),
+            "pre_existed": pre_existed,
+            "pre_sha256": actual_pre_sha,
+            "post_sha256": post_sha,
+            "backup_file": bak_name,
+            "applied_separator": sep,
+            "target_project_key": actual_repo_pk,
+            "target_worktree_key": actual_wt_key,
+        }
+        atomic_write_bytes(self.backups_dir / bak_name, pre_bytes, mode=0o600)
+        resolve_allowed_target(repo_root, norm_rel)
+        atomic_write_bytes(target_path, new_bytes, mode=pre_mode, expected_sha256=actual_pre_sha)
+        try:
+            append_jsonl_durable(self.ledger_path, sync_ev, mode=0o600)
+        except Exception:
+            try:
+                if pre_existed:
+                    atomic_write_bytes(target_path, pre_bytes, mode=pre_mode, expected_sha256=post_sha)
+                elif target_path.exists() and not target_path.is_symlink() and compute_target_sha256(target_path) == post_sha:
+                    target_path.unlink()
+            except Exception:
+                pass
+            raise
+        return sync_ev
+
+    def undo_library_rule(
+        self,
+        *,
+        rule_id: str,
+        reason: str = "manual",
+        repo_root: Path | None = None,
+    ) -> dict[str, Any]:
+        """Safe Undo for a PRC local library rule (and optional synced repo block if present)."""
+        rules = self.load_effective_rules()
+        entry = rules.get(rule_id)
+        if not entry:
+            raise KeyError(f"RULE_NOT_FOUND:{rule_id}")
+        if entry.get("status") != "ACTIVE":
+            raise OptimisticLockConflictError(f"RULE_NOT_ACTIVE:{rule_id}:{entry.get('status')}")
+        if entry.get("storage_mode") != "prc_library":
+            raise ValueError(f"NOT_A_LIBRARY_RULE:{rule_id}")
+
+        rel_lib = str(entry.get("library_file") or "")
+        rel_parts = tuple(PurePosixPath(rel_lib).parts)
+        if not rel_parts or ".." in rel_parts:
+            raise EvolveSecurityError("INVALID_LIBRARY_FILE")
+        lib_path = _assert_no_symlink_components(self.rules_dir, rel_parts)
+        if not lib_path.exists():
+            raise UndoConflictError(f"LIBRARY_TARGET_MISSING:{rel_lib}")
+
+        # If previously synced to a Git repo, safely remove the synced repo block FIRST (if repo_root matches).
+        repo_reverted = False
+        if entry.get("synced_to_repo") and repo_root is not None:
+            sync_rel, sync_path = resolve_allowed_target(repo_root, entry.get("repo_sync_target") or entry.get("target_file"))
+            actual_repo_pk = str(resolve_project_identity(raw_cwd=str(repo_root), prc_home=self._raw_prc_home, read_only=True).get("project_key") or "UNSCOPED")
+            if entry.get("repo_sync_project_key") and entry.get("repo_sync_project_key") != actual_repo_pk:
+                raise EvolveSecurityError("UNDO_TARGET_REPO_MISMATCH")
+            if sync_path.exists():
+                scur_bytes = sync_path.read_bytes()
+                scur_sha = _sha256_bytes(scur_bytes)
+                scur_mode = os.lstat(sync_path).st_mode & 0o777
+                mblock = str(entry.get("managed_block") or "")
+                scur_text = scur_bytes.decode("utf-8")
+                if mblock and scur_text.count(mblock) == 1:
+                    idx = scur_text.index(mblock)
+                    before = scur_text[:idx]
+                    after = scur_text[idx + len(mblock) :]
+                    ssep = entry.get("repo_sync_separator")
+                    if isinstance(ssep, str) and ssep and before.endswith(ssep):
+                        before = before[: -len(ssep)]
+                    srestored = (before + after).encode("utf-8")
+                    if entry.get("repo_sync_pre_existed") is False and not (before + after).strip():
+                        sync_path.unlink()
+                    else:
+                        atomic_write_bytes(sync_path, srestored, mode=scur_mode, expected_sha256=scur_sha)
+                    repo_reverted = True
+
+        cur_bytes = lib_path.read_bytes()
+        cur_sha = _sha256_bytes(cur_bytes)
+        managed_block = str(entry.get("managed_block") or "")
+        bak_file = self.backups_dir / str(entry.get("backup_file") or "")
+        if bak_file.is_symlink():
+            raise EvolveSecurityError(f"REFUSE_SYMLINK_BACKUP:{bak_file.name}")
+
+        if cur_sha == entry.get("post_sha256") and bak_file.exists():
+            revert_mode = "LIBRARY_EXACT_SNAPSHOT_RESTORE"
+            if entry.get("pre_existed") is False:
+                restored_bytes: bytes | None = None
+            else:
+                bak_bytes = bak_file.read_bytes()
+                if _sha256_bytes(bak_bytes) != entry.get("pre_sha256"):
+                    raise UndoConflictError(f"BACKUP_SHA256_MISMATCH:{rule_id}")
+                restored_bytes = bak_bytes
+        else:
+            cur_text = cur_bytes.decode("utf-8")
+            count = cur_text.count(managed_block) if managed_block else 0
+            if count != 1:
+                raise UndoConflictError(f"RULE_BLOCK_MODIFIED_OR_AMBIGUOUS:{rule_id}:occurrences={count}")
+            idx = cur_text.index(managed_block)
+            before = cur_text[:idx]
+            after = cur_text[idx + len(managed_block) :]
+            applied_sep = entry.get("applied_separator")
+            if isinstance(applied_sep, str) and applied_sep and before.endswith(applied_sep):
+                before = before[: -len(applied_sep)]
+            restored_bytes = (before + after).encode("utf-8")
+            revert_mode = "LIBRARY_SURGICAL_REMOVAL"
+
+        if restored_bytes is None:
+            if compute_target_sha256(lib_path) != cur_sha:
+                raise OptimisticLockConflictError(f"TARGET_MODIFIED_CONCURRENTLY_BEFORE_UNDO:{rel_lib}")
+            lib_path.unlink()
+            after_sha = "MISSING"
+        else:
+            atomic_write_bytes(lib_path, restored_bytes, mode=0o600, expected_sha256=cur_sha)
+            after_sha = _sha256_bytes(restored_bytes)
+
+        clean_reason = str(reason or "manual").strip() or "manual"
+        if clean_reason not in ("manual", "recurred_ineffective", "superseded"):
+            clean_reason = "manual"
+        revert_event = {
+            "schema_version": "prc.ledger_event.v1",
+            "action": "REVERTED",
+            "storage_mode": "prc_library",
+            "rule_id": rule_id,
+            "proposal_hash": entry.get("proposal_hash"),
+            "target_file": entry.get("target_file"),
+            "library_file": rel_lib,
+            "repo_reverted": repo_reverted,
+            "status": "REVERTED",
+            "reverted_at": _utc_now(),
+            "revert_mode": revert_mode,
+            "revert_reason": clean_reason,
+            "pre_undo_sha256": cur_sha,
+            "post_undo_sha256": after_sha,
+        }
+        try:
+            append_jsonl_durable(self.ledger_path, revert_event, mode=0o600)
+        except Exception:
+            try:
+                atomic_write_bytes(lib_path, cur_bytes, mode=0o600, expected_sha256=after_sha)
+            except Exception:
+                pass
+            raise
+        self._rebuild_rules_index()
+        return revert_event
 
     def apply_proposal(
         self,

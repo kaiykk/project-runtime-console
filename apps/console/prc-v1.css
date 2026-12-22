@@ -1368,3 +1368,19 @@ kbd {
   background: #fff9fa; border: 1px solid var(--fail-line); border-left: 3.5px solid var(--fail);
   font-size: 13px; color: var(--ink);
 }
+.evolve-lib-guide {
+  padding-top: 10px; border-top: 1px dashed var(--hairline-strong);
+  font-size: 12.5px; color: var(--body); line-height: 1.55;
+}
+.evolve-cand-list {
+  display: flex; flex-direction: column; gap: 8px;
+}
+.evolve-cand-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 9px 11px; border-radius: 10px;
+  background: var(--soft); border: 1px solid var(--hairline-strong);
+}
+.evolve-manual-details {
+  border-top: 1px solid var(--hairline-soft); padding-top: 8px; font-size: 12.5px; color: var(--muted);
+}
+.evolve-manual-details summary { cursor: pointer; user-select: none; }

@@ -46,6 +46,10 @@ _GENERIC_DIR_NAMES = frozenset({
     "clean", "environment", "scratch", "screenshots", "_astro",
 })
 _HEX_HASH_LEAF_RE = re.compile(r"^[0-9a-f]{6,12}$", re.I)
+# Generic code subdirectories that must NEVER become standalone projects when the directory no longer exists
+_NON_EXISTENT_SUBDIR_NAMES = frozenset({
+    "apps", "src", "docs", "tests", "packages", "scripts", "lib", "components", "utils",
+})
 
 # Provider names that must NEVER be used as real project labels when workspace is unknown
 _PROVIDER_PLACEHOLDER_LABELS = frozenset({
@@ -314,10 +318,20 @@ def resolve_project_identity(
                 "is_unscoped": True,
             }
 
+        # Deleted ephemeral worktree directories (e.g. `.../.worktrees/phase1-ts-core`) must NEVER mint fake projects!
+        if not p.exists() and (".worktrees" in parts_low or "worktrees" in parts_low):
+            return {
+                "project_key": UNSCOPED_PROJECT_KEY,
+                "project_label": None,
+                "project_source": "unscoped",
+                "is_unscoped": True,
+            }
+
         leaf = parts[-1] if parts else ""
         if (
             leaf
             and leaf.lower() not in _GENERIC_DIR_NAMES
+            and (p.exists() or leaf.lower() not in _NON_EXISTENT_SUBDIR_NAMES)
             and leaf.lower() not in _PROVIDER_PLACEHOLDER_LABELS
             and not _HEX_HASH_LEAF_RE.fullmatch(leaf)
             and not any(ch in leaf for ch in ("、", "，", "。", "：", "；"))

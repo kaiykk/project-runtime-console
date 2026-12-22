@@ -371,7 +371,24 @@ class TestPhase4aMultiProjectEvolve(unittest.TestCase):
             self.assertNotIn("<!-- prc:rule:", (repo_b / "AGENTS.md").read_text(encoding="utf-8"))
             self.assertIn("<!-- prc:rule:", (repo_a / "AGENTS.md").read_text(encoding="utf-8"))
 
-    def test_03_playwright_1280x860_multi_project_evolve_ui_and_recurred_undo(self) -> None:
+            # 7) Deleted ephemeral worktrees & non-existent code subdirs MUST NOT mint fake projects!
+            del_wt = resolve_project_identity(raw_cwd=str(base / ".worktrees" / "phase1-ts-core"), prc_home=prc_home)
+            self.assertEqual(del_wt["project_key"], "UNSCOPED")
+            del_apps = resolve_project_identity(raw_cwd=str(base / "deleted_repo" / "apps"), prc_home=prc_home)
+            self.assertEqual(del_apps["project_key"], "UNSCOPED")
+
+            # 8) Candidate auto-discovery finds repo_beta with ZERO host-path leak!
+            st_c, cand_body = api.handle_post(
+                "/api/v1/evolve/bindings/candidates",
+                headers=hdrs,
+                body_bytes=json.dumps({"project_key": pk_b}).encode(),
+            )
+            self.assertEqual(st_c, 200, cand_body)
+            self.assertTrue(cand_body["candidates"], cand_body)
+            self.assertEqual(cand_body["candidates"][0]["project_key"], pk_b)
+            self.assertEqual(_find_privacy_leaks(cand_body), [])
+
+    def test_03_playwright_1280x860_zero_git_library_evolve_optional_sync_and_csrf_retry(self) -> None:
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
@@ -382,14 +399,26 @@ class TestPhase4aMultiProjectEvolve(unittest.TestCase):
             prc_home = base / "prc"
             repo_a = base / "repo_alpha"
             repo_b = base / "repo_beta"
+            non_git_dir = base / "study_notes"
+            empty_dir = base / "quiet_archive"
             codex_dir = base / "codex_sessions"
-            codex_dir.mkdir(parents=True, exist_ok=True)
+            for d in (non_git_dir, empty_dir, codex_dir):
+                d.mkdir(parents=True, exist_ok=True)
             _init_repo(repo_a, "Alpha")
             _init_repo(repo_b, "Beta")
 
-            # Two real Codex sessions for repo_beta (strategy loop -> confirmed signal in 0. Audit!)
-            _write_codex_loop_session(codex_dir / "rollout-2026-12-22T04-00-00-beta1.jsonl", sid="beta_s1", repo=repo_b, ts="2026-12-22T04:00:00Z")
-            _write_codex_loop_session(codex_dir / "rollout-2026-12-22T05-00-00-beta2.jsonl", sid="beta_s2", repo=repo_b, ts="2026-12-22T05:00:00Z")
+            # Non-Git folder (`study_notes`) has 2 sessions with confirmed signals -> MUST evolve with ZERO Git binding!
+            _write_codex_loop_session(codex_dir / "rollout-2026-12-22T03-00-00-study1.jsonl", sid="study_s1", repo=non_git_dir, ts="2026-12-22T03:00:00Z")
+            _write_codex_loop_session(codex_dir / "rollout-2026-12-22T03-30-00-study2.jsonl", sid="study_s2", repo=non_git_dir, ts="2026-12-22T03:30:00Z")
+            # Quiet clean session on `quiet_archive` -> MUST be hidden from top active chips!
+            (codex_dir / "rollout-2026-12-22T02-00-00-quiet1.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"type": "session_meta", "timestamp": "2026-12-22T02:00:00Z", "payload": {"id": "quiet_s1", "cwd": str(empty_dir)}}),
+                    json.dumps({"type": "response_item", "timestamp": "2026-12-22T02:00:01Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Summarize my notes."}]}}),
+                    json.dumps({"type": "response_item", "timestamp": "2026-12-22T02:00:02Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done summarizing."}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
 
             shot_dir_env = os.environ.get("PRC_P4_SHOT_DIR")
             shot_dir = Path(shot_dir_env) if shot_dir_env else None
@@ -414,7 +443,7 @@ class TestPhase4aMultiProjectEvolve(unittest.TestCase):
             console_errors: list[str] = []
 
             try:
-                # Seed 0. Audit snapshot via API so repo_beta appears in Evolve audit bridge!
+                # Seed 0. Audit snapshot via API so `study_notes` & `quiet_archive` are audited!
                 hdrs = {"Host": f"127.0.0.1:{port}", "Origin": base_url, "X-PRC-CSRF": srv_api.csrf_nonce}
                 st_au, au = srv_api.handle_post("/api/v1/audit/run", headers=hdrs, body_bytes=json.dumps({"days": 7}).encode())
                 self.assertEqual(st_au, 200, au)
@@ -434,54 +463,53 @@ class TestPhase4aMultiProjectEvolve(unittest.TestCase):
                     self.assertLessEqual(topbar_h, 58)
                     self.assertEqual(overflow_x, 0)
 
-                    # Click "绑定仓库开启进化…" for repo_beta -> test wrong repo rejection -> then bind repo_beta!
-                    page.locator("button", has_text="绑定仓库开启进化…").first.click()
-                    page.wait_for_selector("#evolveBindModal:not(.hidden)")
-                    page.fill("#evolveBindPathInput", str(repo_a))
-                    with page.expect_response(lambda r: r.url.endswith("/api/v1/evolve/bindings/bind") and r.status == 403):
-                        page.click("#evolveBindSubmitBtn")
-                    page.wait_for_selector("#evolveBindError:not(.hidden)")
-                    self.assertIn("选错目录了", page.locator("#evolveBindError").inner_text())
+                    # Quiet empty directory MUST NOT clutter the top project bar!
+                    bar_text = page.locator("#evolveProjectBar").inner_text()
+                    self.assertNotIn("quiet_archive", bar_text)
+                    self.assertIn("study_notes", bar_text)
                     if shot_dir:
-                        page.screenshot(path=str(shot_dir / "p4_01_bind_modal_mismatch.png"))
+                        page.screenshot(path=str(shot_dir / "p4_v2_01_clean_evolve_home.png"))
 
-                    page.fill("#evolveBindPathInput", str(repo_b))
-                    with page.expect_response(lambda r: r.url.endswith("/api/v1/evolve/bindings/bind") and r.status == 200):
-                        page.click("#evolveBindSubmitBtn")
-                    page.wait_for_selector("#evolveBindModal", state="hidden")
+                    # Simulate server restart CSRF rotation -> frontend MUST silently refresh CSRF and succeed!
+                    srv_api.csrf_nonce = "rotated_after_restart_token_999"
 
-                    # Import confirmed sessions & dream for repo_beta -> emits proposal -> apply directly to repo_beta/AGENTS.md!
+                    # Zero-Git-binding Evolve: click "导入并提炼经验" directly on non-Git `study_notes`!
                     with page.expect_response(lambda r: r.url.endswith("/api/v1/evolve/import-confirmed") and r.status == 200):
-                        page.locator("button", has_text="导入已确认会话并整合").first.click()
+                        page.locator("button", has_text="导入并提炼经验").first.click()
                     page.wait_for_selector("#evolvePendingList")
                     if shot_dir:
-                        page.screenshot(path=str(shot_dir / "p4_02_beta_pending.png"))
+                        page.screenshot(path=str(shot_dir / "p4_v2_02_non_git_pending.png"))
 
+                    # Approve directly into PRC Local Rule Library (`~/.prc/rules/INDEX.md`) — ZERO Git required!
                     page.locator("#evolvePendingList button.c-row").first.click()
                     page.wait_for_selector("#applyProposalBtn:not([disabled])")
+                    self.assertIn("本机规则库", page.locator("#applyProposalBtn").inner_text())
                     with page.expect_response(lambda r: r.url.endswith("/api/v1/evolve/apply") and r.status == 200):
                         page.click("#applyProposalBtn")
-                    self.assertIn("<!-- prc:rule:", (repo_b / "AGENTS.md").read_text(encoding="utf-8"))
-                    self.assertNotIn("<!-- prc:rule:", (repo_a / "AGENTS.md").read_text(encoding="utf-8"))
+                    page.wait_for_selector("#evolveLedgerList")
 
-                    # Seed a post-apply recurring session for repo_beta & reload Evolve -> verify RECURRED banner & Safe Undo!
-                    pk_b = resolve_project_identity(raw_cwd=str(repo_b), prc_home=prc_home, read_only=True)["project_key"]
+                    idx_file = prc_home / "rules" / "INDEX.md"
+                    self.assertTrue(idx_file.exists())
+                    self.assertIn("study_notes", idx_file.read_text(encoding="utf-8"))
+
+                    # Seed post-apply recurring session for `study_notes` -> verify RECURRED banner & Safe Undo without Git!
+                    pk_study = resolve_project_identity(raw_cwd=str(non_git_dir), prc_home=prc_home, read_only=True)["project_key"]
                     reg = PrcRegistry(prc_home=prc_home)
                     evs_post = _make_loop_events(
-                        source_id="codex:beta_recur_e2e",
-                        run_id="run_beta_recur_e2e",
-                        session_id="sess_beta_recur_e2e",
-                        project_id="repo_beta",
-                        project_key=pk_b,
+                        source_id="codex:study_recur_e2e",
+                        run_id="run_study_recur_e2e",
+                        session_id="sess_study_recur_e2e",
+                        project_id="study_notes",
+                        project_key=pk_study,
                         ts="2026-12-24T10:00:00Z",
                     )
                     reg.store_imported_events(
-                        source_id="codex:beta_recur_e2e",
-                        run_id="run_beta_recur_e2e",
+                        source_id="codex:study_recur_e2e",
+                        run_id="run_study_recur_e2e",
                         provider="codex",
-                        project_id="repo_beta",
-                        project_key=pk_b,
-                        project_source="git_common_dir",
+                        project_id="study_notes",
+                        project_key=pk_study,
+                        project_source="cwd_dir",
                         source_sha256="d9" * 32,
                         integrity="COMPLETE",
                         events=evs_post,
@@ -490,15 +518,14 @@ class TestPhase4aMultiProjectEvolve(unittest.TestCase):
                     page.click("#navEvolve")
                     page.wait_for_selector("#evolveRecurredBanner")
                     if shot_dir:
-                        page.screenshot(path=str(shot_dir / "p4_03_recurred_banner.png"))
+                        page.screenshot(path=str(shot_dir / "p4_v2_03_recurred_library.png"))
 
                     page.click("#jumpRecurredLedgerBtn")
                     page.locator("#evolveLedgerList button.c-row").first.click()
                     page.wait_for_selector("#undoRuleBtn")
-                    self.assertIn("撤回这条复发失效规则", page.locator("#undoRuleBtn").inner_text())
                     with page.expect_response(lambda r: r.url.endswith("/api/v1/evolve/undo") and r.status == 200):
                         page.click("#undoRuleBtn")
-                    self.assertNotIn("<!-- prc:rule:", (repo_b / "AGENTS.md").read_text(encoding="utf-8"))
+                    self.assertIn("暂无已生效的本地库规则", idx_file.read_text(encoding="utf-8"))
 
                     browser.close()
             finally:
