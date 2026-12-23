@@ -1,29 +1,24 @@
-# 当前状态
+# 当前状态（Current State）
 
-更新：2026-12-22。产品状态：**V1_IMPLEMENTED_AND_PUBLISHED_FOR_LIVE_ITERATION**（已完成 `T00` 规格与 Schema 冻结以及 `PR-1` ~ `PR-4` 完整端到端实现、6 工具适配与 3 层自动化 QA 门禁；真实多工具场景下的人类体验打磨与下一代防跑偏/体检能力持续演进中）。
+更新：2026-12-22。产品状态：**V2_RELEASED_AND_VERIFIED**（已完成 v1 全部 4 个阶段 `PR-1`~`PR-4`、主干接缝地基止血 `T09`、v2 方向 1 实时防跑偏监控 `T07`/`T08`/`T10` 与 v2 方向 2 跨项目健康体检 + 零 Git 本机规则库 + Dreaming v2 剪枝 GC 与可选离线 Reflector `T05`/`T06`/`T11`/`T12`，全量 95 项单测与 3 层 QA 门禁全绿并已发布至 `main`）。
 
-## 已完成并合入主干的 v1 能力（详见 `docs/PRC_V1_SPEC.md`）
+## 已完成并发布的核心能力
 
-1. **T00 · 规范事件契约与隔离基线**：冻结 `docs/PRC_V1_SPEC.md` 与 `schemas/prc.events.v1.schema.json`，实现旧版预览服务默认 Fail-Closed 隔离（`PRC_LOCAL_DIAGNOSTICS != 1` 零被动扫盘），补齐 G0a Pi 1.10+ 探针与 G0b 隐私卫生/Eval L1 门禁。
-2. **PR-1 · 采集扩展与历史导入注册层**：交付 `extensions/prc-pi/`（Pi 1.10+ Opt-in 录制扩展，Fail-Open + 隐藏推理/密钥剥离）、`packages/importers/`（规范化清洗与校验器、Codex / Claude Code / TraceVista 导入器、SQLite 已注册数据源仓库、Pi 父子关联器）。
-3. **PR-2 · 两段式投影引擎与 Gate B 盲测门禁**：交付 `packages/projection/`（`Work` / `Agents` / `Trace` 两段式确定性 + 可选语义投影）、精确 Clopper-Pearson 评测指标与外部物理隔离盲测 Gate B 验证（见 `eval/golden_v1/PR2_RECEIPT.md`）。
-4. **PR-3 · 离线 Dreaming 与安全写盘/复发审计**：交付 `packages/dreaming/`（适配 `pi-sleep-agent` MIT 离线整合、跨周期候选缓冲、repo-local 白名单 `sha256` 乐观锁/快照原子写盘与 Safe Undo、复发审计台账）及 Gate B 验证（见 `eval/golden_v1/PR3_RECEIPT.md`）。
-5. **PR-4 · 四面合一本地控制台、6 工具适配与 3 层自动化 QA 闭环**：
-   - 交付 `apps/console/{v1_api.py,discovery.py,index.html,prc-v1.css,prc-v1.js}` 与 `skills/prc-review/SKILL.md`，支持 `1. Work` / `2. Agents`（`PRC / FIELD` 三栏与单代理退化态）/ `3. Trace`（逐字弹窗与无损返回）/ `4. Evolve`（Format C 抽屉与安全撤销）。
-   - 统一接入 6 大主流本地 Agent（`Codex` / `Claude Code` / `Antigravity` / `DSH .jsonl.zstd` / `Gemini CLI` / `Pi`）+ `TraceVista`，提供显式授权的近 7–30 天元数据发现与父子自动配对。
-   - 落地 3 层自动化 QA 门禁：Layer 1 往返属性与 6 工具契约测试（`tests/test_qa_roundtrip_and_corpus.py`）、Layer 2 隔离真实语料回放门禁（`scripts/qa_gate.py --enforce`）、Layer 3 独立黑盒浏览器 QA 子代理端到端验证（见 `eval/golden_v1/PR4_RECEIPT.md`）。
+### v1 底座（`T00` ~ `T04`）
+1. **规范事件契约与采集防腐层（`packages/importers/`、`extensions/prc-pi/`、`schemas/`）**：统一 `Codex`、`Claude Code`、`Antigravity / Orca`、`DeepSeek Harness (.jsonl.zstd)`、`Gemini CLI`、`Pi 1.10+` 与 `TraceVista` 为 `prc.events.v1`，在入口边界递归剥离隐藏思维链与密钥凭据。
+2. **两段式投影与逐字取证（`packages/projection/`）**：`1. Work` 阶段推进与跑偏拐点图、`2. Agents`（`PRC / FIELD` 三栏空间分工与“自述 ≠ 已验证”四段取证）、`3. Trace` 单字段逐字原文弹窗与跨面无损返回栈。
+3. **L1/L2/L3 Eval 与隐私卫生门禁（`eval/golden_v1/`、`scripts/qa_gate.py`）**：离线确定性评测、Clopper-Pearson 区间指标、外部物理隔离盲测 Gate B 验证、以及隔离真实语料回放门禁。
 
-## 已知边界与下一阶段演进方向
+### v2 方向 1 · 运行中实时防跑偏守卫（`T07`、`T08`、`T10`）
+4. **精益守卫内核与 CLI（`packages/guard/`、`skills/prc-guard/SKILL.md`）**：3 行 Fail-Closed 任务基线锁定（`pin.py`）、5 分钟早期产物 Chromium 几何与管道金丝雀外部裁判（`slice_judge.py`）、只读 Git 护栏 + 评审轮次封顶 + A–B 交替检测 + 命令绑定自述矛盾（`checker.py`）与 Hook 兼容退出码（`0`/`2`/`3`/`1`）。
+5. **Web 实时监控（`实时监控`）**：零表单 1 步直连正在运行的本机任务，实时续写可展开的任务执行树（`查资料 → 改代码 → 跑测试` 分支与轮次流程箭头），区分「中途试错（已通过）」与「未解决报错」，双端防跳顶，并以大白话输出排查与纠偏指令。
 
-- **已暴露的 v1 体验债（待下一阶段优化）**：
-  - `2. Agents` 对加密/缺派发正文的 Codex 子代理虽诚实锁定 `UNCLASSIFIED`，但文案偏向工程术语，需改成更直白的大白话解释与行为摘要；
-  - 发现弹窗在数十个历史会话并存时仅靠首句预览难以快速筛选，需要更智能的按项目聚合、异常高亮（高失败/多返工/多子代理优先）与一键整项目复盘体验。
-- **拟评估的下一代能力（v2 候选，详见后续立项评审）**：
-  - 运行前 **Prompt 事前风险/隐含假设审视**（Premortem & 边界拷问）；
-  - 运行中 **关键节点跑偏早期预警与断路器通知**（针对无人值守长任务防半小时返工）；
-  - **每 7 天全项目自动体检、归类与进化报告**。
-- **延后实机项**：Spec §5.4 Tier C（`pi /login` 认证后的真实多轮、并行/链式子代理与热重载实机验证）仍保留显式豁免待补验。
+### v2 方向 2 · 跨项目体检与 Dreaming v2 自进化（`T05`、`T06`、`T09`、`T11`、`T12`）
+6. **跨 Worktree 统一项目身份与独立体检引擎（`packages/importers/project_identity.py`、`packages/audit/`）**：纯只读 `git_common_dir` HMAC 归并主仓与全部工作树、过滤已删除临时工作树与子目录噪音；7–30 天全覆盖有界扫描与独立 `~/.prc/audits/cache.sqlite` 缓存，`0. 体检` 首页支持双维分诊、两级人工确认与 SHA-256 漂移保护的一键深挖。
+7. **零 Git 门槛本机规则库与可选仓库同步（`packages/dreaming/{ledger,bindings}.py`）**：对齐 OpenViking / AutoDream 架构，审批通过的经验默认原子写入 `~/.prc/rules/` 并实时生成统一索引 `~/.prc/rules/INDEX.md`（不依赖 Git/GitHub）；同步至项目 `AGENTS.md` 降级为可选项并支持自动匹配本地候选仓库、乐观锁与非破坏性 Safe Undo。
+8. **Dreaming v2：轻量规则剪枝 GC 与可选离线 Reflector（`packages/dreaming/{pruner,reflector,engine}.py`）**：自动检测同项目重复/高重叠规则、复发失效规则与超 30 天/已被覆盖缓冲（经人工点击安全淘汰）；内置零网络泛化归纳与显式可选的本机只读 AI CLI 深度提炼，全部产出严格过 L1 安全、防注入与逐字证据门禁。
 
-## 权限与协作
+## 已知边界
 
-- 详见 `AGENTS.md`。未经用户明确授权不合并 `main`、不推送远端、不上传私人会话记录或密钥。
+- **延后实机项**：Spec §5.4 Tier C（`pi /login` 认证后的真实多轮、并行/链式子代理与热重载实机验证）保留显式豁免。
+- **权限与协作**：详见 `AGENTS.md`。未经用户明确授权不合并 `main`、不推送远端、不上传私人会话记录或密钥。
