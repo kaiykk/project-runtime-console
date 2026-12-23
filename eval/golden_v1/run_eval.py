@@ -159,6 +159,8 @@ STRICT_NEW_FILES = [
     "packages/dreaming/pruner.py",
     "packages/dreaming/reflector.py",
     "tests/test_d2_phase4b_dreaming_v2.py",
+    # Bilingual v2 Developer-Tool README
+    "README.zh-CN.md",
 ]
 
 MODIFIED_LEGACY_FILES = [
